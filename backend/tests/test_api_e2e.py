@@ -1,0 +1,124 @@
+import pytest
+from httpx import ASGITransport, AsyncClient
+from langgraph.checkpoint.memory import InMemorySaver
+
+from app.agents.graph import AgentBackends, build_default_backends
+from app.main import create_app
+
+
+@pytest.mark.asyncio
+async def test_e2e_deploy_alert_diagnose_approve_rollback_and_audit(
+    session_factory,
+    master_key,
+    fake_lock_mgr,
+    fake_ssh_transport,
+):
+    default_backends = build_default_backends(None)
+
+    async def healthy_verifier(_session, _state):
+        return True, 'HTTP 200 OK after rollback'
+
+    test_app = create_app(
+        session_factory=session_factory,
+        master_key=master_key,
+        signing_key='test-signing-key',
+        webhook_token='test-webhook-secret',
+        checkpointer=InMemorySaver(),
+        ssh_transport=fake_ssh_transport,
+        lock_mgr=fake_lock_mgr,
+        agent_backends=AgentBackends(
+            triage=default_backends.triage,
+            specialist=default_backends.specialist,
+            planner=default_backends.planner,
+            verifier=healthy_verifier,
+        ),
+        verification_cooldown_seconds=0,
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=test_app), base_url='http://test') as client:
+        # 1. Onboard SSH host
+        host_resp = await client.post('/api/v1/assets/hosts', json={
+            'name': 'prod-docker-01',
+            'ip': '10.0.2.10',
+            'port': 22,
+            'username': 'ops',
+            'auth_type': 'private_key',
+            'secret_material': 'KEY',
+            'use_sudo': True,
+            'env': 'prod',
+        })
+        assert host_resp.status_code == 201
+        host_id = host_resp.json()['id']
+        assert host_resp.json()['secret_masked'] == '******'
+
+        # 2. Create app and deploy v1 then buggy v2
+        app_resp = await client.post('/api/v1/apps', json={
+            'name': 'Payment Service',
+            'slug': 'payment-svc',
+            'env': 'prod',
+            'target_type': 'docker_compose',
+            'host_id': host_id,
+            'healthcheck_url': 'http://10.0.2.10:9000/health',
+        })
+        assert app_resp.status_code == 201
+        app_id = app_resp.json()['id']
+
+        r1 = await client.post(
+            f'/api/v1/apps/{app_id}/releases',
+            json={'artifact_content': 'services:\n  api:\n    image: pay:v1\n', 'env_vars': {}, 'secret_vars': {'API_SECRET': 's1'}, 'note': 'v1'},
+        )
+        assert r1.status_code == 201
+        r2 = await client.post(
+            f'/api/v1/apps/{app_id}/releases',
+            json={'artifact_content': 'services:\n  api:\n    image: pay:v2-bug\n', 'env_vars': {}, 'secret_vars': {'API_SECRET': 's2'}, 'note': 'v2'},
+        )
+        assert r2.status_code == 201
+
+        # 3. Invalid webhook token rejected with 401
+        unauth = await client.post('/api/v1/webhooks/alertmanager', json={'status': 'firing', 'alerts': []})
+        assert unauth.status_code == 401
+
+        # 4. Fire Alertmanager webhook via Bearer token (same format as Alertmanager config) -> 202 Accepted
+        wh_resp = await client.post(
+            '/api/v1/webhooks/alertmanager',
+            headers={'Authorization': 'Bearer test-webhook-secret'},
+            json={
+                'status': 'firing',
+                'alerts': [{
+                    'status': 'firing',
+                    'fingerprint': 'fp-pay-500',
+                    'labels': {'alertname': 'HighErrorRate', 'senvt_app_id': app_id},
+                    'annotations': {'summary': '5xx spike after v2'},
+                }],
+            },
+        )
+        assert wh_resp.status_code == 202
+        incident_id = wh_resp.json()['incidents'][0]['incident_id']
+
+        # 5. Verify incident reached AwaitingApproval with pending L2 rollback ticket and masked traces
+        inc_detail = (await client.get(f'/api/v1/incidents/{incident_id}')).json()
+        assert inc_detail['state'] == 'AwaitingApproval'
+        assert inc_detail['pending_ticket'] is not None
+        assert inc_detail['pending_ticket']['action_type'] == 'app_rollback_release'
+        assert len(inc_detail['traces']) >= 3
+        ticket_id = inc_detail['pending_ticket']['id']
+
+        # 6. Approve ticket -> executes rollback to v1 + verifies recovery -> Resolved + AuditLog recorded
+        approve_resp = await client.post(f'/api/v1/approvals/{ticket_id}/approve', json={'approver': 'sre-oncall'})
+        assert approve_resp.status_code == 200
+        resolved = (await client.get(f'/api/v1/incidents/{incident_id}')).json()
+        assert resolved['state'] == 'Resolved'
+
+        # 7. Re-approving same ticket returns 409 Conflict
+        dup_approve = await client.post(f'/api/v1/approvals/{ticket_id}/approve', json={'approver': 'sre-other'})
+        assert dup_approve.status_code == 409
+
+        # 8. Audit log recorded
+        audits = (await client.get('/api/v1/audit-logs')).json()
+        assert any(a['ticket_id'] == ticket_id and a['succeeded'] is True for a in audits)
+
+        # 9. SSE stream replays traces cleanly for completed incident
+        sse_resp = await client.get(f'/api/v1/incidents/{incident_id}/stream')
+        assert sse_resp.status_code == 200
+        assert 'text/event-stream' in sse_resp.headers['content-type']
+        assert 'event: trace' in sse_resp.text

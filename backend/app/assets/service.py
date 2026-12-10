@@ -60,6 +60,22 @@ class AssetService:
         await session.commit()
         return DatasourceRead.model_validate(source)
 
+    async def list_hosts(self, session: AsyncSession) -> list[HostRead]:
+        rows = await session.scalars(select(AssetHost).order_by(AssetHost.created_at.desc()))
+        return [HostRead.model_validate(r) for r in rows]
+
+    async def list_registries(self, session: AsyncSession) -> list[RegistryRead]:
+        rows = await session.scalars(select(AssetRegistry).order_by(AssetRegistry.created_at.desc()))
+        return [RegistryRead.model_validate(r) for r in rows]
+
+    async def list_k8s_clusters(self, session: AsyncSession) -> list[K8sClusterRead]:
+        rows = await session.scalars(select(AssetK8sCluster).order_by(AssetK8sCluster.created_at.desc()))
+        return [K8sClusterRead.model_validate(r) for r in rows]
+
+    async def list_datasources(self, session: AsyncSession) -> list[DatasourceRead]:
+        rows = await session.scalars(select(AssetDatasource).order_by(AssetDatasource.created_at.desc()))
+        return [DatasourceRead.model_validate(r) for r in rows]
+
     async def get_decrypted_host_credentials(self, session: AsyncSession, host_id: UUID) -> HostConnectionSecret:
         host = await required(session, AssetHost, host_id)
         return HostConnectionSecret(host.username, host.auth_type, **json.loads(await self._read(session, host.secret_id)), use_sudo=host.use_sudo)
