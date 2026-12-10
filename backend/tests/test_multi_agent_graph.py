@@ -1,0 +1,256 @@
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+
+from app.agents.graph import AgentBackends, DiagnosisRunner
+from app.agents.state import (
+    ApprovalResumeInput,
+    RCAReport,
+    RemediationProposal,
+    SpecialistEvidence,
+    TriageDecision,
+)
+from app.approvals.service import ApprovalService, StructuredActionPayload
+from app.gateway.executor import ControlledExecutor
+from app.gateway.policy import RemediationActionType
+from app.incidents.ingest import AlertmanagerWebhookPayload, IncidentIngestService
+from app.incidents.models import IncidentState
+
+
+@pytest.mark.asyncio
+async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verifies_recovery(
+    session_factory,
+    db_session,
+    deployed_v1_v2_app,
+    deployment_service,
+    asset_service,
+):
+    ingest = IncidentIngestService()
+    outcome = (
+        await ingest.ingest_alertmanager_payload(
+            db_session,
+            AlertmanagerWebhookPayload.model_validate({
+                'status': 'firing',
+                'alerts': [{
+                    'status': 'firing',
+                    'fingerprint': 'fp-oom-graph-1',
+                    'labels': {'alertname': 'ContainerOOMKilled', 'senvt_app_id': str(deployed_v1_v2_app.id)},
+                    'annotations': {'summary': 'order-api OOMKilled after v2'},
+                }],
+            }),
+        )
+    )[0]
+
+    approval_svc = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
+    scaled_calls: list[dict] = []
+
+    async def fake_k8s_scale(_session, action: StructuredActionPayload) -> str:
+        scaled_calls.append(action.params)
+        return f"Scaled {action.params['deployment_name']} to {action.params['replicas']}"
+
+    executor = ControlledExecutor(
+        approval_service=approval_svc,
+        deployment_service=deployment_service,
+        asset_service=asset_service,
+        custom_handlers={RemediationActionType.K8S_SCALE_DEPLOYMENT: fake_k8s_scale},
+    )
+
+    async def triage_fn(state: dict) -> TriageDecision:
+        if state['round_count'] == 0:
+            assert len(state['recent_deploy_diffs']) >= 1
+            return TriageDecision(
+                need_more_evidence=True,
+                dispatch_specialists=['prometheus', 'k8s', 'host'],
+                hypotheses=['Release v2 introduced a memory regression'],
+                rationale='Detected Release v2 deployed recently; dispatching all 3 read-only specialists',
+            )
+        return TriageDecision(
+            need_more_evidence=False,
+            dispatch_specialists=[],
+            hypotheses=['Confirmed Release v2 OOM regression'],
+            rationale='Evidence converged across Prometheus, K8s, and Host dmesg',
+        )
+
+    async def specialist_fn(role: str, _state: dict) -> SpecialistEvidence:
+        return SpecialistEvidence(
+            agent_role=role,
+            tool_name=f'{role}_readonly_probe',
+            summary=f'{role} confirmed OOM spike right after v2',
+            findings=[f'{role}: memory saturation 100%'],
+            duration_ms=42,
+        )
+
+    async def planner_fn(state: dict) -> RemediationProposal:
+        rca = RCAReport(
+            summary='Release v2 caused OOM crash',
+            root_cause='Memory spike introduced in v2',
+            confidence=0.95,
+            key_evidence=[e['summary'] for e in state['evidences']],
+            caused_by_recent_deploy=True,
+        )
+        if state.get('rejection_guidance') and 'Scale' in state['rejection_guidance']:
+            return RemediationProposal(
+                rca=rca,
+                requires_mutation=True,
+                action=StructuredActionPayload(
+                    action_type=RemediationActionType.K8S_SCALE_DEPLOYMENT,
+                    app_id=deployed_v1_v2_app.id,
+                    cluster_id=None,
+                    params={'namespace': 'default', 'deployment_name': 'order-api', 'replicas': 4},
+                    display_command='kubectl scale deployment/order-api --replicas=4 -n default',
+                    rollback_hint='Scale back to 2 replicas',
+                ),
+            )
+        return RemediationProposal(
+            rca=rca,
+            requires_mutation=True,
+            action=StructuredActionPayload(
+                action_type=RemediationActionType.APP_ROLLBACK_RELEASE,
+                app_id=deployed_v1_v2_app.id,
+                params={'target_version': 1},
+                display_command='Rollback order-api to Release v1',
+                rollback_hint='Re-deploy v2',
+            ),
+        )
+
+    async def verifier_fn(_session, _state: dict) -> tuple[bool, str]:
+        return True, 'Metrics and health endpoint recovered'
+
+    runner = DiagnosisRunner(
+        checkpointer=InMemorySaver(),
+        session_factory=session_factory,
+        deployment_service=deployment_service,
+        approval_service=approval_svc,
+        executor=executor,
+        backends=AgentBackends(
+            triage=triage_fn,
+            specialist=specialist_fn,
+            planner=planner_fn,
+            verifier=verifier_fn,
+        ),
+        verification_cooldown_seconds=0,
+    )
+
+    paused_state = await runner.run_diagnosis(outcome.incident_id)
+    assert paused_state == IncidentState.AWAITING_APPROVAL
+    tickets = await approval_svc.list_for_incident(db_session, outcome.incident_id)
+    assert len(tickets) == 1
+    assert tickets[0].action_type == RemediationActionType.APP_ROLLBACK_RELEASE
+
+    # Reject with guidance -> re-plans to scale replicas to 4 and pauses with 2nd ticket
+    await approval_svc.reject_ticket(db_session, tickets[0].id, approver='sre-lead', guidance='Scale replicas to 4 instead')
+    replanned_state = await runner.resume_after_approval(
+        outcome.incident_id,
+        ApprovalResumeInput(decision='rejected', ticket_id=tickets[0].id, rejection_guidance='Scale replicas to 4 instead'),
+    )
+    assert replanned_state == IncidentState.AWAITING_APPROVAL
+    tickets = await approval_svc.list_for_incident(db_session, outcome.incident_id)
+    assert len(tickets) == 2
+    assert tickets[1].action_type == RemediationActionType.K8S_SCALE_DEPLOYMENT
+
+    # Approve 2nd ticket -> executes -> verifies recovery -> Resolved
+    token = await approval_svc.approve_ticket(db_session, tickets[1].id, approver='sre-lead')
+    final_state = await runner.resume_after_approval(
+        outcome.incident_id,
+        ApprovalResumeInput(decision='approved', ticket_id=tickets[1].id, token=token),
+    )
+    assert final_state == IncidentState.RESOLVED
+    assert scaled_calls == [{'namespace': 'default', 'deployment_name': 'order-api', 'replicas': 4}]
+
+
+@pytest.mark.asyncio
+async def test_failed_post_remediation_verification_escalates_without_blind_retry(
+    session_factory,
+    db_session,
+    deployed_v1_v2_app,
+    deployment_service,
+    asset_service,
+):
+    ingest = IncidentIngestService()
+    inc = await ingest.create_manual_incident(db_session, query='Service still returning 500', app_id=deployed_v1_v2_app.id)
+    approval_svc = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
+    executor = ControlledExecutor(approval_svc, deployment_service, asset_service)
+
+    async def triage_fn(_state):
+        return TriageDecision(need_more_evidence=False, dispatch_specialists=[], hypotheses=['v2 bug'], rationale='fast')
+
+    async def specialist_fn(role, _state):
+        return SpecialistEvidence(agent_role=role, tool_name='probe', summary='err', findings=['500'])
+
+    async def planner_fn(_state):
+        return RemediationProposal(
+            rca=RCAReport(summary='v2 bug', root_cause='v2 bug', confidence=0.9, key_evidence=['500'], caused_by_recent_deploy=True),
+            requires_mutation=True,
+            action=StructuredActionPayload(
+                action_type=RemediationActionType.APP_ROLLBACK_RELEASE,
+                app_id=deployed_v1_v2_app.id,
+                params={'target_version': 1},
+                display_command='Rollback order-api to v1',
+            ),
+        )
+
+    async def still_failing_verifier(_session, _state):
+        return False, 'HTTP 500 still firing after rollback'
+
+    runner = DiagnosisRunner(
+        checkpointer=InMemorySaver(),
+        session_factory=session_factory,
+        deployment_service=deployment_service,
+        approval_service=approval_svc,
+        executor=executor,
+        backends=AgentBackends(triage=triage_fn, specialist=specialist_fn, planner=planner_fn, verifier=still_failing_verifier),
+        verification_cooldown_seconds=0,
+    )
+    assert await runner.run_diagnosis(inc.id) == IncidentState.AWAITING_APPROVAL
+    ticket = (await approval_svc.list_for_incident(db_session, inc.id))[0]
+    token = await approval_svc.approve_ticket(db_session, ticket.id, approver='sre-oncall')
+    final_state = await runner.resume_after_approval(
+        inc.id,
+        ApprovalResumeInput(decision='approved', ticket_id=ticket.id, token=token),
+    )
+    assert final_state == IncidentState.ESCALATED
+    assert len(await approval_svc.list_for_incident(db_session, inc.id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_graph_stops_investigating_at_max_rounds_circuit_breaker(
+    session_factory,
+    db_session,
+    deployed_v1_v2_app,
+    deployment_service,
+    asset_service,
+):
+    ingest = IncidentIngestService()
+    inc = await ingest.create_manual_incident(db_session, query='Intermittent latency', app_id=deployed_v1_v2_app.id)
+    approval_svc = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
+    executor = ControlledExecutor(approval_svc, deployment_service, asset_service)
+
+    async def endless_triage(_state):
+        return TriageDecision(
+            need_more_evidence=True,
+            dispatch_specialists=['prometheus'],
+            hypotheses=['Still investigating'],
+            rationale='Need more samples',
+        )
+
+    async def specialist_fn(role, _state):
+        return SpecialistEvidence(agent_role=role, tool_name='prom_query_instant', summary='noisy', findings=['p99 elevated'])
+
+    async def planner_fn(_state):
+        return RemediationProposal(
+            rca=RCAReport(summary='Inconclusive', root_cause='Transient spike', confidence=0.5, key_evidence=['p99'], caused_by_recent_deploy=False),
+            requires_mutation=False,
+            action=None,
+        )
+
+    runner = DiagnosisRunner(
+        checkpointer=InMemorySaver(),
+        session_factory=session_factory,
+        deployment_service=deployment_service,
+        approval_service=approval_svc,
+        executor=executor,
+        backends=AgentBackends(triage=endless_triage, specialist=specialist_fn, planner=planner_fn),
+        verification_cooldown_seconds=0,
+    )
+    final_state = await runner.run_diagnosis(inc.id)
+    assert runner.last_round_count == 6
+    assert final_state == IncidentState.RESOLVED
