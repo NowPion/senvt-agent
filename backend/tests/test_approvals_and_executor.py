@@ -1,0 +1,166 @@
+import asyncio
+from datetime import timedelta
+from uuid import uuid4
+
+import pytest
+
+from app.assets.models import EnvironmentType
+from app.deployments.schemas import ReleaseCreate
+from app.gateway.policy import RemediationActionType
+from app.approvals.models import TicketStatus
+from app.approvals.service import (
+    ApprovalService,
+    DriftDetectedError,
+    StructuredActionPayload,
+    TicketConflictError,
+    TokenVerificationError,
+)
+from app.gateway.executor import ControlledExecutor
+
+
+@pytest.mark.asyncio
+async def test_concurrent_approval_grants_single_one_time_token(session_factory, deployed_v1_v2_app):
+    svc = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
+    action = StructuredActionPayload(
+        action_type=RemediationActionType.APP_ROLLBACK_RELEASE,
+        app_id=deployed_v1_v2_app.id,
+        host_id=None,
+        cluster_id=None,
+        params={'target_version': 1},
+        display_command='Rollback order-api from v2 to v1',
+        rollback_hint='Re-deploy v2',
+    )
+    async with session_factory() as s:
+        ticket = await svc.create_ticket(
+            s,
+            incident_id=uuid4(),
+            action=action,
+            env=EnvironmentType.PROD,
+            baseline_fingerprint='release:v2',
+            ttl_minutes=30,
+        )
+
+    async def try_approve(user: str):
+        async with session_factory() as s:
+            return await svc.approve_ticket(s, ticket.id, approver=user)
+
+    results = await asyncio.gather(try_approve('sre-a'), try_approve('sre-b'), return_exceptions=True)
+    tokens = [r for r in results if not isinstance(r, Exception)]
+    conflicts = [r for r in results if isinstance(r, TicketConflictError)]
+    assert len(tokens) == 1
+    assert len(conflicts) == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_ticket_aborts_on_release_version_drift(
+    db_session,
+    deployed_v1_v2_app,
+    deployment_service,
+    asset_service,
+):
+    approval_svc = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
+    executor = ControlledExecutor(
+        approval_service=approval_svc,
+        deployment_service=deployment_service,
+        asset_service=asset_service,
+    )
+    action = StructuredActionPayload(
+        action_type=RemediationActionType.APP_ROLLBACK_RELEASE,
+        app_id=deployed_v1_v2_app.id,
+        host_id=None,
+        cluster_id=None,
+        params={'target_version': 1},
+        display_command='Rollback order-api from v2 to v1',
+        rollback_hint='Re-deploy v2',
+    )
+    ticket = await approval_svc.create_ticket(
+        db_session,
+        incident_id=uuid4(),
+        action=action,
+        env=EnvironmentType.PROD,
+        baseline_fingerprint='release:v2',
+        ttl_minutes=30,
+    )
+    token = await approval_svc.approve_ticket(db_session, ticket.id, approver='sre-lead')
+
+    # Simulate another engineer manually releasing v3 while ticket waited
+    await deployment_service.deploy_release(
+        db_session,
+        deployed_v1_v2_app.id,
+        ReleaseCreate(artifact_content='services:\n  api:\n    image: app:v3\n', env_vars={}, secret_vars={}, note='manual v3'),
+        operator='manual-dev',
+    )
+
+    with pytest.raises(DriftDetectedError):
+        await executor.execute_approved_action(db_session, ticket.id, token)
+
+
+@pytest.mark.asyncio
+async def test_execute_approved_rollback_succeeds_once_and_records_audit_log(
+    db_session,
+    deployed_v1_v2_app,
+    deployment_service,
+    asset_service,
+):
+    approval_svc = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
+    executor = ControlledExecutor(
+        approval_service=approval_svc,
+        deployment_service=deployment_service,
+        asset_service=asset_service,
+    )
+    action = StructuredActionPayload(
+        action_type=RemediationActionType.APP_ROLLBACK_RELEASE,
+        app_id=deployed_v1_v2_app.id,
+        host_id=None,
+        cluster_id=None,
+        params={'target_version': 1},
+        display_command='Rollback order-api from v2 to v1',
+        rollback_hint='Re-deploy v2',
+    )
+    ticket = await approval_svc.create_ticket(
+        db_session,
+        incident_id=uuid4(),
+        action=action,
+        env=EnvironmentType.PROD,
+        baseline_fingerprint='release:v2',
+        ttl_minutes=30,
+    )
+    token = await approval_svc.approve_ticket(db_session, ticket.id, approver='sre-lead')
+    result = await executor.execute_approved_action(db_session, ticket.id, token)
+    assert result.succeeded is True
+    assert await deployment_service.get_active_release_fingerprint(db_session, deployed_v1_v2_app.id) == 'release:v3'
+
+    # Replaying the exact same one-time token must fail
+    with pytest.raises(TokenVerificationError):
+        await executor.execute_approved_action(db_session, ticket.id, token)
+
+    audits = await executor.list_audit_logs(db_session)
+    assert len(audits) == 1
+    assert audits[0].ticket_id == ticket.id
+    assert audits[0].approver == 'sre-lead'
+
+
+@pytest.mark.asyncio
+async def test_expired_ticket_cannot_be_approved(db_session, deployed_v1_v2_app):
+    svc = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
+    action = StructuredActionPayload(
+        action_type=RemediationActionType.APP_ROLLBACK_RELEASE,
+        app_id=deployed_v1_v2_app.id,
+        host_id=None,
+        cluster_id=None,
+        params={'target_version': 1},
+        display_command='Rollback order-api from v2 to v1',
+        rollback_hint='Re-deploy v2',
+    )
+    ticket = await svc.create_ticket(
+        db_session,
+        incident_id=uuid4(),
+        action=action,
+        env=EnvironmentType.PROD,
+        baseline_fingerprint='release:v2',
+        ttl_minutes=-1,
+    )
+    with pytest.raises(TicketConflictError):
+        await svc.approve_ticket(db_session, ticket.id, approver='sre-late')
+    refreshed = await svc.get_ticket(db_session, ticket.id)
+    assert refreshed.status == TicketStatus.EXPIRED

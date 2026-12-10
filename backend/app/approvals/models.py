@@ -1,0 +1,50 @@
+from datetime import datetime
+from enum import StrEnum
+from uuid import UUID
+
+from sqlalchemy import JSON
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.assets.models import EnvironmentType
+from app.db import Record
+from app.gateway.policy import RemediationActionType, RiskLevel
+
+
+class TicketStatus(StrEnum):
+    PENDING = 'PENDING'
+    APPROVED = 'APPROVED'
+    REJECTED = 'REJECTED'
+    EXPIRED = 'EXPIRED'
+
+
+class ApprovalTicket(Record):
+    __tablename__ = 'approval_tickets'
+    incident_id: Mapped[UUID] = mapped_column(index=True)
+    action_type: Mapped[RemediationActionType]
+    action_payload: Mapped[dict] = mapped_column(JSON)
+    payload_sha256: Mapped[str]
+    display_command: Mapped[str]
+    rollback_hint: Mapped[str]
+    env: Mapped[EnvironmentType]
+    baseline_fingerprint: Mapped[str]
+    status: Mapped[TicketStatus] = mapped_column(default=TicketStatus.PENDING, index=True)
+    expires_at: Mapped[datetime]
+    approver: Mapped[str | None] = mapped_column(default=None)
+    decided_at: Mapped[datetime | None] = mapped_column(default=None)
+    rejection_guidance: Mapped[str | None] = mapped_column(default=None)
+    token_jti: Mapped[str | None] = mapped_column(default=None)
+    token_consumed_at: Mapped[datetime | None] = mapped_column(default=None)
+
+
+class AuditLog(Record):
+    __tablename__ = 'audit_logs'
+    incident_id: Mapped[UUID | None] = mapped_column(default=None, index=True)
+    ticket_id: Mapped[UUID | None] = mapped_column(default=None, index=True)
+    actor: Mapped[str]
+    approver: Mapped[str | None] = mapped_column(default=None)
+    risk_level: Mapped[RiskLevel]
+    action_type: Mapped[str]
+    target_summary: Mapped[str]
+    command_summary: Mapped[str]
+    succeeded: Mapped[bool]
+    output: Mapped[str]

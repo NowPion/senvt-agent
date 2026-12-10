@@ -1,0 +1,245 @@
+from datetime import datetime, timedelta
+import hashlib
+import hmac
+import json
+from typing import Any
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import desc, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.approvals.models import ApprovalTicket, TicketStatus
+from app.assets.models import EnvironmentType
+from app.db import required, utcnow
+from app.gateway.policy import PolicyEngine, RemediationActionType, RiskLevel
+
+
+class TicketConflictError(RuntimeError):
+    pass
+
+
+class TokenVerificationError(PermissionError):
+    pass
+
+
+class DriftDetectedError(RuntimeError):
+    pass
+
+
+class StructuredActionPayload(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    action_type: RemediationActionType
+    app_id: UUID | None = None
+    host_id: UUID | None = None
+    cluster_id: UUID | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+    display_command: str
+    rollback_hint: str = ''
+
+
+class OneTimeExecutionToken(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    jti: str
+    ticket_id: UUID
+    payload_sha256: str
+    expires_at: datetime
+    signature: str
+
+
+def canonical_payload_sha256(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class ApprovalService:
+    def __init__(self, signing_key: bytes | str):
+        self._key = signing_key.encode('utf-8') if isinstance(signing_key, str) else signing_key
+
+    def _sign(self, jti: str, ticket_id: UUID, payload_sha256: str, expires_at: datetime) -> str:
+        msg = f'{jti}:{ticket_id}:{payload_sha256}:{int(expires_at.timestamp())}'.encode('utf-8')
+        return hmac.new(self._key, msg, hashlib.sha256).hexdigest()
+
+    async def create_ticket(
+        self,
+        session: AsyncSession,
+        incident_id: UUID,
+        action: StructuredActionPayload,
+        env: EnvironmentType,
+        baseline_fingerprint: str,
+        ttl_minutes: int = 30,
+    ) -> ApprovalTicket:
+        decision = PolicyEngine.classify_tool_call(action.action_type, action.params, env=env)
+        if decision.risk == RiskLevel.L3_FORBIDDEN:
+            raise PermissionError(f'Forbidden action cannot be queued for approval: {decision.reason}')
+
+        payload_dict = action.model_dump(mode='json')
+        payload_hash = canonical_payload_sha256(payload_dict)
+        ticket = ApprovalTicket(
+            incident_id=incident_id,
+            action_type=action.action_type,
+            action_payload=payload_dict,
+            payload_sha256=payload_hash,
+            display_command=action.display_command,
+            rollback_hint=action.rollback_hint,
+            env=env,
+            baseline_fingerprint=baseline_fingerprint,
+            status=TicketStatus.PENDING,
+            expires_at=utcnow() + timedelta(minutes=ttl_minutes),
+        )
+        session.add(ticket)
+        await session.commit()
+        await session.refresh(ticket)
+        return ticket
+
+    async def get_ticket(self, session: AsyncSession, ticket_id: UUID) -> ApprovalTicket:
+        return await required(session, ApprovalTicket, ticket_id)
+
+    async def list_tickets(self, session: AsyncSession, status: TicketStatus | None = None) -> list[ApprovalTicket]:
+        stmt = select(ApprovalTicket).order_by(desc(ApprovalTicket.created_at))
+        if status is not None:
+            stmt = stmt.where(ApprovalTicket.status == status)
+        return list(await session.scalars(stmt))
+
+    async def list_for_incident(self, session: AsyncSession, incident_id: UUID) -> list[ApprovalTicket]:
+        rows = await session.scalars(
+            select(ApprovalTicket)
+            .where(ApprovalTicket.incident_id == incident_id)
+            .order_by(ApprovalTicket.created_at.asc())
+        )
+        return list(rows)
+
+    async def approve_ticket(
+        self,
+        session: AsyncSession,
+        ticket_id: UUID,
+        approver: str,
+    ) -> OneTimeExecutionToken:
+        now = utcnow()
+        jti = uuid4().hex
+        result = await session.execute(
+            update(ApprovalTicket)
+            .where(
+                ApprovalTicket.id == ticket_id,
+                ApprovalTicket.status == TicketStatus.PENDING,
+                ApprovalTicket.expires_at > now,
+            )
+            .values(
+                status=TicketStatus.APPROVED,
+                approver=approver,
+                decided_at=now,
+                token_jti=jti,
+            )
+        )
+        if result.rowcount != 1:
+            await session.execute(
+                update(ApprovalTicket)
+                .where(
+                    ApprovalTicket.id == ticket_id,
+                    ApprovalTicket.status == TicketStatus.PENDING,
+                    ApprovalTicket.expires_at <= now,
+                )
+                .values(status=TicketStatus.EXPIRED, decided_at=now)
+            )
+            await session.commit()
+            raise TicketConflictError(f'Ticket {ticket_id} is no longer PENDING or has expired')
+
+        await session.commit()
+        ticket = await required(session, ApprovalTicket, ticket_id)
+        token_exp = now + timedelta(minutes=5)
+        sig = self._sign(jti, ticket.id, ticket.payload_sha256, token_exp)
+        return OneTimeExecutionToken(
+            jti=jti,
+            ticket_id=ticket.id,
+            payload_sha256=ticket.payload_sha256,
+            expires_at=token_exp,
+            signature=sig,
+        )
+
+    async def reject_ticket(
+        self,
+        session: AsyncSession,
+        ticket_id: UUID,
+        approver: str,
+        guidance: str,
+    ) -> ApprovalTicket:
+        now = utcnow()
+        result = await session.execute(
+            update(ApprovalTicket)
+            .where(
+                ApprovalTicket.id == ticket_id,
+                ApprovalTicket.status == TicketStatus.PENDING,
+                ApprovalTicket.expires_at > now,
+            )
+            .values(
+                status=TicketStatus.REJECTED,
+                approver=approver,
+                decided_at=now,
+                rejection_guidance=guidance,
+            )
+        )
+        if result.rowcount != 1:
+            await session.commit()
+            raise TicketConflictError(f'Ticket {ticket_id} cannot be rejected because it is not PENDING')
+        await session.commit()
+        return await required(session, ApprovalTicket, ticket_id)
+
+    async def escalate_ticket(
+        self,
+        session: AsyncSession,
+        ticket_id: UUID,
+        operator: str,
+    ) -> ApprovalTicket:
+        now = utcnow()
+        await session.execute(
+            update(ApprovalTicket)
+            .where(
+                ApprovalTicket.id == ticket_id,
+                ApprovalTicket.status == TicketStatus.PENDING,
+            )
+            .values(
+                status=TicketStatus.REJECTED,
+                approver=operator,
+                decided_at=now,
+                rejection_guidance='Escalated to human operator',
+            )
+        )
+        await session.commit()
+        return await required(session, ApprovalTicket, ticket_id)
+
+    async def verify_and_consume_token(
+        self,
+        session: AsyncSession,
+        ticket_id: UUID,
+        token: OneTimeExecutionToken,
+    ) -> ApprovalTicket:
+        now = utcnow()
+        if token.ticket_id != ticket_id or token.expires_at <= now:
+            raise TokenVerificationError('Execution token is expired or bound to a different ticket')
+
+        expected_sig = self._sign(token.jti, token.ticket_id, token.payload_sha256, token.expires_at)
+        if not hmac.compare_digest(expected_sig, token.signature):
+            raise TokenVerificationError('Execution token HMAC signature mismatch')
+
+        ticket = await required(session, ApprovalTicket, ticket_id)
+        computed_hash = canonical_payload_sha256(ticket.action_payload)
+        if computed_hash != ticket.payload_sha256 or computed_hash != token.payload_sha256:
+            raise TokenVerificationError('Ticket payload hash tampered after approval')
+
+        result = await session.execute(
+            update(ApprovalTicket)
+            .where(
+                ApprovalTicket.id == ticket_id,
+                ApprovalTicket.status == TicketStatus.APPROVED,
+                ApprovalTicket.token_jti == token.jti,
+                ApprovalTicket.token_consumed_at.is_(None),
+            )
+            .values(token_consumed_at=now)
+        )
+        if result.rowcount != 1:
+            await session.commit()
+            raise TokenVerificationError('Execution token already consumed or ticket not approved')
+
+        await session.commit()
+        await session.refresh(ticket)
+        return ticket
