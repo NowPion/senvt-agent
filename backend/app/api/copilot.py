@@ -1,0 +1,140 @@
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import AppContainer, get_container, get_session
+from app.approvals.service import DriftDetectedError, TicketConflictError
+from app.copilot.service import (
+    CopilotMessageRead,
+    CopilotSessionDetailRead,
+    CopilotSessionRead,
+    ProposedTicketRead,
+)
+
+router = APIRouter(prefix='/api/v1/copilot', tags=['copilot'])
+
+
+class CreateCopilotSessionRequest(BaseModel):
+    title: str = '新运维对话'
+    host_id: UUID | None = None
+    app_id: UUID | None = None
+    cluster_id: UUID | None = None
+
+
+class SendCopilotMessageRequest(BaseModel):
+    content: str
+    host_id: UUID | None = None
+    app_id: UUID | None = None
+
+
+class InlineTicketDecisionRequest(BaseModel):
+    approver: str = 'operator'
+    guidance: str = '操作员已取消该操作'
+
+
+@router.get('/sessions', response_model=list[CopilotSessionRead])
+async def list_copilot_sessions(
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    return await container.copilot_service.list_sessions(session)
+
+
+@router.post('/sessions', response_model=CopilotSessionRead, status_code=status.HTTP_201_CREATED)
+async def create_copilot_session(
+    body: CreateCopilotSessionRequest,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    return await container.copilot_service.create_session(
+        session,
+        title=body.title,
+        host_id=body.host_id,
+        app_id=body.app_id,
+        cluster_id=body.cluster_id,
+    )
+
+
+@router.get('/sessions/{session_id}', response_model=CopilotSessionDetailRead)
+async def get_copilot_session(
+    session_id: UUID,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    try:
+        return await container.copilot_service.get_session_detail(session, session_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.delete('/sessions/{session_id}', status_code=status.HTTP_204_NO_CONTENT)
+async def delete_copilot_session(
+    session_id: UUID,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    try:
+        await container.copilot_service.delete_session(session, session_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post('/sessions/{session_id}/messages', response_model=CopilotMessageRead)
+async def send_copilot_message(
+    session_id: UUID,
+    body: SendCopilotMessageRequest,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    try:
+        return await container.copilot_service.send_message(
+            session,
+            session_id,
+            body.content,
+            host_id=body.host_id,
+            app_id=body.app_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post('/sessions/{session_id}/tickets/{ticket_id}/approve', response_model=CopilotMessageRead)
+async def approve_copilot_ticket(
+    session_id: UUID,
+    ticket_id: UUID,
+    body: InlineTicketDecisionRequest,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    try:
+        return await container.copilot_service.approve_inline_ticket(
+            session, session_id, ticket_id, approver=body.approver
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (TicketConflictError, DriftDetectedError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.post('/sessions/{session_id}/tickets/{ticket_id}/reject', response_model=ProposedTicketRead)
+async def reject_copilot_ticket(
+    session_id: UUID,
+    ticket_id: UUID,
+    body: InlineTicketDecisionRequest,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    try:
+        return await container.copilot_service.reject_inline_ticket(
+            session, session_id, ticket_id, approver=body.approver, guidance=body.guidance
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TicketConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc

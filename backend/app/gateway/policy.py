@@ -26,6 +26,7 @@ class RemediationActionType(StrEnum):
     DOCKER_RESTART_CONTAINER = 'docker_restart_container'
     HOST_SYSTEMCTL_RESTART = 'host_systemctl_restart'
     HOST_CLEAN_LOG_DIR = 'host_clean_log_dir'
+    HOST_CUSTOM_COMMAND = 'host_custom_command'
 
 
 @dataclass(frozen=True)
@@ -75,7 +76,26 @@ L0_READONLY_TOOLS = frozenset({
     'host_dmesg_journal_logs',
     'docker_ps_inspect',
     'docker_logs_stats',
+    'docker_inspect_container',
+    'docker_stats_snapshot',
+    'host_http_probe',
+    'host_read_config_file',
 })
+
+L3_CUSTOM_COMMAND_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r'(?i)\brm\s+-[^\s]*r[^\s]*f[^\s]*\s+/(?:\*|\s|$)'),
+    re.compile(r'(?i)\brm\s+-[^\s]*f[^\s]*r[^\s]*\s+/(?:\*|\s|$)'),
+    re.compile(r'(?i)\brm\s+-rf\s+/(?:etc|usr|bin|sbin|lib|var|boot|root|home)?(?:\s|/|$)'),
+    re.compile(r'(?i)\bmkfs(?:\.[a-z0-9]+)?\b'),
+    re.compile(r'(?i)\bdd\s+.*of=/dev/'),
+    re.compile(r'(?i)>\s*/dev/(?:sd|vd|nvme|hd)'),
+    re.compile(r'(?i)\b(?:shutdown|reboot|poweroff|halt|init\s+0|init\s+6)\b'),
+    re.compile(r'(?i)\b(?:curl|wget)\b[^|]*\|\s*(?:ba|z|da)?sh\b'),
+    re.compile(r'(?i):\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;'),
+    re.compile(r'(?i)\bchmod\s+-R\s+777\s+/'),
+    re.compile(r'(?i)/etc/shadow\b'),
+    re.compile(r'(?i)/\.ssh/'),
+)
 
 
 def _deny(reason: str) -> PolicyDecision:
@@ -174,6 +194,22 @@ class PolicyEngine:
             normalized = PurePosixPath(raw_path)
             if not raw_path.startswith('/var/log/') or '..' in normalized.parts:
                 return _deny('Log cleanup is strictly restricted to subdirectories under /var/log/')
+
+        if action == RemediationActionType.HOST_CUSTOM_COMMAND:
+            raw_cmd = str(args.get('command', '')).strip()
+            if not raw_cmd:
+                return _deny('Custom command cannot be empty')
+            if '\x00' in raw_cmd or '\n' in raw_cmd or '\r' in raw_cmd:
+                return _deny('Multi-line or control characters are forbidden in custom command')
+            for pattern in L3_CUSTOM_COMMAND_PATTERNS:
+                if pattern.search(raw_cmd):
+                    return _deny(f'Destructive or credential-exposing command blocked (L3): {raw_cmd[:80]}')
+            return PolicyDecision(
+                risk=RiskLevel.L2_HIGH_RISK,
+                allowed_immediately=False,
+                requires_approval=True,
+                reason='Custom host command strictly requires L2 human approval in all environments',
+            )
 
         if env == EnvironmentType.PROD:
             return PolicyDecision(

@@ -1,12 +1,21 @@
 import type {
+  AlertWebhookRead,
   ApplicationRead,
+  AppProbeResult,
   AuditLogRead,
+  ContainerLogsResponse,
+  CopilotMessageRead,
+  CopilotSessionDetailRead,
+  CopilotSessionRead,
   DatasourceRead,
   HostCapabilities,
+  HostCommandResponse,
+  HostLiveSnapshot,
   HostRead,
   IncidentDetailRead,
   IncidentListItem,
   K8sClusterRead,
+  ProposedTicketRead,
   RCAReport,
   RegistryRead,
   ReleaseRead,
@@ -137,6 +146,68 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ target_version: targetVersion, operator }),
     }),
+  probeAppNow: (appId: string) => request<AppProbeResult>(`/api/v1/apps/${appId}/probe-now`, { method: 'POST' }),
+  deleteApp: (appId: string) => requestVoid(`/api/v1/apps/${appId}`, { method: 'DELETE' }),
+
+  // Live Host Ops & Docker Control
+  getHostLive: (hostId: string) => request<HostLiveSnapshot>(`/api/v1/hosts/${hostId}/live`),
+  getContainerLogs: (hostId: string, containerName: string, tail = 150) =>
+    request<ContainerLogsResponse>(
+      `/api/v1/hosts/${hostId}/containers/${encodeURIComponent(containerName)}/logs?tail=${tail}`,
+    ),
+  runContainerAction: (hostId: string, containerName: string, action: 'restart' | 'start' | 'stop', operator = 'operator') =>
+    request<HostCommandResponse>(
+      `/api/v1/hosts/${hostId}/containers/${encodeURIComponent(containerName)}/action`,
+      { method: 'POST', body: JSON.stringify({ action, operator }) },
+    ),
+  runHostQuickCommand: (hostId: string, command: string, operator = 'operator') =>
+    request<HostCommandResponse>(`/api/v1/hosts/${hostId}/exec`, {
+      method: 'POST',
+      body: JSON.stringify({ command, operator }),
+    }),
+  importContainerAsApp: (
+    hostId: string,
+    containerName: string,
+    payload: { display_name?: string | null; healthcheck_url?: string | null },
+  ) =>
+    request<ApplicationRead>(
+      `/api/v1/hosts/${hostId}/containers/${encodeURIComponent(containerName)}/import-app`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  // Multi-turn AI Ops Copilot
+  listCopilotSessions: () => request<CopilotSessionRead[]>('/api/v1/copilot/sessions'),
+  createCopilotSession: (payload: {
+    title?: string;
+    host_id?: string | null;
+    app_id?: string | null;
+    cluster_id?: string | null;
+  }) => request<CopilotSessionRead>('/api/v1/copilot/sessions', { method: 'POST', body: JSON.stringify(payload) }),
+  getCopilotSession: (sessionId: string) => request<CopilotSessionDetailRead>(`/api/v1/copilot/sessions/${sessionId}`),
+  deleteCopilotSession: (sessionId: string) => requestVoid(`/api/v1/copilot/sessions/${sessionId}`, { method: 'DELETE' }),
+  sendCopilotMessage: (sessionId: string, payload: { content: string; host_id?: string | null; app_id?: string | null }) =>
+    request<CopilotMessageRead>(`/api/v1/copilot/sessions/${sessionId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  approveCopilotTicket: (sessionId: string, ticketId: string, approver = 'operator') =>
+    request<CopilotMessageRead>(`/api/v1/copilot/sessions/${sessionId}/tickets/${ticketId}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ approver }),
+    }),
+  rejectCopilotTicket: (sessionId: string, ticketId: string, approver = 'operator', guidance = '操作员已取消') =>
+    request<ProposedTicketRead>(`/api/v1/copilot/sessions/${sessionId}/tickets/${ticketId}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ approver, guidance }),
+    }),
+
+  // Alert Notification Webhooks
+  listAlertWebhooks: () => request<AlertWebhookRead[]>('/api/v1/notifications/webhooks'),
+  createAlertWebhook: (payload: { name: string; provider: string; url: string; enabled?: boolean }) =>
+    request<AlertWebhookRead>('/api/v1/notifications/webhooks', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteAlertWebhook: (webhookId: string) => requestVoid(`/api/v1/notifications/webhooks/${webhookId}`, { method: 'DELETE' }),
+  testAlertWebhook: (webhookId: string) =>
+    request<{ ok: boolean; detail: string }>(`/api/v1/notifications/webhooks/${webhookId}/test`, { method: 'POST' }),
 
   // Incidents & Diagnosis
   listIncidents: () => request<IncidentListItem[]>('/api/v1/incidents'),

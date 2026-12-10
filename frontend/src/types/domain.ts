@@ -162,3 +162,129 @@ export interface AuditLogRead {
   output: string;
   created_at: string;
 }
+
+export interface HostLiveMetrics {
+  hostname: string;
+  os_kernel: string;
+  uptime_text: string;
+  load_1m: number;
+  load_5m: number;
+  load_15m: number;
+  cpu_cores: number;
+  mem_total_mb: number;
+  mem_used_mb: number;
+  mem_available_mb: number;
+  mem_used_pct: number;
+  disk_size: string;
+  disk_used: string;
+  disk_avail: string;
+  disk_used_pct: number;
+}
+
+export interface LiveContainerInfo {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  health: string;
+  ports: string;
+  published_ports: number[];
+  cpu_pct: string;
+  mem_usage: string;
+  mem_pct: string;
+  net_io: string;
+  pids: string;
+  compose_project: string;
+  compose_workdir: string;
+  managed_app_id: string | null;
+}
+
+export interface HostLiveSnapshot {
+  host_id: string;
+  host_name: string;
+  host_ip: string;
+  env: EnvironmentType;
+  metrics: HostLiveMetrics;
+  containers: LiveContainerInfo[];
+  listening_ports: string[];
+  top_processes: string[];
+  collected_at: string;
+}
+
+export interface ContainerLogsResponse {
+  host_id: string;
+  container_name: string;
+  logs: string;
+  collected_at: string;
+}
+
+export interface HostCommandResponse {
+  command: string;
+  exit_status: number;
+  output: string;
+  risk_level: RiskLevel;
+  audit_log_id: string | null;
+}
+
+export interface ToolRunItem {
+  tool_name: string;
+  args: Record<string, unknown>;
+  output: string;
+  duration_ms: number;
+  succeeded: boolean;
+}
+
+export interface ProposedTicketRead {
+  id: string;
+  action_type: string;
+  display_command: string;
+  rollback_hint: string;
+  env: EnvironmentType;
+  status: TicketStatus;
+  expires_at: string;
+  approver: string | null;
+  execution_output: string | null;
+  execution_succeeded: boolean | null;
+}
+
+export interface CopilotSessionRead {
+  id: string;
+  title: string;
+  host_id: string | null;
+  app_id: string | null;
+  cluster_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CopilotMessageRead {
+  id: string;
+  session_id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  tool_runs: ToolRunItem[];
+  proposed_ticket: ProposedTicketRead | null;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface CopilotSessionDetailRead extends CopilotSessionRead {
+  messages: CopilotMessageRead[];
+}
+
+export interface AlertWebhookRead {
+  id: string;
+  name: string;
+  provider: 'feishu' | 'wecom' | 'dingtalk' | 'generic';
+  url: string;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface AppProbeResult {
+  app_id: string;
+  healthy: boolean;
+  detail: string;
+  healthcheck_url: string | null;
+}

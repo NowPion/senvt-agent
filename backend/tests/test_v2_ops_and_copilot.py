@@ -1,0 +1,294 @@
+from uuid import UUID
+
+from httpx import ASGITransport, AsyncClient
+from langchain_core.messages import AIMessage
+import pytest
+
+from app.approvals.models import AuditLog, TicketStatus
+from app.approvals.service import ApprovalService
+from app.assets.host_ops import HostOpsService, parse_containers, parse_live_metrics
+from app.assets.models import EnvironmentType
+from app.copilot.service import CopilotService
+from app.gateway.executor import ControlledExecutor
+from app.gateway.host_tools import HostReadonlyToolset
+from app.gateway.policy import RemediationActionType, RiskLevel
+from app.incidents.ingest import IncidentIngestService
+from app.incidents.notifier import AlertNotifierService, AlertWebhookCreate, format_webhook_payload
+from app.incidents.prober import HealthProberService
+from app.main import create_app
+
+
+def test_parse_live_metrics_and_containers():
+    metrics = parse_live_metrics(
+        'demo-node\nLinux 5.15.0-191-generic\n',
+        ' 21:40:00 up 51 days, 14:22,  1 user,  load average: 0.12, 0.08, 0.03',
+        '              total        used        free      shared  buff/cache   available\nMem:           1736         515         180          12        1041        1042\n',
+        'Filesystem      Size  Used Avail Use% Mounted on\n/dev/vda3        40G  4.4G   33G  12% /\n',
+        '2\n',
+    )
+    assert metrics.hostname == 'demo-node'
+    assert metrics.cpu_cores == 2
+    assert metrics.load_1m == 0.12
+    assert metrics.mem_total_mb == 1736
+    assert metrics.mem_used_mb == 515
+    assert metrics.disk_used_pct == 12.0
+
+    ps_out = (
+        'abc123def456||demo-api||demo-web:v1||running||Up 5 days (healthy)||0.0.0.0:9090->9090/tcp||demo||/opt/demo\n'
+        'def456abc123||demo-proxy||caddy:2-alpine||running||Up 5 days||0.0.0.0:80->80/tcp, [::]:80->80/tcp||demo||/opt/demo\n'
+    )
+    stats_out = (
+        'demo-api||0.35%||18MiB / 1.7GiB||1.05%||1.2MB / 800kB||9\n'
+        'demo-proxy||0.10%||12MiB / 1.7GiB||0.70%||4.5MB / 3.1MB||7\n'
+    )
+    containers = parse_containers(ps_out, stats_out)
+    assert len(containers) == 2
+    assert containers[0].name == 'demo-api'
+    assert containers[0].health == 'healthy'
+    assert containers[0].published_ports == [9090]
+    assert containers[0].cpu_pct == '0.35%'
+    assert containers[1].published_ports == [80]
+    assert containers[1].compose_workdir == '/opt/demo'
+
+
+@pytest.mark.asyncio
+async def test_host_ops_live_action_quick_command_and_reverse_import(
+    db_session,
+    asset_service,
+    deployment_service,
+    sample_prod_host,
+):
+    executed: list[str] = []
+
+    async def fake_exec(cmd: str) -> tuple[int, str]:
+        executed.append(cmd)
+        if cmd == 'hostname':
+            return 0, 'prod-01'
+        if cmd == 'uname -sr':
+            return 0, 'Linux 6.1'
+        if cmd == 'uptime':
+            return 0, 'up 3 days, 1 user, load average: 0.20, 0.15, 0.10'
+        if cmd == 'free -m':
+            return 0, 'Mem: 4096 1024 2048 0 1024 3072'
+        if cmd == 'df -h /':
+            return 0, 'Filesystem Size Used Avail Use% Mounted on\n/dev/vda1 50G 10G 40G 20% /'
+        if cmd == 'getconf _NPROCESSORS_ONLN':
+            return 0, '4'
+        if cmd.startswith('docker ps'):
+            return 0, 'abc123||caddy||caddy:2||running||Up 2 days||0.0.0.0:80->80/tcp||web||/opt/web'
+        if cmd.startswith('docker stats'):
+            return 0, 'caddy||0.20%||15MiB / 4GiB||0.38%||1MB / 1MB||6'
+        if cmd.startswith('docker logs'):
+            return 0, '2026-12-10T10:00:00Z caddy serving :80'
+        if cmd.startswith('docker restart'):
+            return 0, 'caddy'
+        return 0, 'ok'
+
+    ops = HostOpsService(asset_service, deployment_service, executor_factory=lambda _hid: fake_exec)
+    snap = await ops.get_live_snapshot(db_session, sample_prod_host.id)
+    assert snap.metrics.cpu_cores == 4
+    assert len(snap.containers) == 1
+    assert snap.containers[0].name == 'caddy'
+
+    logs = await ops.get_container_logs(db_session, sample_prod_host.id, 'caddy', tail=50)
+    assert 'caddy serving :80' in logs.logs
+
+    act = await ops.container_action(db_session, sample_prod_host.id, 'caddy', 'restart', operator='alice')
+    assert act.exit_status == 0
+    assert act.audit_log_id is not None
+    audit_row = await db_session.get(AuditLog, act.audit_log_id)
+    assert audit_row is not None and audit_row.actor == 'alice'
+
+    # Quick command: L0 read-only runs directly; L3 destructive is blocked
+    ro_res = await ops.run_quick_command(db_session, sample_prod_host.id, 'uptime')
+    assert ro_res.risk_level == RiskLevel.L0_READONLY
+    with pytest.raises(PermissionError):
+        await ops.run_quick_command(db_session, sample_prod_host.id, 'rm -rf /')
+
+    # Reverse import container into managed Application
+    imported = await ops.import_container_as_app(
+        db_session,
+        sample_prod_host.id,
+        'caddy',
+        healthcheck_url='docker://caddy',
+    )
+    assert imported.host_id == sample_prod_host.id
+    assert imported.healthcheck_url == 'docker://caddy'
+
+    # Live snapshot now detects managed_app_id
+    snap2 = await ops.get_live_snapshot(db_session, sample_prod_host.id)
+    assert snap2.containers[0].managed_app_id == imported.id
+
+
+@pytest.mark.asyncio
+async def test_copilot_multi_turn_tool_calls_and_inline_custom_command_approval(
+    db_session,
+    asset_service,
+    deployment_service,
+    sample_prod_host,
+):
+    approval_svc = ApprovalService(signing_key=b'test-copilot-signing-key-32bytes!')
+    custom_ran: list[str] = []
+
+    async def fake_custom_handler(_session, action):
+        custom_ran.append(str(action.params.get('command', '')))
+        return 'Caddy reloaded successfully'
+
+    executor = ControlledExecutor(
+        approval_svc,
+        deployment_service,
+        asset_service,
+        custom_handlers={RemediationActionType.HOST_CUSTOM_COMMAND: fake_custom_handler},
+    )
+
+    async def fake_ssh(cmd: str) -> str:
+        if 'docker ps' in cmd:
+            return 'abc123\tcaddy\tcaddy:2\trunning\tUp 5 days\t0.0.0.0:80->80/tcp'
+        if 'curl' in cmd:
+            return 'HTTP/1.1 200 OK\n\nhello'
+        return 'ok'
+
+    toolset = HostReadonlyToolset(asset_service, runner_factory=lambda _hid: fake_ssh)
+
+    class ScriptedCopilotLLM:
+        def __init__(self):
+            self.call_idx = 0
+
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.call_idx += 1
+            last_human = next((m.content for m in reversed(messages) if m.type == 'human'), '')
+            if '重载' in last_human:
+                if self.call_idx == 3:
+                    return AIMessage(
+                        content='',
+                        tool_calls=[{
+                            'id': 'tc-prop',
+                            'name': 'propose_remediation_action',
+                            'args': {
+                                'action_type': 'host_custom_command',
+                                'command': 'docker exec caddy caddy reload --config /etc/caddy/Caddyfile',
+                                'display_command': 'docker exec caddy caddy reload --config /etc/caddy/Caddyfile',
+                                'rollback_hint': '如异常请查看 caddy 日志',
+                            },
+                        }],
+                    )
+                return AIMessage(content='已为您生成 Caddy 热重载审批卡片，点击批准即可执行。')
+
+            if self.call_idx == 1:
+                return AIMessage(
+                    content='',
+                    tool_calls=[
+                        {'id': 'tc-1', 'name': 'docker_ps_inspect', 'args': {}},
+                        {'id': 'tc-2', 'name': 'host_http_probe', 'args': {'port': 80, 'path': '/'}},
+                    ],
+                )
+            return AIMessage(content='容器 caddy 运行正常，本机 80 端口返回 HTTP 200 OK。')
+
+    llm_singleton = ScriptedCopilotLLM()
+    copilot = CopilotService(
+        settings=None,
+        asset_service=asset_service,
+        deployment_service=deployment_service,
+        approval_service=approval_svc,
+        executor=executor,
+        host_toolset=toolset,
+        llm_factory=lambda: llm_singleton,
+    )
+
+    sess = await copilot.create_session(db_session, host_id=sample_prod_host.id)
+    turn1 = await copilot.send_message(db_session, sess.id, '检查容器和 80 端口是否正常')
+    assert 'HTTP 200 OK' in turn1.content
+    assert len(turn1.tool_runs) == 2
+    assert any('HTTP/1.1 200 OK' in r.output for r in turn1.tool_runs)
+
+    # Follow-up turn requesting mutating action -> creates inline L2 ticket
+    turn2 = await copilot.send_message(db_session, sess.id, '帮我重载一下 caddy 配置')
+    assert turn2.proposed_ticket is not None
+    assert turn2.proposed_ticket.status == TicketStatus.PENDING
+    assert turn2.proposed_ticket.action_type == 'host_custom_command'
+
+    # Operator approves inline ticket -> executes & records audit
+    exec_msg = await copilot.approve_inline_ticket(db_session, sess.id, turn2.proposed_ticket.id, approver='dong')
+    assert '执行成功' in exec_msg.content
+    assert custom_ran == ['docker exec caddy caddy reload --config /etc/caddy/Caddyfile']
+    detail = await copilot.get_session_detail(db_session, sess.id)
+    assert len(detail.messages) == 5
+
+
+@pytest.mark.asyncio
+async def test_docker_prober_and_alert_webhook_delivery(
+    db_session,
+    asset_service,
+    deployment_service,
+    sample_prod_host,
+):
+    ops = HostOpsService(asset_service, deployment_service)
+    app_obj = await ops.import_container_as_app(
+        db_session,
+        sample_prod_host.id,
+        'demo-api',
+        healthcheck_url='docker://demo-api',
+    )
+
+    notifier = AlertNotifierService()
+    hook = await notifier.create_webhook(
+        db_session,
+        AlertWebhookCreate(name='Feishu OnCall', provider='feishu', url='https://open.feishu.cn/open-apis/bot/v2/hook/test'),
+    )
+    assert format_webhook_payload('feishu', 'Alert', 'Down')['msg_type'] == 'text'
+    assert format_webhook_payload('wecom', 'Alert', 'Down')['msgtype'] == 'markdown'
+    assert format_webhook_payload('dingtalk', 'Alert', 'Down')['msgtype'] == 'markdown'
+
+    sent: list[tuple[str, str]] = []
+
+    async def spy_notify(_s, *, title: str, body: str, severity: str = 'critical'):
+        sent.append((title, body))
+
+    notifier.notify_all = spy_notify  # type: ignore[method-assign]
+
+    async def failing_docker_probe(_s, _hid: UUID, cname: str) -> tuple[bool, str]:
+        return False, f'容器 {cname} 已退出 (exited)'
+
+    prober = HealthProberService(
+        ingest_service=IncidentIngestService(),
+        failure_threshold=2,
+        notifier=notifier,
+        docker_probe_fn=failing_docker_probe,
+    )
+    assert await prober.probe_application_once(db_session, app_obj) is None
+    outcome = await prober.probe_application_once(db_session, app_obj)
+    assert outcome is not None and outcome.should_trigger_diagnosis is True
+    assert len(sent) == 1
+    assert 'demo-api' in sent[0][0]
+    await notifier.delete_webhook(db_session, hook.id)
+
+
+@pytest.mark.asyncio
+async def test_v2_api_routes_smoke(session_factory, master_key):
+    app = create_app(
+        session_factory=session_factory,
+        master_key=master_key,
+        signing_key=b'test-v2-signing-key-32-bytes!!!!',
+        webhook_token='tok',
+        enable_background_prober=False,
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+        # Copilot session create/list/delete
+        resp = await client.post('/api/v1/copilot/sessions', json={'title': '快速巡检'})
+        assert resp.status_code == 201
+        sid = resp.json()['id']
+        assert (await client.get('/api/v1/copilot/sessions')).status_code == 200
+        assert (await client.delete(f'/api/v1/copilot/sessions/{sid}')).status_code == 204
+
+        # Notification webhook create/list/delete
+        w = await client.post(
+            '/api/v1/notifications/webhooks',
+            json={'name': 'WeCom', 'provider': 'wecom', 'url': 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=1'},
+        )
+        assert w.status_code == 201
+        wid = w.json()['id']
+        assert len((await client.get('/api/v1/notifications/webhooks')).json()) == 1
+        assert (await client.delete(f'/api/v1/notifications/webhooks/{wid}')).status_code == 204

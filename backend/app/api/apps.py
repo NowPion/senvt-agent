@@ -169,3 +169,38 @@ async def rollback_release(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post('/{app_id}/probe-now')
+async def probe_app_now(
+    app_id: UUID,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    from app.deployments.models import Application
+
+    app_obj = await session.get(Application, app_id)
+    if app_obj is None:
+        raise HTTPException(status_code=404, detail='Application does not exist')
+    if container.prober_service is None:
+        raise HTTPException(status_code=503, detail='Health prober unavailable')
+    healthy, detail = await container.prober_service.check_application_health(session, app_obj)
+    return {'app_id': str(app_id), 'healthy': healthy, 'detail': detail, 'healthcheck_url': app_obj.healthcheck_url}
+
+
+@router.delete('/{app_id}', status_code=status.HTTP_204_NO_CONTENT)
+async def delete_app(
+    app_id: UUID,
+    session: AsyncSession = Depends(get_session),
+):
+    from sqlalchemy import delete, update
+    from app.deployments.models import Application, DeploymentRelease
+    from app.incidents.models import Incident
+
+    app_obj = await session.get(Application, app_id)
+    if app_obj is None:
+        raise HTTPException(status_code=404, detail='Application does not exist')
+    await session.execute(update(Incident).where(Incident.app_id == app_id).values(app_id=None))
+    await session.execute(delete(DeploymentRelease).where(DeploymentRelease.app_id == app_id))
+    await session.execute(delete(Application).where(Application.id == app_id))
+    await session.commit()

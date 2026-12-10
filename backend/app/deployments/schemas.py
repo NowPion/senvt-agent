@@ -33,6 +33,12 @@ class ApplicationCreate(DTO):
     @classmethod
     def probe_url(cls, url):
         if url is not None:
+            if url.startswith('docker://'):
+                import re
+                cname = url.removeprefix('docker://').strip()
+                if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', cname):
+                    raise ValueError('Invalid docker container healthcheck URL')
+                return f'docker://{cname}'
             parts = urlsplit(url)
             if parts.scheme not in {'http', 'https', 'tcp'} or not parts.hostname or parts.username or parts.password or (parts.scheme == 'tcp' and not parts.port):
                 raise ValueError('Invalid probe URL')

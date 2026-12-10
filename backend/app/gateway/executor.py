@@ -241,6 +241,16 @@ class ControlledExecutor:
                 raise PermissionError('Unsafe log_dir rejected')
             days = max(1, int(action.params.get('older_than_days', 7)))
             cmd = f'{prefix}find {shlex.quote(log_dir)} -type f -name "*.log*" -mtime +{days} -delete'
+        elif action.action_type == RemediationActionType.HOST_CUSTOM_COMMAND:
+            raw_cmd = str(action.params.get('command', '')).strip()
+            decision = PolicyEngine.classify_tool_call(
+                RemediationActionType.HOST_CUSTOM_COMMAND,
+                {'command': raw_cmd},
+                env=host.env,
+            )
+            if decision.risk == RiskLevel.L3_FORBIDDEN:
+                raise PermissionError(decision.reason)
+            cmd = raw_cmd
         else:
             raise PermissionError(f'Unsupported action type: {action.action_type}')
 

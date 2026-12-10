@@ -2,19 +2,21 @@
 import { onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { api } from '../api/client';
-import type { DatasourceRead, HostRead, K8sClusterRead, RegistryRead } from '../types/domain';
+import type { AlertWebhookRead, DatasourceRead, HostRead, K8sClusterRead, RegistryRead } from '../types/domain';
 
-const activeTab = ref<'hosts' | 'registries' | 'k8s' | 'prom'>('hosts');
+const activeTab = ref<'hosts' | 'registries' | 'k8s' | 'prom' | 'webhooks'>('hosts');
 const hosts = ref<HostRead[]>([]);
 const registries = ref<RegistryRead[]>([]);
 const clusters = ref<K8sClusterRead[]>([]);
 const datasources = ref<DatasourceRead[]>([]);
+const alertWebhooks = ref<AlertWebhookRead[]>([]);
 
 const tabs = [
   { id: 'hosts', label: 'SSH 主机' },
   { id: 'registries', label: '私有镜像仓库' },
   { id: 'k8s', label: 'Kubernetes 集群' },
   { id: 'prom', label: 'Prometheus 数据源' },
+  { id: 'webhooks', label: '告警通知 Webhook' },
 ] as const;
 
 const hostForm = ref({
@@ -91,6 +93,12 @@ const datasourceForm = ref({
   bearer_token: '',
 });
 
+const webhookForm = ref({
+  name: '',
+  provider: 'feishu' as 'feishu' | 'wecom' | 'dingtalk' | 'generic',
+  url: '',
+});
+
 const webhookEndpoint = `${window.location.origin}/api/v1/webhooks/alertmanager`;
 
 async function loadAssets() {
@@ -104,6 +112,46 @@ async function loadAssets() {
   registries.value = r;
   clusters.value = c;
   datasources.value = d;
+  try {
+    alertWebhooks.value = await api.listAlertWebhooks();
+  } catch {
+    // Non-fatal in isolated tests
+  }
+}
+
+async function addAlertWebhook() {
+  try {
+    await api.createAlertWebhook(webhookForm.value);
+    ElMessage.success('告警通知通道已保存');
+    webhookForm.value.name = '';
+    webhookForm.value.url = '';
+    await loadAssets();
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '保存通知通道失败');
+  }
+}
+
+async function removeAlertWebhook(id: string) {
+  try {
+    await api.deleteAlertWebhook(id);
+    ElMessage.success('已删除告警通知通道');
+    await loadAssets();
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '删除失败');
+  }
+}
+
+async function testAlertWebhook(id: string) {
+  try {
+    const res = await api.testAlertWebhook(id);
+    if (res.ok) {
+      ElMessage.success(`测试告警发送成功 (${res.detail})`);
+    } else {
+      ElMessage.error(`发送失败：${res.detail}`);
+    }
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '测试发送失败');
+  }
 }
 
 async function addHost() {
@@ -443,7 +491,7 @@ onMounted(loadAssets);
     </div>
 
     <!-- Prometheus Datasources -->
-    <div v-else class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+    <div v-else-if="activeTab === 'prom'" class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
       <div class="lg:col-span-4 ios-card p-5 space-y-3">
         <div class="text-[15px] font-semibold text-[#1c1c1e]">接入 Prometheus 数据源</div>
         <el-input v-model="datasourceForm.name" placeholder="数据源名称" />
@@ -469,6 +517,42 @@ onMounted(loadAssets);
                   <el-button size="small" type="danger" plain>删除</el-button>
                 </template>
               </el-popconfirm>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+    </div>
+
+    <!-- Alert Notification Webhooks -->
+    <div v-else class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <div class="lg:col-span-4 ios-card p-5 space-y-3">
+        <div class="text-[15px] font-semibold text-[#1c1c1e]">配置告警通知通道</div>
+        <p class="text-[12px] text-[#6e6e73]">容器或接口巡检失败时，自动推送告警卡片到飞书 / 企业微信 / 钉钉群</p>
+        <el-input v-model="webhookForm.name" placeholder="通知名称 (e.g. 运维值班群)" />
+        <el-select v-model="webhookForm.provider" class="w-full">
+          <el-option label="飞书机器人 (Feishu)" value="feishu" />
+          <el-option label="企业微信机器人 (WeCom)" value="wecom" />
+          <el-option label="钉钉机器人 (DingTalk)" value="dingtalk" />
+          <el-option label="通用 JSON Webhook" value="generic" />
+        </el-select>
+        <el-input v-model="webhookForm.url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+        <el-button type="primary" class="w-full" @click="addAlertWebhook">保存告警通知通道</el-button>
+      </div>
+      <div class="lg:col-span-8 ios-card p-4">
+        <el-table :data="alertWebhooks" class="w-full">
+          <el-table-column prop="name" label="名称" />
+          <el-table-column prop="provider" label="渠道" width="110" />
+          <el-table-column prop="url" label="Webhook 地址" show-overflow-tooltip />
+          <el-table-column label="操作" width="165">
+            <template #default="{ row }">
+              <div class="flex items-center gap-1.5">
+                <el-button size="small" type="primary" plain @click="testAlertWebhook(row.id)">发测试</el-button>
+                <el-popconfirm title="确认删除该通知通道？" confirm-button-text="删除" cancel-button-text="取消" @confirm="removeAlertWebhook(row.id)">
+                  <template #reference>
+                    <el-button size="small" type="danger" plain>删除</el-button>
+                  </template>
+                </el-popconfirm>
+              </div>
             </template>
           </el-table-column>
         </el-table>

@@ -1,0 +1,540 @@
+from datetime import datetime
+import time
+from typing import Any
+from uuid import UUID
+
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import delete, desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agents.graph import _ensure_wrapped_tool_output, _unwrap_tool_output, resolve_incident_datasource
+from app.agents.prompts import UNTRUSTED_DATA_RULE
+from app.approvals.models import ApprovalTicket, AuditLog, TicketStatus
+from app.approvals.service import ApprovalService, StructuredActionPayload
+from app.assets.models import AssetHost, EnvironmentType
+from app.assets.service import AssetService
+from app.config import Settings
+from app.copilot.models import CopilotMessage, CopilotSession
+from app.db import required, utcnow
+from app.deployments.models import Application
+from app.deployments.service import DeploymentService
+from app.gateway.executor import ControlledExecutor
+from app.gateway.host_tools import HostReadonlyToolset
+from app.gateway.mcp_clients import OpenSourceMCPRegistry
+from app.gateway.policy import RemediationActionType, sanitize_and_wrap_tool_output
+from app.security.vault import scrub_sensitive_text
+
+COPILOT_SYSTEM_PROMPT = f"""你是 senvt-agent 极速智能运维助手（Ops Copilot）。
+你的目标是**高效、精准、实用**地帮助工程师实时排查和操作真实服务器、Docker 容器与业务服务。
+
+工作准则：
+1. 全部使用简洁清晰的**简体中文**回复，直接给结论和关键数据，不要写空泛的套话。
+2. 接到检查/查询请求时，立刻调用最直接的 L0 只读工具取证（如 `docker_ps_inspect`、`docker_stats_snapshot`、`docker_logs_stats`、`docker_inspect_container`、`host_http_probe`、`host_read_config_file`、`host_overview_stats`、`host_disk_inode`），尽量少轮次完成，拿到真实数据后立即总结。
+3. 当用户要求验证某个业务是否正常时，不仅看 `docker ps` 和日志，还可以主动调用 `host_http_probe` 探测本机端口（如 80、9090 等），给出确定的业务可用性结论！
+4. 当用户要求执行变更操作（例如重启容器、重载 Caddy/Nginx、清理无用镜像、重启 systemd 服务、回滚应用版本或执行任意运维命令）时，调用 `propose_remediation_action` 工具生成一张**人工审批工单卡片**；绝对不要假装已经执行了变更。
+5. 如果没有配置目标主机，提示用户在会话顶部选择一台已连通的服务器。
+{UNTRUSTED_DATA_RULE}"""
+
+
+class ToolRunItem(BaseModel):
+    tool_name: str
+    args: dict[str, Any] = Field(default_factory=dict)
+    output: str = ''
+    duration_ms: int = 0
+    succeeded: bool = True
+
+
+class ProposedTicketRead(BaseModel):
+    id: UUID
+    action_type: str
+    display_command: str
+    rollback_hint: str
+    env: EnvironmentType
+    status: TicketStatus
+    expires_at: datetime
+    approver: str | None = None
+    execution_output: str | None = None
+    execution_succeeded: bool | None = None
+
+
+class CopilotSessionRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    title: str
+    host_id: UUID | None
+    app_id: UUID | None
+    cluster_id: UUID | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CopilotMessageRead(BaseModel):
+    id: UUID
+    session_id: UUID
+    role: str
+    content: str
+    tool_runs: list[ToolRunItem] = Field(default_factory=list)
+    proposed_ticket: ProposedTicketRead | None = None
+    duration_ms: int = 0
+    created_at: datetime
+
+
+class CopilotSessionDetailRead(CopilotSessionRead):
+    messages: list[CopilotMessageRead] = Field(default_factory=list)
+
+
+class CopilotService:
+    """Fast, multi-turn single-agent Ops Copilot with raw tool output visibility and inline L2 approval execution."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings | None,
+        asset_service: AssetService,
+        deployment_service: DeploymentService,
+        approval_service: ApprovalService,
+        executor: ControlledExecutor,
+        host_toolset: HostReadonlyToolset,
+        mcp_registry: OpenSourceMCPRegistry | None = None,
+        llm_factory: Any = None,
+        max_tool_calls: int = 6,
+    ):
+        self.settings = settings
+        self.assets = asset_service
+        self.deployments = deployment_service
+        self.approvals = approval_service
+        self.executor = executor
+        self.host_toolset = host_toolset
+        self.mcp_registry = mcp_registry
+        self.llm_factory = llm_factory
+        self.max_tool_calls = max_tool_calls
+
+    def _build_llm(self) -> Any | None:
+        if self.llm_factory is not None:
+            return self.llm_factory()
+        if self.settings is None:
+            return None
+        api_key = self.settings.llm_api_key.get_secret_value()
+        if not api_key:
+            return None
+        return ChatOpenAI(
+            base_url=self.settings.llm_base_url,
+            api_key=api_key,
+            model=self.settings.llm_model,
+            temperature=0,
+        )
+
+    async def list_sessions(self, session: AsyncSession) -> list[CopilotSessionRead]:
+        rows = await session.scalars(select(CopilotSession).order_by(desc(CopilotSession.updated_at)).limit(50))
+        return [CopilotSessionRead.model_validate(r) for r in rows]
+
+    async def create_session(
+        self,
+        session: AsyncSession,
+        *,
+        title: str = '新运维对话',
+        host_id: UUID | None = None,
+        app_id: UUID | None = None,
+        cluster_id: UUID | None = None,
+    ) -> CopilotSessionRead:
+        if app_id is not None and (host_id is None or cluster_id is None):
+            app_obj = await session.get(Application, app_id)
+            if app_obj is not None:
+                host_id = host_id or app_obj.host_id
+                cluster_id = cluster_id or app_obj.cluster_id
+
+        row = CopilotSession(
+            title=(title or '新运维对话').strip()[:80],
+            host_id=host_id,
+            app_id=app_id,
+            cluster_id=cluster_id,
+            updated_at=utcnow(),
+        )
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return CopilotSessionRead.model_validate(row)
+
+    async def delete_session(self, session: AsyncSession, session_id: UUID) -> None:
+        await required(session, CopilotSession, session_id)
+        await session.execute(delete(CopilotMessage).where(CopilotMessage.session_id == session_id))
+        await session.execute(delete(CopilotSession).where(CopilotSession.id == session_id))
+        await session.commit()
+
+    async def _enrich_message(self, session: AsyncSession, msg: CopilotMessage) -> CopilotMessageRead:
+        proposed: ProposedTicketRead | None = None
+        if msg.proposed_ticket_id is not None:
+            ticket = await session.get(ApprovalTicket, msg.proposed_ticket_id)
+            if ticket is not None:
+                audit = (
+                    await session.scalars(
+                        select(AuditLog)
+                        .where(AuditLog.ticket_id == ticket.id)
+                        .order_by(desc(AuditLog.created_at))
+                        .limit(1)
+                    )
+                ).one_or_none()
+                proposed = ProposedTicketRead(
+                    id=ticket.id,
+                    action_type=ticket.action_type.value,
+                    display_command=ticket.display_command,
+                    rollback_hint=ticket.rollback_hint,
+                    env=ticket.env,
+                    status=ticket.status,
+                    expires_at=ticket.expires_at,
+                    approver=ticket.approver,
+                    execution_output=audit.output if audit else None,
+                    execution_succeeded=audit.succeeded if audit else None,
+                )
+        return CopilotMessageRead(
+            id=msg.id,
+            session_id=msg.session_id,
+            role=msg.role,
+            content=msg.content,
+            tool_runs=[ToolRunItem.model_validate(r) for r in (msg.tool_runs or [])],
+            proposed_ticket=proposed,
+            duration_ms=msg.duration_ms,
+            created_at=msg.created_at,
+        )
+
+    async def get_session_detail(self, session: AsyncSession, session_id: UUID) -> CopilotSessionDetailRead:
+        row = await required(session, CopilotSession, session_id)
+        msgs = list(
+            await session.scalars(
+                select(CopilotMessage)
+                .where(CopilotMessage.session_id == session_id)
+                .order_by(CopilotMessage.created_at)
+            )
+        )
+        enriched = [await self._enrich_message(session, m) for m in msgs]
+        return CopilotSessionDetailRead(
+            **CopilotSessionRead.model_validate(row).model_dump(),
+            messages=enriched,
+        )
+
+    def _build_propose_action_tool(
+        self,
+        session: AsyncSession,
+        chat_session: CopilotSession,
+        host_env: EnvironmentType,
+        created_ticket_ids: list[UUID],
+    ) -> BaseTool:
+        async def propose_remediation_action(
+            action_type: str,
+            display_command: str,
+            rollback_hint: str = '操作前请确认当前服务状态，异常时可查看容器或系统日志回退',
+            container_name: str = '',
+            service_name: str = '',
+            command: str = '',
+            target_version: int = 0,
+            log_dir: str = '',
+        ) -> str:
+            """Queue an L2 mutating action for explicit human approval inside the chat.
+            Supported action_type values:
+            - docker_restart_container (requires container_name)
+            - host_systemctl_restart (requires service_name)
+            - host_clean_log_dir (requires log_dir under /var/log/)
+            - host_custom_command (requires command; any safe single-line shell/docker command)
+            - app_rollback_release (requires target_version and bound app_id)
+            """
+            try:
+                enum_type = RemediationActionType(action_type.strip())
+            except ValueError as exc:
+                return f'Invalid action_type "{action_type}": {exc}'
+
+            params: dict[str, Any] = {}
+            if enum_type == RemediationActionType.DOCKER_RESTART_CONTAINER:
+                params['container_name'] = container_name.strip()
+            elif enum_type == RemediationActionType.HOST_SYSTEMCTL_RESTART:
+                params['service_name'] = service_name.strip()
+            elif enum_type == RemediationActionType.HOST_CLEAN_LOG_DIR:
+                params['log_dir'] = log_dir.strip()
+            elif enum_type == RemediationActionType.HOST_CUSTOM_COMMAND:
+                params['command'] = command.strip()
+            elif enum_type == RemediationActionType.APP_ROLLBACK_RELEASE:
+                params['target_version'] = int(target_version)
+
+            payload = StructuredActionPayload(
+                action_type=enum_type,
+                app_id=chat_session.app_id,
+                host_id=chat_session.host_id,
+                cluster_id=chat_session.cluster_id,
+                params=params,
+                display_command=display_command.strip() or command.strip() or enum_type.value,
+                rollback_hint=rollback_hint.strip(),
+            )
+            baseline_fp = 'infra:unversioned'
+            if chat_session.app_id is not None:
+                baseline_fp = await self.deployments.get_active_release_fingerprint(session, chat_session.app_id)
+            ticket = await self.approvals.create_ticket(
+                session,
+                incident_id=chat_session.id,
+                action=payload,
+                env=host_env,
+                baseline_fingerprint=baseline_fp,
+                ttl_minutes=30,
+            )
+            created_ticket_ids.append(ticket.id)
+            return f'已生成人工审批工单（ticket_id={ticket.id}），命令：{ticket.display_command}，等待用户点击批准。'
+
+        return StructuredTool.from_function(
+            coroutine=propose_remediation_action,
+            name='propose_remediation_action',
+            description=(
+                'Create an L2 human-approval card for a mutating ops action '
+                '(docker_restart_container, host_systemctl_restart, host_clean_log_dir, '
+                'host_custom_command, app_rollback_release).'
+            ),
+        )
+
+    async def send_message(
+        self,
+        session: AsyncSession,
+        session_id: UUID,
+        content: str,
+        *,
+        host_id: UUID | None = None,
+        app_id: UUID | None = None,
+    ) -> CopilotMessageRead:
+        chat_session = await required(session, CopilotSession, session_id)
+        if host_id is not None:
+            chat_session.host_id = host_id
+        if app_id is not None:
+            chat_session.app_id = app_id
+
+        clean_text = content.strip()
+        if not clean_text:
+            raise ValueError('Message content cannot be empty')
+
+        if chat_session.title in {'', '新运维对话'}:
+            chat_session.title = clean_text[:36]
+        chat_session.updated_at = utcnow()
+
+        user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=[])
+        session.add(user_msg)
+        await session.commit()
+
+        history = list(
+            await session.scalars(
+                select(CopilotMessage)
+                .where(CopilotMessage.session_id == session_id)
+                .order_by(CopilotMessage.created_at)
+            )
+        )[-12:]
+
+        started = time.perf_counter()
+        host_env = EnvironmentType.DEV
+        host_context_desc = '当前会话未绑定主机。'
+        tools: list[BaseTool] = []
+        created_ticket_ids: list[UUID] = []
+
+        if chat_session.host_id is not None:
+            host_obj = await session.get(AssetHost, chat_session.host_id)
+            if host_obj is not None:
+                host_env = host_obj.env
+                host_context_desc = f'目标主机：{host_obj.name} ({host_obj.ip}:{host_obj.port}, 环境={host_obj.env.value}, 用户={host_obj.username})'
+                tools.extend(self.host_toolset.build_tools(session, host_obj.id))
+
+        if self.mcp_registry is not None:
+            ds_row = await resolve_incident_datasource(
+                session,
+                app_id=chat_session.app_id,
+                host_id=chat_session.host_id,
+                cluster_id=chat_session.cluster_id,
+            )
+            if ds_row is not None:
+                tools.extend(await self.mcp_registry.get_prometheus_readonly_tools(session, ds_row.id))
+
+        if chat_session.host_id is not None or chat_session.app_id is not None:
+            tools.append(self._build_propose_action_tool(session, chat_session, host_env, created_ticket_ids))
+
+        tool_runs: list[ToolRunItem] = []
+        reply_text = ''
+        llm = self._build_llm()
+
+        if llm is not None:
+            messages: list[Any] = [
+                SystemMessage(content=f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'),
+            ]
+            for h in history:
+                if h.role == 'user':
+                    messages.append(HumanMessage(content=h.content))
+                else:
+                    extra = ''
+                    if h.tool_runs:
+                        summary_runs = '; '.join(f"{r.get('tool_name')}={str(r.get('output', ''))[:160]}" for r in h.tool_runs[:3])
+                        extra = f'\n[历史工具结果摘要：{summary_runs}]'
+                    messages.append(AIMessage(content=f'{h.content}{extra}'))
+
+            tool_map = {t.name: t for t in tools}
+            bound = llm.bind_tools(tools) if tools else llm
+            calls_used = 0
+            last_text = ''
+
+            while calls_used <= self.max_tool_calls:
+                ai_msg = await bound.ainvoke(messages)
+                messages.append(ai_msg)
+                raw_content = getattr(ai_msg, 'content', '')
+                if isinstance(raw_content, list):
+                    raw_content = ''.join(str(p.get('text', p) if isinstance(p, dict) else p) for p in raw_content)
+                if str(raw_content).strip():
+                    last_text = str(raw_content).strip()
+
+                raw_calls = getattr(ai_msg, 'tool_calls', None) or []
+                if not raw_calls:
+                    break
+                if calls_used >= self.max_tool_calls:
+                    break
+
+                for call in raw_calls:
+                    if calls_used >= self.max_tool_calls:
+                        messages.append(
+                            ToolMessage(
+                                tool_call_id=call['id'],
+                                content=sanitize_and_wrap_tool_output('[已达到单轮最大工具调用次数上限]'),
+                            )
+                        )
+                        continue
+                    calls_used += 1
+                    tname = call['name']
+                    targs = call.get('args') or {}
+                    tobj = tool_map.get(tname)
+                    t_start = time.perf_counter()
+                    if tobj is None:
+                        out = sanitize_and_wrap_tool_output(f'未知工具：{tname}')
+                        ok = False
+                    else:
+                        try:
+                            res = str(await tobj.ainvoke(targs))
+                            out = res if tname == 'propose_remediation_action' else _ensure_wrapped_tool_output(res)
+                            ok = True
+                        except Exception as exc:
+                            out = sanitize_and_wrap_tool_output(f'工具执行失败：{exc}')
+                            ok = False
+                    t_ms = max(1, int((time.perf_counter() - t_start) * 1000))
+                    tool_runs.append(
+                        ToolRunItem(
+                            tool_name=tname,
+                            args=targs,
+                            output=scrub_sensitive_text(_unwrap_tool_output(out))[:4000],
+                            duration_ms=t_ms,
+                            succeeded=ok,
+                        )
+                    )
+                    messages.append(ToolMessage(tool_call_id=call['id'], content=out))
+
+            if not last_text:
+                final_msg = await llm.ainvoke([
+                    *messages,
+                    HumanMessage(content='请基于以上工具采集到的真实结果，直接用简洁清晰的简体中文回复用户。'),
+                ])
+                raw_c = getattr(final_msg, 'content', '')
+                last_text = str(raw_c).strip() or '已完成工具采集，请展开上方工具输出查看详情。'
+            reply_text = last_text
+        else:
+            # Offline / key-free fast fallback: run real docker_ps_inspect + host_overview_stats when bound to a host
+            tool_map = {t.name: t for t in tools}
+            if 'docker_ps_inspect' in tool_map:
+                for tname in ('docker_ps_inspect', 'host_overview_stats'):
+                    t_start = time.perf_counter()
+                    try:
+                        out = str(await tool_map[tname].ainvoke({}))
+                        ok = True
+                    except Exception as exc:
+                        out = str(exc)
+                        ok = False
+                    tool_runs.append(
+                        ToolRunItem(
+                            tool_name=tname,
+                            args={},
+                            output=scrub_sensitive_text(_unwrap_tool_output(out))[:2000],
+                            duration_ms=max(1, int((time.perf_counter() - t_start) * 1000)),
+                            succeeded=ok,
+                        )
+                    )
+                reply_text = '已直连主机完成容器与系统状态采集，展开上方工具输出即可查看实时原始结果。'
+            else:
+                reply_text = '请先在顶部选择一台已连通的 SSH 主机，再发起巡检或运维对话。'
+
+        total_ms = max(1, int((time.perf_counter() - started) * 1000))
+        assistant_msg = CopilotMessage(
+            session_id=session_id,
+            role='assistant',
+            content=reply_text,
+            tool_runs=[r.model_dump(mode='json') for r in tool_runs],
+            proposed_ticket_id=created_ticket_ids[-1] if created_ticket_ids else None,
+            duration_ms=total_ms,
+        )
+        chat_session.updated_at = utcnow()
+        session.add(assistant_msg)
+        await session.commit()
+        await session.refresh(assistant_msg)
+        return await self._enrich_message(session, assistant_msg)
+
+    async def approve_inline_ticket(
+        self,
+        session: AsyncSession,
+        session_id: UUID,
+        ticket_id: UUID,
+        *,
+        approver: str = 'operator',
+    ) -> CopilotMessageRead:
+        chat_session = await required(session, CopilotSession, session_id)
+        ticket = await required(session, ApprovalTicket, ticket_id)
+        if ticket.incident_id != chat_session.id:
+            raise LookupError('Ticket does not belong to this Copilot session')
+
+        started = time.perf_counter()
+        token = await self.approvals.approve_ticket(session, ticket_id, approver=approver)
+        exec_res = await self.executor.execute_approved_action(session, ticket_id, token)
+        elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
+
+        status_label = '执行成功' if exec_res.succeeded else '执行失败'
+        reply = CopilotMessage(
+            session_id=session_id,
+            role='assistant',
+            content=f'已由 `{approver}` 批准并完成受控执行（{status_label}）：`{ticket.display_command}`',
+            tool_runs=[
+                ToolRunItem(
+                    tool_name=ticket.action_type.value,
+                    args={'command': ticket.display_command},
+                    output=exec_res.output[:4000],
+                    duration_ms=elapsed_ms,
+                    succeeded=exec_res.succeeded,
+                ).model_dump(mode='json')
+            ],
+            duration_ms=elapsed_ms,
+        )
+        chat_session.updated_at = utcnow()
+        session.add(reply)
+        await session.commit()
+        await session.refresh(reply)
+        return await self._enrich_message(session, reply)
+
+    async def reject_inline_ticket(
+        self,
+        session: AsyncSession,
+        session_id: UUID,
+        ticket_id: UUID,
+        *,
+        approver: str = 'operator',
+        guidance: str = '操作员已取消该执行方案',
+    ) -> ProposedTicketRead:
+        chat_session = await required(session, CopilotSession, session_id)
+        ticket = await required(session, ApprovalTicket, ticket_id)
+        if ticket.incident_id != chat_session.id:
+            raise LookupError('Ticket does not belong to this Copilot session')
+        updated = await self.approvals.reject_ticket(session, ticket_id, approver=approver, guidance=guidance)
+        return ProposedTicketRead(
+            id=updated.id,
+            action_type=updated.action_type.value,
+            display_command=updated.display_command,
+            rollback_hint=updated.rollback_hint,
+            env=updated.env,
+            status=updated.status,
+            expires_at=updated.expires_at,
+            approver=updated.approver,
+        )

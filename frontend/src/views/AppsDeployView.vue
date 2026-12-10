@@ -6,7 +6,7 @@ import 'monaco-editor/esm/vs/basic-languages/yaml/yaml.contribution';
 import { Terminal } from '@xterm/xterm';
 import { api } from '../api/client';
 import { pickSafePrefillArtifact } from './deployPrefill';
-import type { ApplicationRead, HostRead, K8sClusterRead, RegistryRead, ReleaseRead } from '../types/domain';
+import type { ApplicationRead, AppProbeResult, HostRead, K8sClusterRead, RegistryRead, ReleaseRead } from '../types/domain';
 
 const apps = ref<ApplicationRead[]>([]);
 const hosts = ref<HostRead[]>([]);
@@ -14,6 +14,8 @@ const clusters = ref<K8sClusterRead[]>([]);
 const registries = ref<RegistryRead[]>([]);
 const selectedApp = ref<ApplicationRead | null>(null);
 const releases = ref<ReleaseRead[]>([]);
+const probeResults = ref<Record<string, AppProbeResult>>({});
+const probingAppId = ref('');
 
 const createDialogVisible = ref(false);
 const appForm = ref({
@@ -60,6 +62,37 @@ async function refreshAll() {
 async function selectApp(app: ApplicationRead) {
   selectedApp.value = app;
   releases.value = await api.listReleases(app.id);
+}
+
+async function handleProbeNow(app: ApplicationRead) {
+  probingAppId.value = app.id;
+  try {
+    const res = await api.probeAppNow(app.id);
+    probeResults.value[app.id] = res;
+    if (res.healthy) {
+      ElMessage.success(`${app.name} 巡检健康：${res.detail}`);
+    } else {
+      ElMessage.warning(`${app.name} 巡检异常：${res.detail}`);
+    }
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '巡检失败');
+  } finally {
+    probingAppId.value = '';
+  }
+}
+
+async function handleDeleteApp(app: ApplicationRead) {
+  try {
+    await api.deleteApp(app.id);
+    ElMessage.success(`已删除应用 ${app.name}`);
+    if (selectedApp.value?.id === app.id) {
+      selectedApp.value = null;
+      releases.value = [];
+    }
+    await refreshAll();
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '删除应用失败');
+  }
 }
 
 async function handleCreateApp() {
@@ -224,9 +257,41 @@ onUnmounted(() => {
                 {{ app.env }}
               </span>
             </div>
-            <div class="mt-3 flex items-center justify-between text-[12px]">
-              <span class="text-[#6e6e73]">当前活跃版本：<strong class="text-[#1c1c1e] font-mono">v{{ app.active_version }}</strong></span>
-              <el-button size="small" type="primary" plain @click.stop="openDeployDrawer(app)">发布新版本</el-button>
+            <div v-if="app.healthcheck_url" class="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+              <span class="font-mono text-[#6e6e73] truncate">探针：{{ app.healthcheck_url }}</span>
+              <span
+                v-if="probeResults[app.id]"
+                class="px-2 py-0.5 rounded-full font-semibold"
+                :class="probeResults[app.id].healthy ? 'bg-[#34c759]/14 text-[#1f8b3c]' : 'bg-[#ff3b30]/14 text-[#c81e15]'"
+              >
+                {{ probeResults[app.id].healthy ? '健康' : '异常' }} · {{ probeResults[app.id].detail }}
+              </span>
+            </div>
+            <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+              <span class="text-[#6e6e73]">当前版本：<strong class="text-[#1c1c1e] font-mono">v{{ app.active_version }}</strong></span>
+              <div class="flex items-center gap-1.5">
+                <el-button
+                  v-if="app.healthcheck_url"
+                  size="small"
+                  type="success"
+                  plain
+                  :loading="probingAppId === app.id"
+                  @click.stop="handleProbeNow(app)"
+                >
+                  立即巡检
+                </el-button>
+                <el-button size="small" type="primary" plain @click.stop="openDeployDrawer(app)">发布</el-button>
+                <el-popconfirm
+                  :title="`确认移除应用 ${app.name}？`"
+                  confirm-button-text="删除"
+                  cancel-button-text="取消"
+                  @confirm="handleDeleteApp(app)"
+                >
+                  <template #reference>
+                    <el-button size="small" type="danger" plain @click.stop>删</el-button>
+                  </template>
+                </el-popconfirm>
+              </div>
             </div>
           </div>
         </div>

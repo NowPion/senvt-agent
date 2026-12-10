@@ -332,6 +332,15 @@ def build_default_backends(
             round_count = int(state.get('round_count', 0))
             evidences = state.get('evidences', [])
 
+            # Fast convergence: once all configured specialists have already returned evidence, skip extra Triage LLM round
+            if round_count >= 1 and available and len(evidences) >= len(available):
+                return TriageDecision(
+                    need_more_evidence=False,
+                    dispatch_specialists=[],
+                    hypotheses=state.get('hypotheses', []),
+                    rationale=f'已收集全部已配置专家（{", ".join(available)}）的实时只读证据，快速进入根因汇总与预案生成。',
+                )
+
             def _fallback_triage(raw_text: str) -> TriageDecision:
                 if round_count == 0 and available:
                     return TriageDecision(

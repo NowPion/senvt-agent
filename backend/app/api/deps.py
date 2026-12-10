@@ -12,10 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.graph import DiagnosisRunner
 from app.approvals.service import ApprovalService
+from app.assets.host_ops import HostOpsService
 from app.assets.service import AssetService
+from app.copilot.service import CopilotService
 from app.deployments.service import DeploymentService
 from app.gateway.executor import ControlledExecutor
 from app.incidents.ingest import IncidentIngestService
+from app.incidents.notifier import AlertNotifierService
+from app.incidents.prober import HealthProberService
 
 
 class TraceEventBroker:
@@ -88,6 +92,10 @@ class AppContainer:
     diagnosis_runner: DiagnosisRunner
     webhook_token: str
     trace_broker: TraceEventBroker = field(default_factory=TraceEventBroker)
+    host_ops_service: HostOpsService | None = None
+    copilot_service: CopilotService | None = None
+    notifier_service: AlertNotifierService | None = None
+    prober_service: HealthProberService | None = None
 
 
 def get_container(request: Request) -> AppContainer:
