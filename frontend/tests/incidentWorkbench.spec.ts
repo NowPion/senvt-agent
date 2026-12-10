@@ -193,6 +193,8 @@ describe('Frontend 18-point review fixes', () => {
 
     const assetsWrapper = mount(AssetsView, { global: { plugins: [pinia, ElementPlus] } });
     expect(assetsWrapper.text()).toContain('私有镜像仓库');
+    expect(assetsWrapper.find('[data-testid="btn-upload-ssh-key"]').exists()).toBe(true);
+    expect(assetsWrapper.find('[data-testid="ssh-key-file-input"]').exists()).toBe(true);
 
     const auditWrapper = mount(ApprovalsAuditView, { global: { plugins: [pinia, ElementPlus] } });
     await new Promise((r) => setTimeout(r, 10));

@@ -22,11 +22,51 @@ const hostForm = ref({
   ip: '',
   port: 22,
   username: 'ops',
-  auth_type: 'private_key',
+  auth_type: 'private_key' as 'private_key' | 'password',
   secret_material: '',
+  passphrase: '',
   use_sudo: true,
   env: 'prod',
 });
+const keyFileInput = ref<HTMLInputElement | null>(null);
+const uploadedKeyFileName = ref('');
+
+function triggerKeyFileSelect() {
+  keyFileInput.value?.click();
+}
+
+function handleKeyFileChange(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  if (file.size > 64 * 1024) {
+    ElMessage.error('私钥文件过大（超过 64KB），请检查是否选错文件');
+    input.value = '';
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const content = typeof reader.result === 'string' ? reader.result : '';
+    if (!content.trim()) {
+      ElMessage.error('私钥文件内容为空');
+      return;
+    }
+    hostForm.value.auth_type = 'private_key';
+    hostForm.value.secret_material = content;
+    uploadedKeyFileName.value = file.name;
+    ElMessage.success(`已读取私钥文件：${file.name}`);
+  };
+  reader.onerror = () => {
+    ElMessage.error('读取私钥文件失败');
+  };
+  reader.readAsText(file);
+  input.value = '';
+}
+
+function clearUploadedKey() {
+  hostForm.value.secret_material = '';
+  uploadedKeyFileName.value = '';
+}
 
 const registryForm = ref({
   name: '',
@@ -68,9 +108,21 @@ async function loadAssets() {
 
 async function addHost() {
   try {
-    await api.createHost(hostForm.value);
+    await api.createHost({
+      name: hostForm.value.name,
+      ip: hostForm.value.ip,
+      port: hostForm.value.port,
+      username: hostForm.value.username,
+      auth_type: hostForm.value.auth_type,
+      secret_material: hostForm.value.secret_material,
+      passphrase: hostForm.value.auth_type === 'private_key' && hostForm.value.passphrase ? hostForm.value.passphrase : null,
+      use_sudo: hostForm.value.use_sudo,
+      env: hostForm.value.env,
+    });
     ElMessage.success('SSH 主机已加密纳管');
     hostForm.value.secret_material = '';
+    hostForm.value.passphrase = '';
+    uploadedKeyFileName.value = '';
     await loadAssets();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '添加失败');
@@ -189,7 +241,74 @@ onMounted(loadAssets);
             <el-option label="DEV" value="dev" />
           </el-select>
         </div>
-        <el-input v-model="hostForm.secret_material" type="textarea" :rows="3" placeholder="SSH 私钥或密码" />
+        <div class="space-y-1.5">
+          <div class="text-[12px] font-medium text-[#6e6e73]">认证方式</div>
+          <div class="ios-segmented w-full">
+            <button
+              type="button"
+              class="ios-segmented-btn flex-1"
+              :class="{ 'is-active': hostForm.auth_type === 'private_key' }"
+              @click="hostForm.auth_type = 'private_key'"
+            >
+              SSH 私钥
+            </button>
+            <button
+              type="button"
+              class="ios-segmented-btn flex-1"
+              :class="{ 'is-active': hostForm.auth_type === 'password' }"
+              @click="hostForm.auth_type = 'password'"
+            >
+              密码登录
+            </button>
+          </div>
+        </div>
+
+        <template v-if="hostForm.auth_type === 'private_key'">
+          <input
+            ref="keyFileInput"
+            data-testid="ssh-key-file-input"
+            type="file"
+            accept=".pem,.key,.pub,.ppk,text/plain,*"
+            class="hidden"
+            @change="handleKeyFileChange"
+          />
+          <div class="ios-grouped-item p-3 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[12px] text-[#3a3a3c] truncate">
+                {{ uploadedKeyFileName ? `已载入：${uploadedKeyFileName}` : '支持上传 id_ed25519 / id_rsa / .pem 文件' }}
+              </span>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <el-button data-testid="btn-upload-ssh-key" size="small" type="primary" plain @click="triggerKeyFileSelect">
+                  上传私钥文件
+                </el-button>
+                <el-button v-if="uploadedKeyFileName" size="small" text type="danger" @click="clearUploadedKey">
+                  清除
+                </el-button>
+              </div>
+            </div>
+            <el-input
+              v-model="hostForm.secret_material"
+              type="textarea"
+              :rows="3"
+              placeholder="或直接粘贴 -----BEGIN OPENSSH PRIVATE KEY----- 内容"
+            />
+          </div>
+          <el-input
+            v-model="hostForm.passphrase"
+            type="password"
+            show-password
+            placeholder="私钥口令 Passphrase（若私钥未加密可留空）"
+          />
+        </template>
+
+        <el-input
+          v-else
+          v-model="hostForm.secret_material"
+          type="password"
+          show-password
+          placeholder="SSH 登录密码"
+        />
+
         <el-checkbox v-model="hostForm.use_sudo">允许受控 sudo 提权</el-checkbox>
         <el-button type="primary" class="w-full" @click="addHost">加密保存主机</el-button>
       </div>
