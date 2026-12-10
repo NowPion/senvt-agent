@@ -20,29 +20,36 @@ class HostReadonlyToolset:
         self.assets = asset_service
         self.runner_factory = runner_factory
 
-    async def _run_on_host(self, session: AsyncSession, host_id: UUID, command: str) -> str:
+    async def _exec_raw(self, session: AsyncSession, host_id: UUID, command: str) -> str:
         if self.runner_factory is not None:
-            raw = await self.runner_factory(host_id)(command)
-            return sanitize_and_wrap_tool_output(raw)
+            return await self.runner_factory(host_id)(command)
         host = await required(session, AssetHost, host_id)
         creds = await self.assets.get_decrypted_host_credentials(session, host_id)
         async with ssh_connection(host, creds) as conn:
             result = await conn.run(command, timeout=15)
-            combined = (result.stdout or '') + ('\n' + result.stderr if result.stderr else '')
-            return sanitize_and_wrap_tool_output(combined)
+            return (result.stdout or '') + ('\n' + result.stderr if result.stderr else '')
+
+    async def _run_on_host(self, session: AsyncSession, host_id: UUID, command: str) -> str:
+        return sanitize_and_wrap_tool_output(await self._exec_raw(session, host_id, command))
 
     def build_tools(self, session: AsyncSession, host_id: UUID) -> list[BaseTool]:
         async def host_overview_stats() -> str:
             """Inspect Linux host uptime, load averages, and memory summary."""
-            return await self._run_on_host(session, host_id, 'uptime && free -m')
+            up = await self._exec_raw(session, host_id, 'uptime')
+            mem = await self._exec_raw(session, host_id, 'free -m')
+            return sanitize_and_wrap_tool_output(f'{up}\n{mem}')
 
         async def host_disk_inode() -> str:
             """Inspect host filesystem disk usage and inode utilization."""
-            return await self._run_on_host(session, host_id, 'df -h && df -ih')
+            disk = await self._exec_raw(session, host_id, 'df -h')
+            inode = await self._exec_raw(session, host_id, 'df -ih')
+            return sanitize_and_wrap_tool_output(f'{disk}\n{inode}')
 
         async def host_top_processes() -> str:
             """List top CPU and memory consuming processes."""
-            return await self._run_on_host(session, host_id, 'ps aux --sort=-%mem | head -n 30')
+            raw = await self._exec_raw(session, host_id, 'ps aux --sort=-%mem')
+            top_lines = '\n'.join(raw.splitlines()[:31])
+            return sanitize_and_wrap_tool_output(top_lines)
 
         async def host_network_ports() -> str:
             """Inspect listening TCP/UDP sockets and active connections."""
@@ -53,7 +60,7 @@ class HostReadonlyToolset:
             if unit:
                 safe_unit = shlex.quote(unit.strip())
                 return await self._run_on_host(session, host_id, f'journalctl -u {safe_unit} -n 100 --no-pager')
-            return await self._run_on_host(session, host_id, 'dmesg -T | tail -n 100')
+            return await self._run_on_host(session, host_id, 'dmesg -T')
 
         async def docker_ps_inspect() -> str:
             """List running and exited Docker containers with status."""

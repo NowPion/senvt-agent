@@ -179,7 +179,13 @@ class ControlledExecutor:
             if action.app_id is None:
                 raise ValueError('app_id is required for app_rollback_release')
             target_version = int(action.params['target_version'])
-            release = await self.deployments.rollback_release(session, action.app_id, target_version, operator=operator)
+            release = await self.deployments.rollback_release(
+                session,
+                action.app_id,
+                target_version,
+                operator=operator,
+                _record_manual_audit=False,
+            )
             return f'Rolled back app {action.app_id} to v{target_version} (created release v{release.version})'
 
         if action.action_type in {

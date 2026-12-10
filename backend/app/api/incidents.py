@@ -173,12 +173,10 @@ async def stream_incident_traces(
         if current_state in TERMINAL_STATES or current_state == IncidentState.AWAITING_APPROVAL:
             return
 
-        queue = container.trace_broker.subscribe(incident_id)
-        try:
+        async with container.trace_broker.stream(incident_id) as next_event:
             while True:
-                try:
-                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
-                except TimeoutError:
+                item = await next_event(15.0)
+                if item is None:
                     yield ': keepalive\n\n'
                     continue
                 ev_type = item.get('event', 'trace')
@@ -190,8 +188,6 @@ async def stream_incident_traces(
                     IncidentState.AWAITING_APPROVAL.value,
                 }:
                     break
-        finally:
-            container.trace_broker.unsubscribe(incident_id, queue)
 
     return StreamingResponse(
         event_generator(),

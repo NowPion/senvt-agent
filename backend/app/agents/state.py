@@ -71,4 +71,5 @@ class DiagnosisGraphState(TypedDict, total=False):
     resume_payload: dict[str, Any] | None
     execution_succeeded: bool
     execution_output: str
+    drift_error: str | None
     final_state: str

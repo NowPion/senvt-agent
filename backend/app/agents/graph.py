@@ -5,6 +5,8 @@ import json
 from typing import Any
 from uuid import UUID
 
+import httpx
+from kubernetes_asyncio import client as k8s_client
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
@@ -36,7 +38,9 @@ from app.approvals.service import (
     StructuredActionPayload,
     TokenVerificationError,
 )
-from app.assets.models import AssetDatasource, EnvironmentType
+from app.assets.kubernetes import kube_api
+from app.assets.models import AssetDatasource, AssetK8sCluster, EnvironmentType
+from app.assets.service import AssetService
 from app.config import Settings
 from app.db import required, utcnow
 from app.deployments.models import Application
@@ -44,7 +48,7 @@ from app.deployments.service import DeploymentService
 from app.gateway.executor import ControlledExecutor
 from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
-from app.gateway.policy import RemediationActionType
+from app.gateway.policy import RemediationActionType, sanitize_and_wrap_tool_output
 from app.incidents.models import AgentRunTrace, Incident, IncidentState
 from app.incidents.prober import default_probe
 
@@ -78,6 +82,14 @@ async def _default_recovery_verifier(session: AsyncSession, state: dict[str, Any
     return True, 'Post-remediation checks passed'
 
 
+def _ensure_wrapped_tool_output(raw: str) -> str:
+    stripped = raw.strip()
+    if stripped.startswith('<untrusted_tool_output>\n') and stripped.endswith('\n</untrusted_tool_output>'):
+        inner = stripped.removeprefix('<untrusted_tool_output>\n').removesuffix('\n</untrusted_tool_output>')
+        return sanitize_and_wrap_tool_output(inner)
+    return sanitize_and_wrap_tool_output(raw)
+
+
 async def execute_bounded_tool_loop(
     *,
     llm: Any,
@@ -105,19 +117,19 @@ async def execute_bounded_tool_loop(
                     messages.append(
                         ToolMessage(
                             tool_call_id=call['id'],
-                            content='<untrusted_tool_output>\n[max_tool_calls limit reached]\n</untrusted_tool_output>',
+                            content=sanitize_and_wrap_tool_output('[max_tool_calls limit reached]'),
                         )
                     )
                     continue
                 calls_used += 1
                 tool_obj = tool_map.get(call['name'])
                 if tool_obj is None:
-                    out = f'<untrusted_tool_output>\nUnknown tool: {call["name"]}\n</untrusted_tool_output>'
+                    out = sanitize_and_wrap_tool_output(f'Unknown tool: {call["name"]}')
                 else:
                     try:
-                        out = str(await tool_obj.ainvoke(call.get('args') or {}))
+                        out = _ensure_wrapped_tool_output(str(await tool_obj.ainvoke(call.get('args') or {})))
                     except Exception as exc:
-                        out = f'<untrusted_tool_output>\nTool error: {exc}\n</untrusted_tool_output>'
+                        out = sanitize_and_wrap_tool_output(f'Tool error: {exc}')
                 messages.append(ToolMessage(tool_call_id=call['id'], content=out))
 
     messages.append(HumanMessage(content='Summarize your verified findings into SpecialistEvidence.'))
@@ -125,10 +137,48 @@ async def execute_bounded_tool_loop(
     return await structured.ainvoke(messages)
 
 
+async def resolve_incident_datasource(
+    session: AsyncSession,
+    *,
+    app_id: UUID | None,
+    host_id: UUID | None,
+    cluster_id: UUID | None,
+) -> AssetDatasource | None:
+    if app_id is not None:
+        app_obj = await session.get(Application, app_id)
+        if app_obj is not None and app_obj.datasource_id is not None:
+            ds = await session.get(AssetDatasource, app_obj.datasource_id)
+            if ds is not None:
+                return ds
+
+    if cluster_id is not None:
+        ds = (
+            await session.scalars(select(AssetDatasource).where(AssetDatasource.cluster_id == cluster_id).limit(1))
+        ).one_or_none()
+        if ds is not None:
+            return ds
+
+    if host_id is not None:
+        ds = (
+            await session.scalars(select(AssetDatasource).where(AssetDatasource.host_id == host_id).limit(1))
+        ).one_or_none()
+        if ds is not None:
+            return ds
+
+    return (
+        await session.scalars(
+            select(AssetDatasource)
+            .where(AssetDatasource.host_id.is_(None), AssetDatasource.cluster_id.is_(None))
+            .limit(1)
+        )
+    ).one_or_none()
+
+
 def build_default_backends(
     settings: Settings | None = None,
     *,
     session_factory: Any = None,
+    asset_service: AssetService | None = None,
     mcp_registry: OpenSourceMCPRegistry | None = None,
     host_toolset: HostReadonlyToolset | None = None,
     max_tool_calls: int = 8,
@@ -189,7 +239,12 @@ def build_default_backends(
                             max_tool_calls=max_tool_calls,
                         )
                     if role == 'prometheus' and mcp_registry is not None:
-                        ds_row = (await session.scalars(select(AssetDatasource).limit(1))).one_or_none()
+                        ds_row = await resolve_incident_datasource(
+                            session,
+                            app_id=UUID(state['app_id']) if state.get('app_id') else None,
+                            host_id=UUID(state['host_id']) if state.get('host_id') else None,
+                            cluster_id=UUID(state['cluster_id']) if state.get('cluster_id') else None,
+                        )
                         tools = await mcp_registry.get_prometheus_readonly_tools(session, ds_row.id) if ds_row else []
                         return await execute_bounded_tool_loop(
                             llm=llm,
@@ -253,12 +308,78 @@ def build_default_backends(
         )
 
     async def heuristic_specialist(role: str, state: dict[str, Any]) -> SpecialistEvidence:
+        label = ROLE_LABELS.get(role, role)
+        if session_factory is not None:
+            try:
+                async with session_factory() as session:
+                    if role == 'host' and state.get('host_id') and host_toolset is not None:
+                        tools = {t.name: t for t in host_toolset.build_tools(session, UUID(state['host_id']))}
+                        overview = str(await tools['host_overview_stats'].ainvoke({}))
+                        disk = str(await tools['host_disk_inode'].ainvoke({}))
+                        return SpecialistEvidence(
+                            agent_role=label,
+                            tool_name='host_overview_stats,host_disk_inode',
+                            summary=f'{label} collected live host overview & disk stats',
+                            findings=[overview, disk],
+                            output_preview=f'{overview}\n{disk}'[:800],
+                            duration_ms=45,
+                        )
+                    if role == 'prometheus':
+                        ds_row = await resolve_incident_datasource(
+                            session,
+                            app_id=UUID(state['app_id']) if state.get('app_id') else None,
+                            host_id=UUID(state['host_id']) if state.get('host_id') else None,
+                            cluster_id=UUID(state['cluster_id']) if state.get('cluster_id') else None,
+                        )
+                        if ds_row is not None and asset_service is not None:
+                            ds_cfg = await asset_service.get_decrypted_datasource_auth(session, ds_row.id)
+                            headers = {'Authorization': f'Bearer {ds_cfg.bearer_token}'} if ds_cfg.bearer_token else {}
+                            auth = (ds_cfg.username, ds_cfg.password) if (ds_cfg.username and ds_cfg.password) else None
+                            async with httpx.AsyncClient(timeout=3.0) as http_client:
+                                resp = await http_client.get(f'{ds_cfg.url}/api/v1/alerts', headers=headers, auth=auth)
+                                wrapped = sanitize_and_wrap_tool_output(resp.text)
+                            return SpecialistEvidence(
+                                agent_role=label,
+                                tool_name='prom_get_active_alerts',
+                                summary=f'{label} queried active alerts from {ds_row.name}',
+                                findings=[wrapped],
+                                output_preview=wrapped[:800],
+                                duration_ms=40,
+                            )
+                    if role == 'k8s' and state.get('cluster_id') and asset_service is not None:
+                        cluster = await session.get(AssetK8sCluster, UUID(state['cluster_id']))
+                        if cluster is not None:
+                            ns = (cluster.allowed_namespaces or ['default'])[0]
+                            kc = await asset_service.get_decrypted_k8s_kubeconfig(session, cluster.id, for_write=False)
+                            async with kube_api(kc) as api:
+                                pods = await k8s_client.CoreV1Api(api).list_namespaced_pod(ns, _request_timeout=5)
+                                lines = [f'{p.metadata.name}: {p.status.phase}' for p in pods.items[:20]]
+                                wrapped = sanitize_and_wrap_tool_output('\n'.join(lines) or 'No pods found')
+                            return SpecialistEvidence(
+                                agent_role=label,
+                                tool_name='k8s_get_resource',
+                                summary=f'{label} listed pods in namespace {ns}',
+                                findings=[wrapped],
+                                output_preview=wrapped[:800],
+                                duration_ms=55,
+                            )
+            except Exception as exc:
+                safe_err = sanitize_and_wrap_tool_output(f'Live L0 probe unavailable: {exc}')
+                return SpecialistEvidence(
+                    agent_role=label,
+                    tool_name=f'{role}_readonly_probe',
+                    summary=f'{label} attempted live probe for "{state.get("title", "")}" (fallback: target unreachable/unpinned)',
+                    findings=[safe_err],
+                    output_preview=safe_err[:400],
+                    duration_ms=25,
+                )
+
         return SpecialistEvidence(
-            agent_role=ROLE_LABELS.get(role, role),
+            agent_role=label,
             tool_name=f'{role}_readonly_inspect',
-            summary=f'{ROLE_LABELS.get(role, role)} inspected telemetry for "{state.get("title", "")}"',
-            findings=[f'Anomaly correlated with alert: {state.get("title", "")}'],
-            duration_ms=50,
+            summary=f'{label} analyzed alert context for "{state.get("title", "")}"',
+            findings=[f'Alert context correlated: {state.get("title", "")}'],
+            duration_ms=20,
         )
 
     async def heuristic_planner(state: dict[str, Any]) -> RemediationProposal:
@@ -414,7 +535,10 @@ class DiagnosisRunner:
         if state == IncidentState.RESOLVED:
             inc.resolved_at = utcnow()
         await session.commit()
-        await self._emit(incident_id, 'state', {'state': state.value})
+        payload: dict[str, Any] = {'state': state.value}
+        if rca_report is not None:
+            payload['rca'] = rca_report
+        await self._emit(incident_id, 'state', payload)
 
     def _compile_graph(self):
         builder = StateGraph(DiagnosisGraphState)
@@ -540,8 +664,8 @@ class DiagnosisRunner:
                     baseline_fingerprint=baseline_fp,
                     ttl_minutes=30,
                 )
-                await self._set_incident_state(session, incident_id, IncidentState.AWAITING_APPROVAL, rca_report=rca_dict)
                 await self._emit(incident_id, 'approval_ticket', {'ticket_id': str(ticket.id)})
+                await self._set_incident_state(session, incident_id, IncidentState.AWAITING_APPROVAL, rca_report=rca_dict)
                 return {
                     'proposal': proposal.model_dump(mode='json'),
                     'pending_ticket_id': str(ticket.id),
@@ -599,9 +723,24 @@ class DiagnosisRunner:
                     )
                     if not res.succeeded:
                         await self._set_incident_state(session, incident_id, IncidentState.ESCALATED)
-                        return {'execution_succeeded': False, 'execution_output': res.output, 'final_state': IncidentState.ESCALATED.value}
-                    return {'execution_succeeded': True, 'execution_output': res.output}
-                except (DriftDetectedError, TokenVerificationError, PermissionError) as exc:
+                        return {'execution_succeeded': False, 'execution_output': res.output, 'drift_error': None, 'final_state': IncidentState.ESCALATED.value}
+                    return {'execution_succeeded': True, 'execution_output': res.output, 'drift_error': None}
+                except DriftDetectedError as exc:
+                    await self._record_trace(
+                        session,
+                        incident_id,
+                        agent_role='Controlled Executor',
+                        tool_name='execute_approved_action',
+                        summary=f'Aborted execution due to version drift: {exc}',
+                    )
+                    await self._set_incident_state(session, incident_id, IncidentState.ESCALATED)
+                    return {
+                        'execution_succeeded': False,
+                        'execution_output': str(exc),
+                        'drift_error': str(exc),
+                        'final_state': IncidentState.ESCALATED.value,
+                    }
+                except (TokenVerificationError, PermissionError) as exc:
                     await self._record_trace(
                         session,
                         incident_id,
@@ -610,7 +749,7 @@ class DiagnosisRunner:
                         summary=f'Aborted execution: {exc}',
                     )
                     await self._set_incident_state(session, incident_id, IncidentState.ESCALATED)
-                    return {'execution_succeeded': False, 'execution_output': str(exc), 'final_state': IncidentState.ESCALATED.value}
+                    return {'execution_succeeded': False, 'execution_output': str(exc), 'drift_error': None, 'final_state': IncidentState.ESCALATED.value}
 
         def route_after_executor(state: DiagnosisGraphState):
             return 'verifier_node' if state.get('execution_succeeded') else END
@@ -684,7 +823,10 @@ class DiagnosisRunner:
     async def resume_after_approval(self, incident_id: UUID, resume: ApprovalResumeInput) -> IncidentState:
         config = {'configurable': {'thread_id': str(incident_id)}}
         async with asyncio.timeout(self.diagnosis_timeout_seconds):
-            await self.graph.ainvoke(Command(resume=resume.model_dump(mode='json')), config=config)
+            result_state = await self.graph.ainvoke(Command(resume=resume.model_dump(mode='json')), config=config)
+
+        if isinstance(result_state, dict) and result_state.get('drift_error'):
+            raise DriftDetectedError(str(result_state['drift_error']))
 
         async with self.session_factory() as session:
             return (await required(session, Incident, incident_id)).state

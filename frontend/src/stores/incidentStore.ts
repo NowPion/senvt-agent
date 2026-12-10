@@ -1,7 +1,9 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { api, subscribeIncidentStream } from '../api/client';
-import type { IncidentDetailRead, IncidentListItem, IncidentState, TraceRead } from '../types/domain';
+import type { IncidentDetailRead, IncidentListItem, IncidentState, RCAReport, TraceRead } from '../types/domain';
+
+const REFRESH_DETAIL_STATES = new Set(['AwaitingApproval', 'Resolved', 'Escalated']);
 
 export const useIncidentStore = defineStore('incidents', () => {
   const incidents = ref<IncidentListItem[]>([]);
@@ -9,11 +11,23 @@ export const useIncidentStore = defineStore('incidents', () => {
   const loading = ref(false);
   const errorMessage = ref<string | null>(null);
   let closeStream: (() => void) | null = null;
+  let selectSeq = 0;
 
   function stopStream() {
     if (closeStream) {
       closeStream();
       closeStream = null;
+    }
+  }
+
+  async function refreshActiveDetail(incidentId: string, expectedSeq: number) {
+    try {
+      const fresh = await api.getIncident(incidentId);
+      if (expectedSeq === selectSeq && activeIncident.value?.id === incidentId) {
+        activeIncident.value = fresh;
+      }
+    } catch {
+      // keep existing detail on transient refresh error
     }
   }
 
@@ -30,30 +44,45 @@ export const useIncidentStore = defineStore('incidents', () => {
   }
 
   async function selectIncident(incidentId: string) {
+    const seq = ++selectSeq;
     stopStream();
     errorMessage.value = null;
     try {
-      activeIncident.value = await api.getIncident(incidentId);
+      const detail = await api.getIncident(incidentId);
+      if (seq !== selectSeq) {
+        return;
+      }
+      activeIncident.value = detail;
+      if (REFRESH_DETAIL_STATES.has(detail.state)) {
+        return;
+      }
       closeStream = subscribeIncidentStream(incidentId, {
         onTrace: (trace: TraceRead) => {
-          if (!activeIncident.value || activeIncident.value.id !== incidentId) return;
+          if (seq !== selectSeq || !activeIncident.value || activeIncident.value.id !== incidentId) return;
           if (!activeIncident.value.traces.some((t) => t.id === trace.id)) {
             activeIncident.value.traces.push(trace);
           }
         },
-        onState: (state: string) => {
-          if (activeIncident.value && activeIncident.value.id === incidentId) {
-            activeIncident.value.state = state as IncidentState;
-          }
+        onApprovalTicket: () => {
+          if (seq !== selectSeq) return;
+          void refreshActiveDetail(incidentId, seq);
         },
-        onApprovalTicket: async () => {
-          if (activeIncident.value && activeIncident.value.id === incidentId) {
-            activeIncident.value = await api.getIncident(incidentId);
+        onState: (state: string, rca?: RCAReport) => {
+          if (seq !== selectSeq || !activeIncident.value || activeIncident.value.id !== incidentId) return;
+          activeIncident.value.state = state as IncidentState;
+          if (rca) {
+            activeIncident.value.rca = rca;
+          }
+          if (REFRESH_DETAIL_STATES.has(state)) {
+            void refreshActiveDetail(incidentId, seq);
+            void loadIncidents();
           }
         },
       });
     } catch (err) {
-      errorMessage.value = err instanceof Error ? err.message : String(err);
+      if (seq === selectSeq) {
+        errorMessage.value = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
@@ -74,11 +103,14 @@ export const useIncidentStore = defineStore('incidents', () => {
     try {
       await api.approveTicket(ticketId, approver);
       if (activeIncident.value) {
-        activeIncident.value = await api.getIncident(activeIncident.value.id);
+        await selectIncident(activeIncident.value.id);
       }
       await loadIncidents();
     } catch (err) {
       errorMessage.value = err instanceof Error ? err.message : String(err);
+      if (activeIncident.value) {
+        await selectIncident(activeIncident.value.id);
+      }
       throw err;
     }
   }
@@ -88,7 +120,7 @@ export const useIncidentStore = defineStore('incidents', () => {
     try {
       await api.rejectTicket(ticketId, guidance, approver);
       if (activeIncident.value) {
-        activeIncident.value = await api.getIncident(activeIncident.value.id);
+        await selectIncident(activeIncident.value.id);
       }
       await loadIncidents();
     } catch (err) {
@@ -102,7 +134,7 @@ export const useIncidentStore = defineStore('incidents', () => {
     try {
       await api.escalateTicket(ticketId, operator);
       if (activeIncident.value) {
-        activeIncident.value = await api.getIncident(activeIncident.value.id);
+        await selectIncident(activeIncident.value.id);
       }
       await loadIncidents();
     } catch (err) {

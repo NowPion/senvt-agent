@@ -125,3 +125,183 @@ async def test_e2e_deploy_alert_diagnose_approve_rollback_and_audit(
         assert sse_resp.status_code == 200
         assert 'text/event-stream' in sse_resp.headers['content-type']
         assert 'event: trace' in sse_resp.text
+
+
+@pytest.mark.asyncio
+async def test_api_approve_returns_409_on_version_drift_and_marks_incident_escalated(
+    session_factory,
+    master_key,
+    fake_lock_mgr,
+    fake_ssh_transport,
+):
+    default_backends = build_default_backends(None)
+    test_app = create_app(
+        session_factory=session_factory,
+        master_key=master_key,
+        signing_key='test-signing-key',
+        webhook_token='test-webhook-secret',
+        checkpointer=InMemorySaver(),
+        ssh_transport=fake_ssh_transport,
+        lock_mgr=fake_lock_mgr,
+        agent_backends=default_backends,
+        verification_cooldown_seconds=0,
+    )
+    async with AsyncClient(transport=ASGITransport(app=test_app), base_url='http://test') as client:
+        host_id = (await client.post('/api/v1/assets/hosts', json={
+            'name': 'h1', 'ip': '10.0.9.1', 'port': 22, 'username': 'ops',
+            'auth_type': 'password', 'secret_material': 'pw', 'use_sudo': False, 'env': 'prod',
+        })).json()['id']
+        app_id = (await client.post('/api/v1/apps', json={
+            'name': 'Drift App', 'slug': 'drift-app', 'env': 'prod',
+            'target_type': 'docker_compose', 'host_id': host_id,
+        })).json()['id']
+        await client.post(f'/api/v1/apps/{app_id}/releases', json={'artifact_content': 'services:\n  a:\n    image: x:v1\n'})
+        await client.post(f'/api/v1/apps/{app_id}/releases', json={'artifact_content': 'services:\n  a:\n    image: x:v2\n'})
+
+        wh = await client.post(
+            '/api/v1/webhooks/alertmanager',
+            headers={'Authorization': 'Bearer test-webhook-secret'},
+            json={'status': 'firing', 'alerts': [{'status': 'firing', 'labels': {'alertname': 'Crash', 'senvt_app_id': app_id}}]},
+        )
+        inc_id = wh.json()['incidents'][0]['incident_id']
+        ticket_id = (await client.get(f'/api/v1/incidents/{inc_id}')).json()['pending_ticket']['id']
+
+        # Another operator manually deploys v3 while ticket is pending
+        await client.post(f'/api/v1/apps/{app_id}/releases', json={'artifact_content': 'services:\n  a:\n    image: x:v3\n'})
+
+        # Approving stale ticket returns HTTP 409 AND incident is safely Escalated
+        drift_resp = await client.post(f'/api/v1/approvals/{ticket_id}/approve', json={'approver': 'sre-oncall'})
+        assert drift_resp.status_code == 409
+        assert 'drift' in drift_resp.json()['detail'].lower()
+        inc_after = (await client.get(f'/api/v1/incidents/{inc_id}')).json()
+        assert inc_after['state'] == 'Escalated'
+
+        # Unknown ticket returns 404, not 409
+        not_found = await client.post('/api/v1/approvals/00000000-0000-0000-0000-000000000000/escalate', json={'operator': 'sre'})
+        assert not_found.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_streaming_deploy_endpoint_and_redis_trace_broker_and_prober_immediate_tick(
+    session_factory,
+    master_key,
+    fake_lock_mgr,
+    fake_ssh_transport,
+):
+    import asyncio
+    import json
+    from uuid import uuid4
+    from app.api.deps import TraceEventBroker
+
+    # 1. Multi-worker Redis Pub/Sub TraceEventBroker test
+    channels: dict[str, list[asyncio.Queue]] = {}
+
+    class FakePubSub:
+        def __init__(self):
+            self.q: asyncio.Queue = asyncio.Queue()
+            self.ch = ''
+
+        async def subscribe(self, ch: str):
+            self.ch = ch
+            channels.setdefault(ch, []).append(self.q)
+
+        async def unsubscribe(self, ch: str):
+            if ch in channels and self.q in channels[ch]:
+                channels[ch].remove(self.q)
+
+        async def get_message(self, ignore_subscribe_messages: bool = True, timeout: float = 1.0):
+            try:
+                data = await asyncio.wait_for(self.q.get(), timeout=timeout)
+                return {'type': 'message', 'data': data}
+            except TimeoutError:
+                return None
+
+        async def aclose(self):
+            pass
+
+    class FakeRedis:
+        async def publish(self, ch: str, payload: str):
+            for q in channels.get(ch, ()):
+                await q.put(payload)
+
+        def pubsub(self):
+            return FakePubSub()
+
+    fake_redis = FakeRedis()
+    worker_a = TraceEventBroker(redis_client=fake_redis)
+    worker_b = TraceEventBroker(redis_client=fake_redis)
+    inc_uuid = uuid4()
+    async with worker_b.stream(inc_uuid) as next_event:
+        await worker_a.publish(inc_uuid, {'event': 'trace', 'data': {'summary': 'from-worker-a'}})
+        received = await asyncio.wait_for(next_event(), timeout=2.0)
+        assert received == {'event': 'trace', 'data': {'summary': 'from-worker-a'}}
+
+    # 2. Streaming NDJSON deploy logs endpoint test
+    test_app = create_app(
+        session_factory=session_factory,
+        master_key=master_key,
+        signing_key='test-signing-key',
+        webhook_token='test-webhook-secret',
+        checkpointer=InMemorySaver(),
+        ssh_transport=fake_ssh_transport,
+        lock_mgr=fake_lock_mgr,
+        verification_cooldown_seconds=0,
+    )
+    async with AsyncClient(transport=ASGITransport(app=test_app), base_url='http://test') as client:
+        host_id = (await client.post('/api/v1/assets/hosts', json={
+            'name': 'h-stream', 'ip': '10.0.9.5', 'port': 22, 'username': 'ops',
+            'auth_type': 'password', 'secret_material': 'pw', 'use_sudo': False, 'env': 'prod',
+        })).json()['id']
+        app_id = (await client.post('/api/v1/apps', json={
+            'name': 'Stream App', 'slug': 'stream-app', 'env': 'prod',
+            'target_type': 'docker_compose', 'host_id': host_id,
+        })).json()['id']
+
+        stream_resp = await client.post(
+            f'/api/v1/apps/{app_id}/releases/stream',
+            json={'artifact_content': 'services:\n  web:\n    image: nginx:alpine\n', 'note': 'stream v1'},
+        )
+        assert stream_resp.status_code == 200
+        frames = [json.loads(line) for line in stream_resp.text.splitlines() if line.strip()]
+        log_frames = [f for f in frames if f['type'] == 'log']
+        release_frames = [f for f in frames if f['type'] == 'release']
+        assert len(log_frames) >= 2
+        assert any('Switching atomic symlink' in f['line'] for f in log_frames)
+        assert len(release_frames) == 1
+        assert release_frames[0]['release']['version'] == 1
+
+
+@pytest.mark.asyncio
+async def test_background_prober_runs_immediate_pass_on_startup_and_tracks_tasks(
+    session_factory,
+    db_session,
+    master_key,
+    fake_lock_mgr,
+    fake_ssh_transport,
+    deployed_v1_v2_app,
+):
+    import asyncio
+
+    probe_ticks = 0
+
+    async def failing_probe(_url: str) -> tuple[bool, str]:
+        nonlocal probe_ticks
+        probe_ticks += 1
+        return False, 'HTTP 503'
+
+    test_app = create_app(
+        session_factory=session_factory,
+        master_key=master_key,
+        signing_key='test-signing-key',
+        webhook_token='test-webhook-secret',
+        checkpointer=InMemorySaver(),
+        ssh_transport=fake_ssh_transport,
+        lock_mgr=fake_lock_mgr,
+        enable_background_prober=True,
+        prober_interval_seconds=60,
+        probe_fn=failing_probe,
+        verification_cooldown_seconds=0,
+    )
+    async with test_app.router.lifespan_context(test_app):
+        await asyncio.sleep(0.05)
+        assert probe_ticks >= 1, 'Prober waited 60s instead of running immediate initial check!'

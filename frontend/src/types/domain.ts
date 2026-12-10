@@ -10,7 +10,7 @@ export type IncidentState =
   | 'Verifying'
   | 'Resolved'
   | 'Escalated';
-export type TicketStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
+export type TicketStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'ESCALATED' | 'EXPIRED';
 export type RiskLevel = 'L0' | 'L1' | 'L2' | 'L3';
 
 export interface HostCapabilities {

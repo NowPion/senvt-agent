@@ -5,11 +5,13 @@ import * as monaco from 'monaco-editor/esm/vs/editor/editor.api';
 import 'monaco-editor/esm/vs/basic-languages/yaml/yaml.contribution';
 import { Terminal } from '@xterm/xterm';
 import { api } from '../api/client';
-import type { ApplicationRead, HostRead, K8sClusterRead, ReleaseRead } from '../types/domain';
+import { pickSafePrefillArtifact } from './deployPrefill';
+import type { ApplicationRead, HostRead, K8sClusterRead, RegistryRead, ReleaseRead } from '../types/domain';
 
 const apps = ref<ApplicationRead[]>([]);
 const hosts = ref<HostRead[]>([]);
 const clusters = ref<K8sClusterRead[]>([]);
+const registries = ref<RegistryRead[]>([]);
 const selectedApp = ref<ApplicationRead | null>(null);
 const releases = ref<ReleaseRead[]>([]);
 
@@ -21,15 +23,17 @@ const appForm = ref({
   target_type: 'docker_compose',
   host_id: '' as string | null,
   cluster_id: '' as string | null,
+  registry_id: '' as string | null,
   namespace: 'default',
   healthcheck_url: '',
 });
 
 const deployDrawerVisible = ref(false);
-const artifactContent = ref('services:\n  api:\n    image: nginx:alpine\n    ports:\n      - "8080:80"\n');
-const envPairs = ref<Array<{ key: string; value: string }>>([{ key: 'LOG_LEVEL', value: 'info' }]);
+const artifactContent = ref('');
+const envPairs = ref<Array<{ key: string; value: string }>>([]);
 const secretPairs = ref<Array<{ key: string; value: string }>>([]);
 const releaseNote = ref('');
+const redactedPrefillWarning = ref(false);
 const deploying = ref(false);
 
 const editorEl = ref<HTMLDivElement | null>(null);
@@ -38,10 +42,16 @@ let monacoEditor: monaco.editor.IStandaloneCodeEditor | null = null;
 let xterm: Terminal | null = null;
 
 async function refreshAll() {
-  const [a, h, c] = await Promise.all([api.listApps(), api.listHosts(), api.listK8sClusters()]);
+  const [a, h, c, r] = await Promise.all([
+    api.listApps(),
+    api.listHosts(),
+    api.listK8sClusters(),
+    api.listRegistries(),
+  ]);
   apps.value = a;
   hosts.value = h;
   clusters.value = c;
+  registries.value = r;
   if (selectedApp.value) {
     releases.value = await api.listReleases(selectedApp.value.id);
   }
@@ -58,6 +68,7 @@ async function handleCreateApp() {
       ...appForm.value,
       host_id: appForm.value.target_type === 'docker_compose' ? appForm.value.host_id || null : null,
       cluster_id: appForm.value.target_type === 'k8s_manifest' ? appForm.value.cluster_id || null : null,
+      registry_id: appForm.value.registry_id || null,
       healthcheck_url: appForm.value.healthcheck_url || null,
     });
     createDialogVisible.value = false;
@@ -85,9 +96,13 @@ function defaultTemplateFor(app: ApplicationRead): string {
 async function openDeployDrawer(app: ApplicationRead) {
   cleanupDrawerInstances();
   selectedApp.value = app;
-  releases.value = await api.listReleases(app.id);
-  artifactContent.value = releases.value[0]?.masked_artifact || defaultTemplateFor(app);
+  envPairs.value = [];
+  secretPairs.value = [];
   releaseNote.value = '';
+  releases.value = await api.listReleases(app.id);
+  const choice = pickSafePrefillArtifact(releases.value, defaultTemplateFor(app));
+  artifactContent.value = choice.content;
+  redactedPrefillWarning.value = choice.hadRedactedLatest;
   deployDrawerVisible.value = true;
   await nextTick();
   if (editorEl.value) {
@@ -103,25 +118,33 @@ async function openDeployDrawer(app: ApplicationRead) {
     });
   }
   if (termEl.value) {
-    xterm = new Terminal({ rows: 8, theme: { background: '#020617' } });
+    xterm = new Terminal({ rows: 9, theme: { background: '#020617' } });
     xterm.open(termEl.value);
-    xterm.writeln(`[senvt-deployer] Ready to publish artifact snapshot for ${app.slug}...`);
+    xterm.writeln(`[senvt-deployer] Ready to stream deployment for ${app.slug}...`);
   }
 }
 
 async function handleDeploySubmit() {
   if (!selectedApp.value) return;
   deploying.value = true;
-  xterm?.writeln(`\r\n> Deploying ${selectedApp.value.slug}...`);
+  xterm?.writeln(`\r\n$ deploy ${selectedApp.value.slug}`);
   try {
     const env_vars = Object.fromEntries(envPairs.value.filter((p) => p.key).map((p) => [p.key, p.value]));
     const secret_vars = Object.fromEntries(secretPairs.value.filter((p) => p.key).map((p) => [p.key, p.value]));
-    const rel = await api.deployRelease(selectedApp.value.id, {
-      artifact_content: artifactContent.value,
-      env_vars,
-      secret_vars,
-      note: releaseNote.value,
-    });
+    const rel = await api.deployReleaseStream(
+      selectedApp.value.id,
+      {
+        artifact_content: artifactContent.value,
+        env_vars,
+        secret_vars,
+        note: releaseNote.value,
+      },
+      (line) => {
+        for (const sub of line.split('\n')) {
+          xterm?.writeln(sub);
+        }
+      },
+    );
     xterm?.writeln(`[OK] Published Release v${rel.version} (${rel.status})`);
     ElMessage.success(`发布成功：v${rel.version}`);
     await refreshAll();
@@ -157,7 +180,7 @@ onUnmounted(() => {
     <header class="flex items-center justify-between">
       <div>
         <h1 class="text-xl font-semibold text-white">轻量制品应用部署中心（路线 A）</h1>
-        <p class="text-sm text-slate-400">Docker Compose / K8s YAML 零客户端发布 · 不可变快照与一键回滚 · 业务 Secret 掩码 Diff</p>
+        <p class="text-sm text-slate-400">Docker Compose / K8s YAML 零客户端发布 · 不可变快照与一键回滚 · 实时流式发布日志</p>
       </div>
       <el-button type="primary" @click="createDialogVisible = true">新建应用</el-button>
     </header>
@@ -179,7 +202,7 @@ onUnmounted(() => {
             <el-tag :type="app.env === 'prod' ? 'danger' : 'info'" size="small">{{ app.env.toUpperCase() }}</el-tag>
           </div>
           <div class="mt-3 flex items-center justify-between text-xs text-slate-400">
-            <span>当前版本：v{{ app.active_version }}</span>
+            <span>当前活跃版本：v{{ app.active_version }}</span>
             <el-button size="small" type="primary" plain @click.stop="openDeployDrawer(app)">发布新版本</el-button>
           </div>
         </div>
@@ -253,6 +276,11 @@ onUnmounted(() => {
             <el-option v-for="c in clusters" :key="c.id" :label="c.name" :value="c.id" />
           </el-select>
         </el-form-item>
+        <el-form-item label="关联私有镜像仓库 (可选)">
+          <el-select v-model="appForm.registry_id" clearable class="w-full">
+            <el-option v-for="r in registries" :key="r.id" :label="`${r.name} (${r.url})`" :value="r.id" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="健康检查探针 URL (可选，内置巡检兜底报警)">
           <el-input v-model="appForm.healthcheck_url" placeholder="http://10.0.1.15:8080/healthz" />
         </el-form-item>
@@ -271,6 +299,13 @@ onUnmounted(() => {
       @closed="cleanupDrawerInstances"
     >
       <div class="space-y-4">
+        <el-alert
+          v-if="redactedPrefillWarning"
+          type="warning"
+          show-icon
+          :closable="false"
+          title="上一成功版本包含已脱敏的内联敏感值，已自动跳过脱敏文本以避免误发布 [REDACTED]；请通过下方「加密业务 Secret」安全注入密钥。"
+        />
         <div>
           <div class="text-xs text-slate-400 mb-1">YAML / Docker Compose 制品清单 (Monaco Editor)</div>
           <div ref="editorEl" class="h-64 rounded border border-slate-700 overflow-hidden" />
@@ -298,9 +333,9 @@ onUnmounted(() => {
             </div>
           </div>
         </div>
-        <el-button type="primary" :loading="deploying" @click="handleDeploySubmit">执行发布并固化快照</el-button>
+        <el-button type="primary" :loading="deploying" @click="handleDeploySubmit">执行流式发布并固化快照</el-button>
         <div>
-          <div class="text-xs text-slate-400 mb-1">实时发布日志终端 (Xterm.js)</div>
+          <div class="text-xs text-slate-400 mb-1">实时远端发布日志流 (Xterm.js)</div>
           <div ref="termEl" class="rounded border border-slate-800 p-2 bg-slate-950" />
         </div>
       </div>

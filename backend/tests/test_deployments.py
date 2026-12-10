@@ -86,3 +86,50 @@ async def test_k8s_deployer_restricts_manifests_to_allowed_namespaces():
         scoped_manifests(manifest, 'orders', ['orders'])
     obj, = scoped_manifests(manifest.replace('namespace: outside', 'namespace: orders'), 'orders', ['orders'])
     assert obj['metadata']['namespace'] == 'orders'
+
+
+def test_release_create_rejects_redacted_placeholder_in_artifact():
+    with pytest.raises(ValueError, match='REDACTED'):
+        ReleaseCreate(artifact_content='services:\n  api:\n    environment:\n      PW: "[REDACTED]"\n')
+
+
+@pytest.mark.asyncio
+async def test_compose_switches_current_symlink_before_docker_compose_up(db_session, asset_service, fake_lock_mgr, sample_prod_host):
+    events: list[str] = []
+
+    class OrderedTransport:
+        host_id = sample_prod_host.id
+
+        async def upload(self, path: str, _content: str):
+            events.append(f'upload:{path.rsplit("/", 1)[-1]}')
+
+        async def switch(self, target: str, _current: str):
+            events.append(f'switch:{target.rsplit("/", 1)[-1]}')
+
+        async def run(self, command: str, stdin: str | None = None):
+            if 'compose' in command:
+                events.append('compose_up')
+
+    svc = DeploymentService(asset_service=asset_service, ssh_transport=OrderedTransport(), lock_mgr=fake_lock_mgr)
+    app_obj = await svc.create_application(
+        db_session,
+        ApplicationCreate(name='Web', slug='web-app', env=EnvironmentType.PROD, target_type=DeployTargetType.DOCKER_COMPOSE, host_id=sample_prod_host.id),
+    )
+    await svc.deploy_release(db_session, app_obj.id, ReleaseCreate(artifact_content='services:\n  web:\n    image: nginx:alpine\n'), operator='alice')
+    assert events.index('switch:v1') < events.index('compose_up')
+
+
+@pytest.mark.asyncio
+async def test_spoofed_approved_prefix_operator_cannot_bypass_manual_audit_log(db_session, deployed_v1_v2_app, deployment_service):
+    from sqlalchemy import select
+    from app.approvals.models import AuditLog
+
+    await deployment_service.deploy_release(
+        db_session,
+        deployed_v1_v2_app.id,
+        ReleaseCreate(artifact_content='services:\n  api:\n    image: app:v3\n'),
+        operator='approved:spoofed-caller',
+    )
+    rows = list(await db_session.scalars(select(AuditLog).where(AuditLog.actor == 'approved:spoofed-caller')))
+    assert len(rows) == 1
+    assert rows[0].action_type == 'manual_deploy_release'

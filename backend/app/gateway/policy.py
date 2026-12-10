@@ -205,7 +205,7 @@ def sanitize_and_wrap_tool_output(
     max_bytes: int = 16384,
 ) -> str:
     cleaned = scrub_sensitive_text(raw_output)
-    cleaned = re.sub(r'(?i)</?\s*untrusted_tool_output\s*>', '[ESCAPED_TAG]', cleaned)
+    cleaned = re.sub(r'(?is)<\s*/?\s*untrusted_tool_output\b[^>]*>', '[ESCAPED_TAG]', cleaned)
     lines = cleaned.splitlines()
     if len(lines) > max_lines:
         lines = lines[-max_lines:]

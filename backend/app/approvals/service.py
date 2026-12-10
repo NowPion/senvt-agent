@@ -132,6 +132,7 @@ class ApprovalService:
             )
         )
         if result.rowcount != 1:
+            await required(session, ApprovalTicket, ticket_id)
             await session.execute(
                 update(ApprovalTicket)
                 .where(
@@ -179,6 +180,7 @@ class ApprovalService:
             )
         )
         if result.rowcount != 1:
+            await required(session, ApprovalTicket, ticket_id)
             await session.commit()
             raise TicketConflictError(f'Ticket {ticket_id} cannot be rejected because it is not PENDING')
         await session.commit()
@@ -198,13 +200,14 @@ class ApprovalService:
                 ApprovalTicket.status == TicketStatus.PENDING,
             )
             .values(
-                status=TicketStatus.REJECTED,
+                status=TicketStatus.ESCALATED,
                 approver=operator,
                 decided_at=now,
                 rejection_guidance='Escalated to human operator',
             )
         )
         if result.rowcount != 1:
+            await required(session, ApprovalTicket, ticket_id)
             await session.commit()
             raise TicketConflictError(f'Ticket {ticket_id} cannot be escalated because it is no longer PENDING')
         await session.commit()

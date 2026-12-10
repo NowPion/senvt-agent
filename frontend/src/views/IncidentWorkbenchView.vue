@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { api } from '../api/client';
 import { useIncidentStore } from '../stores/incidentStore';
-import type { ApplicationRead, HostRead, K8sClusterRead } from '../types/domain';
+import type { ApplicationRead, HostRead, K8sClusterRead, TraceRead } from '../types/domain';
 
 const store = useIncidentStore();
 const apps = ref<ApplicationRead[]>([]);
@@ -20,7 +20,39 @@ const rejectDialogVisible = ref(false);
 const rejectGuidance = ref('');
 const actionBusy = ref(false);
 
+const nowMs = ref(Date.now());
+let countdownTimer: ReturnType<typeof setInterval> | null = null;
+
 const active = computed(() => store.activeIncident);
+
+const groupedTraces = computed(() => {
+  const traces = active.value?.traces ?? [];
+  const groups = new Map<string, TraceRead[]>();
+  for (const t of traces) {
+    const bucket = groups.get(t.agent_role);
+    if (bucket) {
+      bucket.push(t);
+    } else {
+      groups.set(t.agent_role, [t]);
+    }
+  }
+  return Array.from(groups.entries()).map(([role, items]) => ({ role, items }));
+});
+
+const ticketCountdown = computed(() => {
+  const exp = active.value?.pending_ticket?.expires_at;
+  if (!exp) return '';
+  const diffSec = Math.floor((new Date(exp).getTime() - nowMs.value) / 1000);
+  if (diffSec <= 0) return '已过期';
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  return `剩余 ${mins}分 ${String(secs).padStart(2, '0')}秒`;
+});
+
+function formatLocalTime(iso: string) {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
 
 function stateTagType(state: string) {
   if (state === 'Resolved') return 'success';
@@ -95,6 +127,9 @@ async function handleEscalate(ticketId: string) {
 }
 
 onMounted(async () => {
+  countdownTimer = setInterval(() => {
+    nowMs.value = Date.now();
+  }, 1000);
   await store.loadIncidents();
   try {
     const [a, h, c] = await Promise.all([api.listApps(), api.listHosts(), api.listK8sClusters()]);
@@ -107,6 +142,10 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  if (countdownTimer) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
   store.stopStream();
 });
 </script>
@@ -231,7 +270,15 @@ onUnmounted(() => {
                 </span>
                 <span class="font-semibold text-amber-200">L2 高风险操作待人工审批</span>
               </div>
-              <span class="text-xs text-amber-300/90">有效期至：{{ active.pending_ticket.expires_at }}</span>
+              <div class="flex items-center gap-2 text-xs">
+                <span
+                  class="px-2 py-0.5 rounded font-mono font-semibold"
+                  :class="ticketCountdown === '已过期' ? 'bg-red-500/30 text-red-200' : 'bg-amber-500/25 text-amber-200'"
+                >
+                  {{ ticketCountdown }}
+                </span>
+                <span class="text-slate-400">({{ formatLocalTime(active.pending_ticket.expires_at) }})</span>
+              </div>
             </div>
 
             <div class="rounded-lg bg-slate-950 p-3 font-mono text-sm text-emerald-300 border border-slate-800">
@@ -254,6 +301,7 @@ onUnmounted(() => {
                 data-testid="btn-approve-ticket"
                 type="success"
                 :loading="actionBusy"
+                :disabled="ticketCountdown === '已过期'"
                 @click="handleApprove(active.pending_ticket.id)"
               >
                 批准并受控执行
@@ -261,7 +309,7 @@ onUnmounted(() => {
               <el-button
                 data-testid="btn-reject-guidance"
                 type="warning"
-                :disabled="actionBusy"
+                :disabled="actionBusy || ticketCountdown === '已过期'"
                 @click="rejectDialogVisible = true"
               >
                 驳回并给出修改意见
@@ -278,31 +326,36 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Multi-Agent Live Trace Timeline -->
-          <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <div class="text-sm font-medium text-slate-200">多 Agent 协同诊断轨迹 ({{ active.traces.length }} 步)</div>
-            <div class="space-y-2.5">
+          <!-- Role-Grouped Multi-Agent Live Trace -->
+          <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+            <div class="text-sm font-medium text-slate-200">
+              多 Agent 协同诊断轨迹（{{ groupedTraces.length }} 个角色 · 共 {{ active.traces.length }} 步）
+            </div>
+            <div
+              v-for="group in groupedTraces"
+              :key="group.role"
+              data-testid="role-trace-group"
+              class="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5"
+            >
+              <div class="flex items-center justify-between">
+                <span class="px-2.5 py-0.5 rounded border text-xs font-semibold" :class="roleBadgeClass(group.role)">
+                  {{ group.role }}
+                </span>
+                <span class="text-xs text-slate-500">{{ group.items.length }} 次操作</span>
+              </div>
               <div
-                v-for="trace in active.traces"
+                v-for="trace in group.items"
                 :key="trace.id"
-                class="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-1.5"
+                class="rounded-lg border border-slate-800/80 bg-slate-900/70 p-3 space-y-1.5"
               >
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="flex items-center gap-2">
-                    <span
-                      class="px-2 py-0.5 rounded border text-xs font-medium"
-                      :class="roleBadgeClass(trace.agent_role)"
-                    >
-                      {{ trace.agent_role }}
-                    </span>
-                    <span class="font-mono text-xs text-slate-400">{{ trace.tool_name }}</span>
-                  </div>
-                  <span class="text-xs text-slate-500">{{ trace.duration_ms }}ms</span>
+                <div class="flex items-center justify-between text-xs">
+                  <span class="font-mono text-slate-400">{{ trace.tool_name }}</span>
+                  <span class="text-slate-500">{{ trace.duration_ms }}ms</span>
                 </div>
                 <div class="text-sm text-slate-200">{{ trace.summary }}</div>
                 <pre
                   v-if="trace.output_preview"
-                  class="text-xs text-slate-400 bg-slate-900/90 p-2 rounded overflow-x-auto whitespace-pre-wrap"
+                  class="text-xs text-slate-400 bg-slate-950 p-2 rounded overflow-x-auto whitespace-pre-wrap"
                 >{{ trace.output_preview }}</pre>
               </div>
             </div>

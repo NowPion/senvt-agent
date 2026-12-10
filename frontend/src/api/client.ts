@@ -7,6 +7,7 @@ import type {
   IncidentDetailRead,
   IncidentListItem,
   K8sClusterRead,
+  RCAReport,
   RegistryRead,
   ReleaseRead,
   TicketSummaryRead,
@@ -39,6 +40,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await resp.json()) as T;
 }
 
+const STREAM_END_STATES = new Set(['AwaitingApproval', 'Resolved', 'Escalated']);
+
 export const api = {
   // Assets
   listHosts: () => request<HostRead[]>('/api/v1/assets/hosts'),
@@ -63,6 +66,50 @@ export const api = {
   listReleases: (appId: string) => request<ReleaseRead[]>(`/api/v1/apps/${appId}/releases`),
   deployRelease: (appId: string, payload: Record<string, unknown>) =>
     request<ReleaseRead>(`/api/v1/apps/${appId}/releases`, { method: 'POST', body: JSON.stringify(payload) }),
+  deployReleaseStream: async (
+    appId: string,
+    payload: Record<string, unknown>,
+    onLog: (line: string) => void,
+  ): Promise<ReleaseRead> => {
+    const resp = await fetch(`/api/v1/apps/${appId}/releases/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok || !resp.body) {
+      throw new ApiError(resp.status, resp.statusText || 'Deploy stream failed');
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalRelease: ReleaseRead | null = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const raw of lines) {
+        if (!raw.trim()) continue;
+        const frame = JSON.parse(raw) as
+          | { type: 'log'; line: string }
+          | { type: 'release'; release: ReleaseRead }
+          | { type: 'error'; detail: string };
+        if (frame.type === 'log') {
+          onLog(frame.line);
+        } else if (frame.type === 'release') {
+          finalRelease = frame.release;
+        } else if (frame.type === 'error') {
+          throw new Error(frame.detail);
+        }
+      }
+    }
+    if (!finalRelease) {
+      throw new Error('Deployment stream closed without producing a release');
+    }
+    return finalRelease;
+  },
   rollbackRelease: (appId: string, targetVersion: number, operator = 'operator') =>
     request<ReleaseRead>(`/api/v1/apps/${appId}/rollback`, {
       method: 'POST',
@@ -105,7 +152,7 @@ export function subscribeIncidentStream(
   incidentId: string,
   handlers: {
     onTrace: (trace: TraceRead) => void;
-    onState: (state: string) => void;
+    onState: (state: string, rca?: RCAReport) => void;
     onApprovalTicket?: () => void;
   },
 ): () => void {
@@ -113,19 +160,32 @@ export function subscribeIncidentStream(
     return () => {};
   }
   const source = new EventSource(`/api/v1/incidents/${incidentId}/stream`);
+  let reachedStopState = false;
+
   source.addEventListener('trace', (ev) => {
     const data = JSON.parse((ev as MessageEvent).data) as TraceRead;
     handlers.onTrace(data);
   });
-  source.addEventListener('state', (ev) => {
-    const data = JSON.parse((ev as MessageEvent).data) as { state: string };
-    handlers.onState(data.state);
-  });
   source.addEventListener('approval_ticket', () => {
     handlers.onApprovalTicket?.();
   });
+  source.addEventListener('state', (ev) => {
+    const data = JSON.parse((ev as MessageEvent).data) as { state: string; rca?: RCAReport };
+    if (STREAM_END_STATES.has(data.state)) {
+      reachedStopState = true;
+      source.close();
+    }
+    handlers.onState(data.state, data.rca);
+  });
   source.onerror = () => {
+    // Close cleanly only if server ended after reaching pause/terminal state;
+    // otherwise keep EventSource open so browser auto-reconnects on transient network drops.
+    if (reachedStopState) {
+      source.close();
+    }
+  };
+  return () => {
+    reachedStopState = true;
     source.close();
   };
-  return () => source.close();
 }

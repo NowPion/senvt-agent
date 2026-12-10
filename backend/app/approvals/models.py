@@ -14,6 +14,7 @@ class TicketStatus(StrEnum):
     PENDING = 'PENDING'
     APPROVED = 'APPROVED'
     REJECTED = 'REJECTED'
+    ESCALATED = 'ESCALATED'
     EXPIRED = 'EXPIRED'
 
 

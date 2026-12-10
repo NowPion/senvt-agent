@@ -1,7 +1,10 @@
+import asyncio
 from datetime import datetime
+import json
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -105,6 +108,49 @@ async def get_recent_diffs(
     return await container.deployment_service.get_recent_deployments_and_diff(session, app_id, lookback_hours=lookback_hours)
 
 
+@router.post('/{app_id}/releases/stream')
+async def deploy_release_stream(
+    app_id: UUID,
+    body: ReleaseCreate,
+    operator: str = 'operator',
+    container: AppContainer = Depends(get_container),
+):
+    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    async def push_log(line: str):
+        await queue.put({'type': 'log', 'line': line})
+
+    async def worker():
+        try:
+            async with container.session_factory() as session:
+                rel = await container.deployment_service.deploy_release(
+                    session,
+                    app_id,
+                    body,
+                    operator=operator,
+                    log_callback=push_log,
+                )
+                await queue.put({
+                    'type': 'release',
+                    'release': ReleaseRead.model_validate(rel).model_dump(mode='json'),
+                })
+        except Exception as exc:
+            await queue.put({'type': 'error', 'detail': str(exc)})
+        finally:
+            await queue.put(None)
+
+    async def ndjson_generator():
+        task = asyncio.create_task(worker())
+        try:
+            while True:
+                frame = await queue.get()
+                if frame is None:
+                    break
+                yield json.dumps(frame, ensure_ascii=False) + '\n'
+        finally:
+            await task
+
+    return StreamingResponse(ndjson_generator(), media_type='application/x-ndjson')
 @router.post('/{app_id}/rollback', response_model=ReleaseRead)
 async def rollback_release(
     app_id: UUID,

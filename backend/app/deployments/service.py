@@ -111,6 +111,8 @@ class DeploymentService:
         operator: str,
         *,
         rollback_from_version: int | None = None,
+        log_callback=None,
+        _record_manual_audit: bool = True,
     ) -> DeploymentRelease:
         lock_ctx = self.lock_mgr.hold(app_id) if self.lock_mgr is not None else nullcontext()
         async with lock_ctx:
@@ -148,9 +150,20 @@ class DeploymentService:
                 if app_obj.target_type == DeployTargetType.DOCKER_COMPOSE
                 else self.k8s_deployer
             )
+            async def safe_log(line: str):
+                if log_callback is not None:
+                    await log_callback(_mask_artifact(line, data.secret_vars))
+
             status = ReleaseStatus.SUCCEEDED
             try:
-                await deployer.apply(session, app_obj, next_version, data)
+                await deployer.apply(
+                    session,
+                    app_obj,
+                    next_version,
+                    data,
+                    prev_version=prev_ok.version if prev_ok else None,
+                    log_cb=safe_log if log_callback is not None else None,
+                )
             except Exception as exc:
                 status = ReleaseStatus.FAILED
                 failed = DeploymentRelease(
@@ -167,7 +180,7 @@ class DeploymentService:
                     note=masked_note,
                 )
                 session.add(failed)
-                if not operator.startswith('approved:'):
+                if _record_manual_audit:
                     action_label = 'manual_rollback_release' if rollback_from_version else 'manual_deploy_release'
                     session.add(
                         AuditLog(
@@ -198,7 +211,7 @@ class DeploymentService:
             )
             session.add(release)
             app_obj.active_version = next_version
-            if not operator.startswith('approved:'):
+            if _record_manual_audit:
                 action_label = 'manual_rollback_release' if rollback_from_version else 'manual_deploy_release'
                 session.add(
                     AuditLog(
@@ -221,6 +234,9 @@ class DeploymentService:
         app_id: UUID,
         target_version: int,
         operator: str,
+        *,
+        log_callback=None,
+        _record_manual_audit: bool = True,
     ) -> DeploymentRelease:
         target = (
             await session.scalars(
@@ -246,6 +262,8 @@ class DeploymentService:
             restored,
             operator=operator,
             rollback_from_version=target_version,
+            log_callback=log_callback,
+            _record_manual_audit=_record_manual_audit,
         )
 
     async def get_recent_deployments_and_diff(

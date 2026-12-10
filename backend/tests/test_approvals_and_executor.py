@@ -186,3 +186,22 @@ async def test_escalate_ticket_rejects_already_approved_ticket_with_conflict(db_
     await svc.approve_ticket(db_session, ticket.id, approver='sre-lead')
     with pytest.raises(TicketConflictError):
         await svc.escalate_ticket(db_session, ticket.id, operator='sre-other')
+
+    # Missing ticket must raise LookupError (404), NOT TicketConflictError (409)
+    with pytest.raises(LookupError):
+        await svc.approve_ticket(db_session, uuid4(), approver='sre-lead')
+    with pytest.raises(LookupError):
+        await svc.reject_ticket(db_session, uuid4(), approver='sre-lead', guidance='no')
+    with pytest.raises(LookupError):
+        await svc.escalate_ticket(db_session, uuid4(), operator='sre-lead')
+
+    # Valid escalation sets TicketStatus.ESCALATED
+    t2 = await svc.create_ticket(
+        db_session,
+        incident_id=uuid4(),
+        action=action,
+        env=EnvironmentType.PROD,
+        baseline_fingerprint='release:v2',
+    )
+    esc = await svc.escalate_ticket(db_session, t2.id, operator='sre-lead')
+    assert esc.status == TicketStatus.ESCALATED

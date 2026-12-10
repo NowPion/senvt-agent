@@ -549,6 +549,67 @@
         }
       }
     },
+    "/api/v1/apps/{app_id}/releases/stream": {
+      "post": {
+        "tags": [
+          "apps"
+        ],
+        "summary": "Deploy Release Stream",
+        "operationId": "deploy_release_stream_api_v1_apps__app_id__releases_stream_post",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "App Id"
+            }
+          },
+          {
+            "name": "operator",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "operator",
+              "title": "Operator"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReleaseCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/apps/{app_id}/rollback": {
       "post": {
         "tags": [
@@ -2510,6 +2571,7 @@
           "PENDING",
           "APPROVED",
           "REJECTED",
+          "ESCALATED",
           "EXPIRED"
         ],
         "title": "TicketStatus"

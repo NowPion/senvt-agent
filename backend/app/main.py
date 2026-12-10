@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,8 +32,10 @@ from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
 from app.incidents import models as _incident_models  # noqa: F401
 from app.incidents.ingest import IncidentIngestService
-from app.incidents.prober import HealthProberService
+from app.incidents.prober import HealthProberService, ProbeFn, default_probe
 from app.security.vault import VaultService
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(
@@ -50,6 +53,7 @@ def create_app(
     verification_cooldown_seconds: int = 60,
     enable_background_prober: bool | None = None,
     prober_interval_seconds: int = 60,
+    probe_fn: ProbeFn = default_probe,
 ) -> FastAPI:
     is_real_runtime = session_factory is None
     cfg = settings or (Settings() if is_real_runtime else None)
@@ -81,14 +85,15 @@ def create_app(
         asset_service=asset_service,
     )
     ingest_service = IncidentIngestService(dedup_window_seconds=300)
-    prober_service = HealthProberService(ingest_service=ingest_service)
+    prober_service = HealthProberService(ingest_service=ingest_service, probe_fn=probe_fn)
     mcp_registry = OpenSourceMCPRegistry(asset_service=asset_service, settings=cfg)
     host_toolset = HostReadonlyToolset(asset_service=asset_service)
-    trace_broker = TraceEventBroker()
+    trace_broker = TraceEventBroker(redis_client=redis_client)
 
     resolved_backends = agent_backends or build_default_backends(
         cfg,
         session_factory=session_factory,
+        asset_service=asset_service,
         mcp_registry=mcp_registry,
         host_toolset=host_toolset,
     )
@@ -105,21 +110,36 @@ def create_app(
     )
 
     run_prober = is_real_runtime if enable_background_prober is None else enable_background_prober
+    tracked_tasks: set[asyncio.Task] = set()
+
+    def _spawn_tracked(coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        tracked_tasks.add(task)
+
+        def _on_done(t: asyncio.Task):
+            tracked_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.error('Background diagnosis task failed', exc_info=exc)
+
+        task.add_done_callback(_on_done)
+        return task
 
     async def _prober_loop():
         while True:
-            await asyncio.sleep(prober_interval_seconds)
             try:
                 async with session_factory() as s:
                     apps = await deployment_service.list_applications(s)
                     for app_obj in apps:
                         outcome = await prober_service.probe_application_once(s, app_obj)
                         if outcome and outcome.should_trigger_diagnosis:
-                            asyncio.create_task(runner.run_diagnosis(outcome.incident_id))
+                            _spawn_tracked(runner.run_diagnosis(outcome.incident_id))
             except asyncio.CancelledError:
                 raise
             except Exception:
-                pass
+                logger.exception('Health prober iteration failed')
+            await asyncio.sleep(prober_interval_seconds)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -148,6 +168,10 @@ def create_app(
             prober_task.cancel()
             with suppress(asyncio.CancelledError):
                 await prober_task
+        for pending in list(tracked_tasks):
+            pending.cancel()
+        if tracked_tasks:
+            await asyncio.gather(*tracked_tasks, return_exceptions=True)
         if pg_pool is not None:
             await pg_pool.close()
         if redis_client is not None:

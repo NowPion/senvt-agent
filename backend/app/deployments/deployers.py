@@ -53,7 +53,8 @@ class ComposeSSHTransport:
             await sftp.posix_rename(temp, current)
 
     async def run(self, command, stdin=None):
-        await self.connection.run(command, input=stdin, check=True, timeout=120)
+        res = await self.connection.run(command, input=stdin, check=True, timeout=120)
+        return ((res.stdout or '') + ('\n' + res.stderr if res.stderr else '')).strip()
 
 
 class DockerComposeSSHDeployer:
@@ -71,13 +72,19 @@ class DockerComposeSSHDeployer:
             async with ssh_connection(host, credentials) as conn:
                 yield ComposeSSHTransport(conn)
 
-    async def apply(self, session, app, version, data):
+    async def apply(self, session, app, version, data, *, prev_version: int | None = None, log_cb=None):
+        async def emit(msg: str):
+            if log_cb is not None:
+                await log_cb(msg)
+
         root = f'/opt/senvt/apps/{app.slug}'
         target = f'{root}/releases/v{version}'
+        current = f'{root}/current'
         def quote(value):
             return "'" + value.replace('\\', '\\\\').replace("'", "\\'") + "'"
         env = '\n'.join(f'{k}={quote(v)}' for k, v in (data.env_vars | data.secret_vars).items()) + '\n'
         async with self.connect(session, app.host_id) as transport:
+            await emit(f'Uploading release v{version} artifacts to {target}...')
             await transport.upload(target + '/docker-compose.yml', data.artifact_content)
             await transport.upload(target + '/.env', env)
             docker = 'docker'
@@ -85,12 +92,24 @@ class DockerComposeSSHDeployer:
             if app.registry_id:
                 registry = await self.assets.get_decrypted_registry_auth(session, app.registry_id)
                 docker = f'docker --config {config}'
+            switched = False
             try:
                 if app.registry_id:
+                    await emit(f'Authenticating against private registry {registry.url}...')
                     await transport.run(f'umask 077 && mkdir {config}')
                     await transport.run(f'{docker} login --username {shlex.quote(registry.username)} --password-stdin {shlex.quote(registry.url)}', registry.password + '\n')
-                await transport.run(f'{docker} compose --env-file {target}/.env -p {app.slug} -f {target}/docker-compose.yml up -d --remove-orphans')
-                await transport.switch(target, root + '/current')
+                await emit(f'Switching atomic symlink {current} -> {target}...')
+                await transport.switch(target, current)
+                switched = True
+                await emit(f'Running docker compose up -d for {app.slug}...')
+                out = await transport.run(f'{docker} compose --env-file {current}/.env -p {app.slug} -f {current}/docker-compose.yml up -d --remove-orphans')
+                if out:
+                    await emit(str(out))
+            except Exception:
+                if switched and prev_version:
+                    await emit(f'Compose up failed; restoring symlink {current} -> v{prev_version}...')
+                    await transport.switch(f'{root}/releases/v{prev_version}', current)
+                raise
             finally:
                 if app.registry_id:
                     await transport.run(f'rm -f {config}/config.json && rmdir {config}')
@@ -119,7 +138,11 @@ class K8sManifestDeployer:
     def __init__(self, asset_service):
         self.assets = asset_service
 
-    async def apply(self, session, app, version, data):
+    async def apply(self, session, app, version, data, *, prev_version: int | None = None, log_cb=None):
+        async def emit(msg: str):
+            if log_cb is not None:
+                await log_cb(msg)
+
         cluster = await required(session, AssetK8sCluster, app.cluster_id)
         docs = scoped_manifests(data.artifact_content, app.namespace, cluster.allowed_namespaces)
         config = await self.assets.get_decrypted_k8s_kubeconfig(session, cluster.id, for_write=True)
@@ -148,4 +171,5 @@ class K8sManifestDeployer:
                         env.update({k: {'name': k, 'value': v} for k, v in data.env_vars.items()})
                         env.update({k: {'name': k, 'valueFrom': {'secretKeyRef': {'name': secret_name, 'key': k}}} for k in data.secret_vars})
                         container['env'] = list(env.values())
+                await emit(f'Server-side applying {doc["kind"]}/{doc["metadata"]["name"]} in namespace {app.namespace}...')
                 await getattr(cls(api), 'patch_namespaced_' + method)(doc['metadata']['name'], app.namespace, doc, **kwargs)

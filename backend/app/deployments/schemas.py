@@ -48,6 +48,13 @@ class ReleaseCreate(DTO):
     secret_vars: dict[EnvKey, str] = Field(default_factory=dict, repr=False)
     note: str = ''
 
+    @field_validator('artifact_content')
+    @classmethod
+    def reject_redacted_placeholder(cls, value: str) -> str:
+        if '[REDACTED]' in value:
+            raise ValueError('Artifact contains [REDACTED] placeholder; supply real secrets via secret_vars')
+        return value
+
 
 class ReleaseDiffSummary(DTO):
     version: int

@@ -21,6 +21,13 @@ const hostForm = ref({
   env: 'prod',
 });
 
+const registryForm = ref({
+  name: '',
+  url: '',
+  username: '',
+  password: '',
+});
+
 const clusterForm = ref({
   name: '',
   env: 'prod',
@@ -32,6 +39,8 @@ const clusterForm = ref({
 const datasourceForm = ref({
   name: 'Local Prometheus',
   url: 'http://127.0.0.1:9090',
+  host_id: '' as string | null,
+  cluster_id: '' as string | null,
   bearer_token: '',
 });
 
@@ -71,6 +80,17 @@ async function probeHost(id: string) {
   }
 }
 
+async function addRegistry() {
+  try {
+    await api.createRegistry(registryForm.value);
+    ElMessage.success('私有镜像仓库凭证已加密保存');
+    registryForm.value.password = '';
+    await loadAssets();
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '保存镜像仓库失败');
+  }
+}
+
 async function addCluster() {
   try {
     await api.createK8sCluster({
@@ -94,9 +114,12 @@ async function addDatasource() {
     await api.createDatasource({
       name: datasourceForm.value.name,
       url: datasourceForm.value.url,
+      host_id: datasourceForm.value.host_id || null,
+      cluster_id: datasourceForm.value.cluster_id || null,
       bearer_token: datasourceForm.value.bearer_token || null,
     });
     ElMessage.success('Prometheus 数据源已接入');
+    datasourceForm.value.bearer_token = '';
     await loadAssets();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '接入失败');
@@ -157,6 +180,27 @@ onMounted(loadAssets);
         </div>
       </el-tab-pane>
 
+      <el-tab-pane label="私有镜像仓库" name="registries">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div class="lg:col-span-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+            <div class="text-sm font-medium text-white">纳管私有镜像仓库</div>
+            <el-input v-model="registryForm.name" placeholder="仓库名称 (e.g. Harbor Prod)" />
+            <el-input v-model="registryForm.url" placeholder="仓库域名 (e.g. harbor.corp.local)" />
+            <el-input v-model="registryForm.username" placeholder="拉取账号" />
+            <el-input v-model="registryForm.password" type="password" show-password placeholder="拉取密码 / Token" />
+            <el-button type="primary" class="w-full" @click="addRegistry">加密保存镜像仓库</el-button>
+          </div>
+          <div class="lg:col-span-8">
+            <el-table :data="registries" border>
+              <el-table-column prop="name" label="名称" />
+              <el-table-column prop="url" label="仓库地址" />
+              <el-table-column prop="username" label="账号" width="140" />
+              <el-table-column prop="secret_masked" label="凭证" width="90" />
+            </el-table>
+          </div>
+        </div>
+      </el-tab-pane>
+
       <el-tab-pane label="Kubernetes 集群" name="k8s">
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div class="lg:col-span-5 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
@@ -185,6 +229,12 @@ onMounted(loadAssets);
           <div class="lg:col-span-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
             <el-input v-model="datasourceForm.name" placeholder="数据源名称" />
             <el-input v-model="datasourceForm.url" placeholder="http://127.0.0.1:9090" />
+            <el-select v-model="datasourceForm.host_id" clearable placeholder="绑定主机范围 (可选)" class="w-full">
+              <el-option v-for="h in hosts" :key="h.id" :label="`${h.name} (${h.ip})`" :value="h.id" />
+            </el-select>
+            <el-select v-model="datasourceForm.cluster_id" clearable placeholder="绑定 K8s 集群范围 (可选)" class="w-full">
+              <el-option v-for="c in clusters" :key="c.id" :label="c.name" :value="c.id" />
+            </el-select>
             <el-input v-model="datasourceForm.bearer_token" type="password" placeholder="Bearer Token (可选)" />
             <el-button type="primary" class="w-full" @click="addDatasource">保存数据源</el-button>
           </div>
