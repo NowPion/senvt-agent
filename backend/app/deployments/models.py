@@ -1,0 +1,50 @@
+from enum import StrEnum
+from uuid import UUID
+
+from sqlalchemy import ForeignKey, JSON, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.assets.models import EnvironmentType
+from app.db import Record
+
+
+class DeployTargetType(StrEnum):
+    DOCKER_COMPOSE = 'docker_compose'
+    K8S_MANIFEST = 'k8s_manifest'
+
+
+class ReleaseStatus(StrEnum):
+    SUCCEEDED = 'succeeded'
+    FAILED = 'failed'
+    ROLLED_BACK = 'rolled_back'
+
+
+class Application(Record):
+    __tablename__ = 'applications'
+    name: Mapped[str]
+    slug: Mapped[str] = mapped_column(unique=True)
+    env: Mapped[EnvironmentType]
+    target_type: Mapped[DeployTargetType]
+    host_id: Mapped[UUID | None] = mapped_column(ForeignKey('asset_hosts.id'))
+    cluster_id: Mapped[UUID | None] = mapped_column(ForeignKey('asset_k8s_clusters.id'))
+    registry_id: Mapped[UUID | None] = mapped_column(ForeignKey('asset_registries.id'))
+    datasource_id: Mapped[UUID | None] = mapped_column(ForeignKey('asset_datasources.id'))
+    namespace: Mapped[str]
+    healthcheck_url: Mapped[str | None]
+    active_version: Mapped[int] = mapped_column(default=0)
+
+
+class DeploymentRelease(Record):
+    __tablename__ = 'deployment_releases'
+    __table_args__ = (UniqueConstraint('app_id', 'version'),)
+    app_id: Mapped[UUID] = mapped_column(ForeignKey('applications.id'), index=True)
+    version: Mapped[int]
+    status: Mapped[ReleaseStatus]
+    rollback_from_version: Mapped[int | None]
+    encrypted_snapshot: Mapped[bytes]
+    masked_artifact: Mapped[str]
+    artifact_unified_diff: Mapped[str]
+    secret_hashes: Mapped[dict] = mapped_column(JSON)
+    secret_change_flags: Mapped[dict] = mapped_column(JSON)
+    operator: Mapped[str]
+    note: Mapped[str]
