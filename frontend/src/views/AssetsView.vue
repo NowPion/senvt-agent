@@ -139,6 +139,46 @@ async function probeHost(id: string) {
   }
 }
 
+async function removeHost(id: string) {
+  try {
+    await api.deleteHost(id);
+    ElMessage.success('SSH 主机及其加密凭证已删除');
+    await loadAssets();
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '删除主机失败');
+  }
+}
+
+async function removeRegistry(id: string) {
+  try {
+    await api.deleteRegistry(id);
+    ElMessage.success('镜像仓库凭证已删除');
+    await loadAssets();
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '删除镜像仓库失败');
+  }
+}
+
+async function removeCluster(id: string) {
+  try {
+    await api.deleteK8sCluster(id);
+    ElMessage.success('K8s 集群及其凭证已删除');
+    await loadAssets();
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '删除集群失败');
+  }
+}
+
+async function removeDatasource(id: string) {
+  try {
+    await api.deleteDatasource(id);
+    ElMessage.success('Prometheus 数据源已删除');
+    await loadAssets();
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '删除数据源失败');
+  }
+}
+
 async function addRegistry() {
   try {
     await api.createRegistry(registryForm.value);
@@ -319,9 +359,16 @@ onMounted(loadAssets);
           <el-table-column prop="ip" label="IP" />
           <el-table-column prop="env" label="环境" width="90" />
           <el-table-column prop="secret_masked" label="凭证" width="90" />
-          <el-table-column label="操作" width="120">
+          <el-table-column label="操作" width="175">
             <template #default="{ row }">
-              <el-button size="small" type="success" plain @click="probeHost(row.id)">连通探测</el-button>
+              <div class="flex items-center gap-1.5">
+                <el-button size="small" type="success" plain @click="probeHost(row.id)">连通探测</el-button>
+                <el-popconfirm title="确认删除该主机及其加密凭证？" confirm-button-text="删除" cancel-button-text="取消" @confirm="removeHost(row.id)">
+                  <template #reference>
+                    <el-button size="small" type="danger" plain>删除</el-button>
+                  </template>
+                </el-popconfirm>
+              </div>
             </template>
           </el-table-column>
         </el-table>
@@ -344,6 +391,15 @@ onMounted(loadAssets);
           <el-table-column prop="url" label="仓库地址" />
           <el-table-column prop="username" label="账号" width="140" />
           <el-table-column prop="secret_masked" label="凭证" width="90" />
+          <el-table-column label="操作" width="95">
+            <template #default="{ row }">
+              <el-popconfirm title="确认删除该镜像仓库？" confirm-button-text="删除" cancel-button-text="取消" @confirm="removeRegistry(row.id)">
+                <template #reference>
+                  <el-button size="small" type="danger" plain>删除</el-button>
+                </template>
+              </el-popconfirm>
+            </template>
+          </el-table-column>
         </el-table>
       </div>
     </div>
@@ -366,6 +422,15 @@ onMounted(loadAssets);
             <template #default="{ row }">{{ row.allowed_namespaces.join(', ') }}</template>
           </el-table-column>
           <el-table-column prop="secret_masked" label="凭证" width="90" />
+          <el-table-column label="操作" width="95">
+            <template #default="{ row }">
+              <el-popconfirm title="确认删除该 K8s 集群及凭证？" confirm-button-text="删除" cancel-button-text="取消" @confirm="removeCluster(row.id)">
+                <template #reference>
+                  <el-button size="small" type="danger" plain>删除</el-button>
+                </template>
+              </el-popconfirm>
+            </template>
+          </el-table-column>
         </el-table>
       </div>
     </div>
@@ -390,6 +455,15 @@ onMounted(loadAssets);
           <el-table-column prop="name" label="名称" />
           <el-table-column prop="url" label="Endpoint" />
           <el-table-column prop="secret_masked" label="凭证" width="90" />
+          <el-table-column label="操作" width="95">
+            <template #default="{ row }">
+              <el-popconfirm title="确认删除该数据源？" confirm-button-text="删除" cancel-button-text="取消" @confirm="removeDatasource(row.id)">
+                <template #reference>
+                  <el-button size="small" type="danger" plain>删除</el-button>
+                </template>
+              </el-popconfirm>
+            </template>
+          </el-table-column>
         </el-table>
       </div>
     </div>

@@ -15,7 +15,7 @@ from app.assets.schemas import (
     RegistryCreate,
     RegistryRead,
 )
-from app.assets.service import discover_host
+from app.assets.service import AssetInUseError, discover_host
 
 router = APIRouter(prefix='/api/v1/assets', tags=['assets'])
 
@@ -51,6 +51,20 @@ async def probe_host(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.delete('/hosts/{host_id}', status_code=status.HTTP_204_NO_CONTENT)
+async def delete_host(
+    host_id: UUID,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    try:
+        await container.asset_service.delete_host(session, host_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AssetInUseError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.get('/registries', response_model=list[RegistryRead])
 async def list_registries(
     session: AsyncSession = Depends(get_session),
@@ -66,6 +80,20 @@ async def create_registry(
     container: AppContainer = Depends(get_container),
 ):
     return await container.asset_service.create_registry(session, body)
+
+
+@router.delete('/registries/{registry_id}', status_code=status.HTTP_204_NO_CONTENT)
+async def delete_registry(
+    registry_id: UUID,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    try:
+        await container.asset_service.delete_registry(session, registry_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AssetInUseError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get('/k8s-clusters', response_model=list[K8sClusterRead])
@@ -85,6 +113,20 @@ async def create_k8s_cluster(
     return await container.asset_service.create_k8s_cluster(session, body)
 
 
+@router.delete('/k8s-clusters/{cluster_id}', status_code=status.HTTP_204_NO_CONTENT)
+async def delete_k8s_cluster(
+    cluster_id: UUID,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    try:
+        await container.asset_service.delete_k8s_cluster(session, cluster_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AssetInUseError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.get('/datasources', response_model=list[DatasourceRead])
 async def list_datasources(
     session: AsyncSession = Depends(get_session),
@@ -100,3 +142,15 @@ async def create_datasource(
     container: AppContainer = Depends(get_container),
 ):
     return await container.asset_service.create_datasource(session, body)
+
+
+@router.delete('/datasources/{datasource_id}', status_code=status.HTTP_204_NO_CONTENT)
+async def delete_datasource(
+    datasource_id: UUID,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+):
+    try:
+        await container.asset_service.delete_datasource(session, datasource_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

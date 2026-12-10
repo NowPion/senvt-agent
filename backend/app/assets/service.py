@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from uuid import UUID
 
 import asyncssh
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assets.models import AssetDatasource, AssetHost, AssetK8sCluster, AssetRegistry, CredentialSecret
@@ -14,6 +14,10 @@ from app.assets.schemas import (
 )
 from app.db import required
 from app.security.vault import VaultService
+
+
+class AssetInUseError(RuntimeError):
+    pass
 
 
 class AssetService:
@@ -75,6 +79,66 @@ class AssetService:
     async def list_datasources(self, session: AsyncSession) -> list[DatasourceRead]:
         rows = await session.scalars(select(AssetDatasource).order_by(AssetDatasource.created_at.desc()))
         return [DatasourceRead.model_validate(r) for r in rows]
+
+    async def delete_host(self, session: AsyncSession, host_id: UUID) -> None:
+        from app.deployments.models import Application
+        from app.incidents.models import Incident
+
+        host = await required(session, AssetHost, host_id)
+        bound_app = (await session.scalars(select(Application).where(Application.host_id == host_id).limit(1))).one_or_none()
+        if bound_app is not None:
+            raise AssetInUseError(f'该主机正被应用 "{bound_app.name}" 使用，请先解除或删除对应应用')
+
+        await session.execute(update(AssetDatasource).where(AssetDatasource.host_id == host_id).values(host_id=None))
+        await session.execute(update(Incident).where(Incident.host_id == host_id).values(host_id=None))
+        secret_id = host.secret_id
+        await session.delete(host)
+        await session.flush()
+        await session.execute(delete(CredentialSecret).where(CredentialSecret.id == secret_id))
+        await session.commit()
+
+    async def delete_registry(self, session: AsyncSession, registry_id: UUID) -> None:
+        from app.deployments.models import Application
+
+        reg = await required(session, AssetRegistry, registry_id)
+        bound_app = (await session.scalars(select(Application).where(Application.registry_id == registry_id).limit(1))).one_or_none()
+        if bound_app is not None:
+            raise AssetInUseError(f'该镜像仓库正被应用 "{bound_app.name}" 使用')
+
+        secret_id = reg.secret_id
+        await session.delete(reg)
+        await session.flush()
+        await session.execute(delete(CredentialSecret).where(CredentialSecret.id == secret_id))
+        await session.commit()
+
+    async def delete_k8s_cluster(self, session: AsyncSession, cluster_id: UUID) -> None:
+        from app.deployments.models import Application
+        from app.incidents.models import Incident
+
+        cluster = await required(session, AssetK8sCluster, cluster_id)
+        bound_app = (await session.scalars(select(Application).where(Application.cluster_id == cluster_id).limit(1))).one_or_none()
+        if bound_app is not None:
+            raise AssetInUseError(f'该 K8s 集群正被应用 "{bound_app.name}" 使用')
+
+        await session.execute(update(AssetDatasource).where(AssetDatasource.cluster_id == cluster_id).values(cluster_id=None))
+        await session.execute(update(Incident).where(Incident.cluster_id == cluster_id).values(cluster_id=None))
+        secret_ids = [sid for sid in (cluster.diagnostic_secret_id, cluster.executor_secret_id) if sid is not None]
+        await session.delete(cluster)
+        await session.flush()
+        if secret_ids:
+            await session.execute(delete(CredentialSecret).where(CredentialSecret.id.in_(secret_ids)))
+        await session.commit()
+
+    async def delete_datasource(self, session: AsyncSession, datasource_id: UUID) -> None:
+        from app.deployments.models import Application
+
+        ds = await required(session, AssetDatasource, datasource_id)
+        await session.execute(update(Application).where(Application.datasource_id == datasource_id).values(datasource_id=None))
+        secret_id = ds.secret_id
+        await session.delete(ds)
+        await session.flush()
+        await session.execute(delete(CredentialSecret).where(CredentialSecret.id == secret_id))
+        await session.commit()
 
     async def get_decrypted_host_credentials(self, session: AsyncSession, host_id: UUID) -> HostConnectionSecret:
         host = await required(session, AssetHost, host_id)

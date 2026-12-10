@@ -94,3 +94,40 @@ async def test_registry_and_datasource_secrets_only_available_via_vault(db_sessi
     assert 'metrics-private' not in datasource.model_dump_json()
     assert (await asset_service.get_decrypted_registry_auth(db_session, registry.id)).password == 'image-private'
     assert (await asset_service.get_decrypted_datasource_auth(db_session, datasource.id)).bearer_token == 'metrics-private'
+
+
+@pytest.mark.asyncio
+async def test_delete_host_wipes_credential_secret_and_blocks_when_bound_to_app(
+    db_session,
+    asset_service,
+    deployed_v1_v2_app,
+):
+    from app.assets.models import AssetHost, CredentialSecret
+    from app.assets.service import AssetInUseError
+    from app.incidents.ingest import IncidentIngestService
+
+    with pytest.raises(AssetInUseError):
+        await asset_service.delete_host(db_session, deployed_v1_v2_app.host_id)
+
+    extra = await asset_service.create_host(
+        db_session,
+        HostCreate(
+            name='temp-node',
+            ip='10.0.8.88',
+            username='ops',
+            auth_type='password',
+            secret_material='temp-pw',
+            env=EnvironmentType.DEV,
+        ),
+    )
+    ingest = IncidentIngestService()
+    inc = await ingest.create_manual_incident(db_session, query='old incident', host_id=extra.id)
+
+    host_row = await db_session.get(AssetHost, extra.id)
+    secret_id = host_row.secret_id
+
+    await asset_service.delete_host(db_session, extra.id)
+    assert await db_session.get(AssetHost, extra.id) is None
+    assert await db_session.get(CredentialSecret, secret_id) is None
+    refreshed_inc = await ingest.get_incident(db_session, inc.id)
+    assert refreshed_inc.host_id is None

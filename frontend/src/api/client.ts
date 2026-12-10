@@ -40,6 +40,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await resp.json()) as T;
 }
 
+async function requestVoid(path: string, init?: RequestInit): Promise<void> {
+  const resp = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    ...init,
+  });
+  if (!resp.ok) {
+    let detail = resp.statusText;
+    try {
+      const body = await resp.json();
+      detail = body.detail || JSON.stringify(body);
+    } catch {
+      // ignore json parse error
+    }
+    throw new ApiError(resp.status, detail);
+  }
+}
+
 const STREAM_END_STATES = new Set(['AwaitingApproval', 'Resolved', 'Escalated']);
 
 export const api = {
@@ -49,15 +66,20 @@ export const api = {
     request<HostRead>('/api/v1/assets/hosts', { method: 'POST', body: JSON.stringify(payload) }),
   probeHost: (hostId: string) =>
     request<HostCapabilities>(`/api/v1/assets/hosts/${hostId}/probe`, { method: 'POST' }),
+  deleteHost: (hostId: string) => requestVoid(`/api/v1/assets/hosts/${hostId}`, { method: 'DELETE' }),
   listRegistries: () => request<RegistryRead[]>('/api/v1/assets/registries'),
   createRegistry: (payload: Record<string, unknown>) =>
     request<RegistryRead>('/api/v1/assets/registries', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteRegistry: (registryId: string) => requestVoid(`/api/v1/assets/registries/${registryId}`, { method: 'DELETE' }),
   listK8sClusters: () => request<K8sClusterRead[]>('/api/v1/assets/k8s-clusters'),
   createK8sCluster: (payload: Record<string, unknown>) =>
     request<K8sClusterRead>('/api/v1/assets/k8s-clusters', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteK8sCluster: (clusterId: string) => requestVoid(`/api/v1/assets/k8s-clusters/${clusterId}`, { method: 'DELETE' }),
   listDatasources: () => request<DatasourceRead[]>('/api/v1/assets/datasources'),
   createDatasource: (payload: Record<string, unknown>) =>
     request<DatasourceRead>('/api/v1/assets/datasources', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteDatasource: (datasourceId: string) =>
+    requestVoid(`/api/v1/assets/datasources/${datasourceId}`, { method: 'DELETE' }),
 
   // Applications & Deployments
   listApps: () => request<ApplicationRead[]>('/api/v1/apps'),
