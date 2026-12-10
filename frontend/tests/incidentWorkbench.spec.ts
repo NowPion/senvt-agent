@@ -100,7 +100,16 @@ describe('Frontend 18-point review fixes', () => {
     expect(wrapper.findAll('[data-testid="role-trace-group"]').length).toBe(2);
     expect(wrapper.text()).toContain('剩余');
     expect(wrapper.text()).toContain('PROD');
+    expect(wrapper.text()).toContain('待人工审批');
+    expect(wrapper.text()).toContain('分诊编排专家');
     expect(wrapper.text()).toContain('Rollback payment-svc to Release v1');
+
+    // Master-detail step inspector switches steps cleanly without scrolling
+    expect(wrapper.find('[data-testid="trace-detail-pane"]').text()).toContain('Detected Release v2');
+    await wrapper.find('[data-testid="btn-next-trace"]').trigger('click');
+    expect(wrapper.find('[data-testid="trace-detail-pane"]').text()).toContain('Dispatching specialists');
+    await wrapper.find('[data-testid="btn-next-trace"]').trigger('click');
+    expect(wrapper.find('[data-testid="trace-detail-pane"]').text()).toContain('OOMKilled exit code 137');
 
     await wrapper.find('[data-testid="btn-approve-ticket"]').trigger('click');
     expect(approveSpy).toHaveBeenCalledWith('tkt-99');

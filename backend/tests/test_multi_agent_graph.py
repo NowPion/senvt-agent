@@ -435,3 +435,129 @@ async def test_scoped_datasource_resolution_and_key_free_real_host_probe(
     ev = await backends.specialist('host', {'title': 'High Load', 'host_id': str(sample_prod_host.id)})
     assert len(ran_cmds) >= 2
     assert '4.20' in ev.output_preview or any('4.20' in f for f in ev.findings)
+
+
+@pytest.mark.asyncio
+async def test_bounded_tool_loop_recovers_when_structured_output_returns_none():
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import StructuredTool
+    from app.agents.graph import execute_bounded_tool_loop
+
+    async def inspect_docker() -> str:
+        return 'CONTAINER ID   NAMES\nabc123   web-app   Up 3 days'
+
+    tool = StructuredTool.from_function(coroutine=inspect_docker, name='docker_ps_inspect', description='docker ps')
+
+    class NullStructuredLLM:
+        def __init__(self):
+            self.step = 0
+
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, _messages):
+            self.step += 1
+            if self.step == 1:
+                return AIMessage(content='', tool_calls=[{'id': 'c1', 'name': 'docker_ps_inspect', 'args': {}}])
+            return AIMessage(content='容器 web-app 稳定运行 3 天，未发现异常。')
+
+        def with_structured_output(self, _schema, **_kwargs):
+            class NullFinalizer:
+                async def ainvoke(self, _msgs):
+                    return None
+            return NullFinalizer()
+
+    evidence = await execute_bounded_tool_loop(
+        llm=NullStructuredLLM(),
+        system_prompt='sys',
+        user_payload={'title': '查看docker'},
+        tools=[tool],
+        max_tool_calls=8,
+    )
+    assert evidence is not None
+    assert 'docker_ps_inspect' in evidence.tool_name
+    assert evidence.summary
+    assert any('web-app' in f for f in evidence.findings)
+
+
+@pytest.mark.asyncio
+async def test_run_diagnosis_escalates_on_unhandled_backend_error(
+    session_factory,
+    db_session,
+    deployment_service,
+    asset_service,
+):
+    ingest = IncidentIngestService()
+    inc = await ingest.create_manual_incident(db_session, query='ckan')
+    approval_svc = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
+    executor = ControlledExecutor(approval_svc, deployment_service, asset_service)
+
+    async def triage_fn(_state: dict) -> TriageDecision:
+        return TriageDecision(
+            need_more_evidence=True,
+            dispatch_specialists=['host'],
+            hypotheses=['check host'],
+            rationale='dispatch host',
+        )
+
+    async def crashing_specialist(_role: str, _state: dict) -> SpecialistEvidence:
+        raise RuntimeError('simulated model structured output failure')
+
+    async def planner_fn(_state: dict) -> RemediationProposal:
+        raise AssertionError('should not reach planner')
+
+    runner = DiagnosisRunner(
+        checkpointer=InMemorySaver(),
+        session_factory=session_factory,
+        deployment_service=deployment_service,
+        approval_service=approval_svc,
+        executor=executor,
+        backends=AgentBackends(triage=triage_fn, specialist=crashing_specialist, planner=planner_fn),
+        verification_cooldown_seconds=0,
+    )
+    final_state = await runner.run_diagnosis(inc.id)
+    assert final_state == IncidentState.ESCALATED
+    async with session_factory() as verify_session:
+        refreshed = await ingest.get_incident(verify_session, inc.id)
+        traces = await ingest.list_traces(verify_session, inc.id)
+    assert refreshed.state == IncidentState.ESCALATED
+    assert refreshed.rca_report is not None
+    assert any('simulated model structured output failure' in t.summary for t in traces)
+
+
+@pytest.mark.asyncio
+async def test_llm_triage_scopes_dispatch_to_available_specialists(monkeypatch, session_factory, sample_prod_host):
+    from pydantic import SecretStr
+    from app.agents import graph as graph_mod
+    from app.config import Settings
+
+    class HallucinatingTriageLLM:
+        def __init__(self, **_kwargs):
+            pass
+
+        def with_structured_output(self, _schema, **_kwargs):
+            class FakeTriage:
+                async def ainvoke(self, _msgs):
+                    # Hallucinates k8s/prometheus even though only host is configured, or omits dispatch on round 0
+                    return TriageDecision(
+                        need_more_evidence=False,
+                        dispatch_specialists=['k8s', 'prometheus'],
+                        hypotheses=['check docker'],
+                        rationale='检查 Docker 运行状态',
+                    )
+            return FakeTriage()
+
+    monkeypatch.setattr(graph_mod, 'ChatOpenAI', HallucinatingTriageLLM)
+    settings = Settings(llm_api_key=SecretStr('test-key'), llm_base_url='http://127.0.0.1:9999/v1', llm_model='test')
+    backends = graph_mod.build_default_backends(settings, session_factory=session_factory)
+    decision = await backends.triage({
+        'title': '查看docker',
+        'round_count': 0,
+        'host_id': str(sample_prod_host.id),
+        'cluster_id': None,
+        'app_id': None,
+        'recent_deploy_diffs': [],
+        'evidences': [],
+    })
+    assert decision.need_more_evidence is True
+    assert decision.dispatch_specialists == ['host']
