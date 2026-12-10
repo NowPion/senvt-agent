@@ -131,3 +131,63 @@ async def test_delete_host_wipes_credential_secret_and_blocks_when_bound_to_app(
     assert await db_session.get(CredentialSecret, secret_id) is None
     refreshed_inc = await ingest.get_incident(db_session, inc.id)
     assert refreshed_inc.host_id is None
+
+
+@pytest.mark.asyncio
+async def test_discover_host_uses_valid_get_server_host_key_signature(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    import asyncssh
+    from app.assets.models import AssetHost
+    from app.assets.schemas import HostConnectionSecret
+    from app.assets.service import discover_host
+    import app.assets.service as asset_service_mod
+
+    class FakeKey:
+        def get_fingerprint(self):
+            return "SHA256:verified-fingerprint"
+
+    # Match real asyncssh.get_server_host_key signature: no connect_timeout kwarg
+    async def strict_get_server_host_key(host, port=22, *, config=None):
+        assert host == "192.0.2.42"
+        assert port == 22
+        assert config is None
+        return FakeKey()
+
+    class FakeConn:
+        async def run(self, command, timeout=8):
+            outputs = {
+                "command -v docker": (0, "/usr/bin/docker\n"),
+                "docker compose version": (0, "Docker Compose version v2.29.0\n"),
+                "command -v systemctl": (0, "/usr/bin/systemctl\n"),
+                "getconf _NPROCESSORS_ONLN": (0, "4\n"),
+                "awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo": (0, "8192\n"),
+            }
+            status, stdout = outputs[command]
+            return SimpleNamespace(exit_status=status, stdout=stdout)
+
+    @asynccontextmanager
+    async def fake_ssh_connection(host, credentials, fingerprint=None):
+        assert fingerprint == "SHA256:verified-fingerprint"
+        yield FakeConn()
+
+    monkeypatch.setattr(asyncssh, "get_server_host_key", strict_get_server_host_key)
+    monkeypatch.setattr(asset_service_mod, "ssh_connection", fake_ssh_connection)
+
+    host = AssetHost(
+        name="demo-node-01",
+        ip="192.0.2.42",
+        port=22,
+        username="root",
+        auth_type="private_key",
+        env=EnvironmentType.DEV,
+    )
+    creds = HostConnectionSecret(username="root", auth_type="private_key", secret="DUMMY", passphrase=None, use_sudo=True)
+
+    caps = await discover_host(host, creds)
+    assert caps.host_key_fingerprint == "SHA256:verified-fingerprint"
+    assert caps.has_docker is True
+    assert caps.has_compose is True
+    assert caps.has_systemd is True
+    assert caps.cpu_cores == 4
+    assert caps.memory_mb == 8192

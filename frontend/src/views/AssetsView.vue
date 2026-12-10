@@ -21,7 +21,7 @@ const hostForm = ref({
   name: '',
   ip: '',
   port: 22,
-  username: 'ops',
+  username: 'root',
   auth_type: 'private_key' as 'private_key' | 'password',
   secret_material: '',
   passphrase: '',
@@ -274,7 +274,7 @@ onMounted(loadAssets);
           <el-input-number v-model="hostForm.port" :min="1" :max="65535" controls-position="right" style="width: 100%" />
         </div>
         <div class="grid grid-cols-2 gap-2">
-          <el-input v-model="hostForm.username" placeholder="SSH 用户名" />
+          <el-input v-model="hostForm.username" placeholder="SSH 用户名 (如 root / ubuntu)" />
           <el-select v-model="hostForm.env">
             <el-option label="PROD" value="prod" />
             <el-option label="STAGING" value="staging" />
@@ -355,10 +355,17 @@ onMounted(loadAssets);
 
       <div class="lg:col-span-8 ios-card p-4">
         <el-table :data="hosts" class="w-full">
-          <el-table-column prop="name" label="名称" />
-          <el-table-column prop="ip" label="IP" />
-          <el-table-column prop="env" label="环境" width="90" />
-          <el-table-column prop="secret_masked" label="凭证" width="90" />
+          <el-table-column prop="name" label="名称" min-width="110" />
+          <el-table-column prop="ip" label="IP" min-width="125" />
+          <el-table-column prop="username" label="用户名" width="90" />
+          <el-table-column prop="env" label="环境" width="80" />
+          <el-table-column label="状态" width="90">
+            <template #default="{ row }">
+              <el-tag :type="row.host_key_fingerprint ? 'success' : 'info'" size="small">
+                {{ row.host_key_fingerprint ? '已连通' : '待探测' }}
+              </el-tag>
+            </template>
+          </el-table-column>
           <el-table-column label="操作" width="175">
             <template #default="{ row }">
               <div class="flex items-center gap-1.5">

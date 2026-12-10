@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -179,7 +180,7 @@ async def ssh_connection(host: AssetHost, credentials: HostConnectionSecret, fin
         def validate_host_public_key(self, host, addr, port, key):
             return key.get_fingerprint() == expected
 
-    key = asyncssh.import_private_key(credentials.secret, credentials.passphrase) if credentials.auth_type == 'private_key' else None
+    key = asyncssh.import_private_key(credentials.secret.replace('\r\n', '\n'), credentials.passphrase) if credentials.auth_type == 'private_key' else None
     async with asyncssh.connect(host.ip, host.port, username=credentials.username, client_factory=PinnedHost,
                                 known_hosts=([], [], []), agent_path=None, config=None,
                                 client_keys=[key] if key else [], password=credentials.secret if key is None else None,
@@ -188,7 +189,7 @@ async def ssh_connection(host: AssetHost, credentials: HostConnectionSecret, fin
 
 
 async def discover_host(host: AssetHost, credentials: HostConnectionSecret) -> HostCapabilities:
-    key = await asyncssh.get_server_host_key(host.ip, host.port, config=None, connect_timeout=10)
+    key = await asyncio.wait_for(asyncssh.get_server_host_key(host.ip, host.port, config=None), timeout=10)
     if key is None or (host.host_key_fingerprint and host.host_key_fingerprint != key.get_fingerprint()):
         raise ValueError('SSH host key verification failed')
     async with ssh_connection(host, credentials, key.get_fingerprint()) as conn:
