@@ -163,20 +163,22 @@ onUnmounted(() => {
     <!-- Manual Chat Trigger -->
     <section class="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
       <div class="text-xs font-medium uppercase tracking-wider text-slate-400">主动发起交互式排障</div>
-      <div class="flex flex-wrap gap-3">
-        <el-select v-model="selectedAppId" clearable placeholder="关联应用 (可选)" class="w-48">
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <el-select v-model="selectedAppId" clearable placeholder="关联应用 (可选)">
           <el-option v-for="app in apps" :key="app.id" :label="`${app.name} (${app.env})`" :value="app.id" />
         </el-select>
-        <el-select v-model="selectedHostId" clearable placeholder="目标主机 (可选)" class="w-44">
+        <el-select v-model="selectedHostId" clearable placeholder="目标主机 (可选)">
           <el-option v-for="h in hosts" :key="h.id" :label="`${h.name} (${h.ip})`" :value="h.id" />
         </el-select>
-        <el-select v-model="selectedClusterId" clearable placeholder="目标 K8s (可选)" class="w-44">
+        <el-select v-model="selectedClusterId" clearable placeholder="目标 K8s (可选)">
           <el-option v-for="c in clusters" :key="c.id" :label="c.name" :value="c.id" />
         </el-select>
+      </div>
+      <div class="flex gap-3">
         <el-input
           v-model="queryInput"
           placeholder="描述故障现象，例如：刚发完 v2 订单接口大量 502，帮我排查根因"
-          class="flex-1 min-w-64"
+          class="flex-1"
           @keyup.enter="handleManualInvestigate"
         />
         <el-button type="primary" :loading="submittingQuery" @click="handleManualInvestigate">
