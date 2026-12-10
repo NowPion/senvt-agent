@@ -13,6 +13,7 @@ from app.config import Settings
 from app.db import Base, database
 from app.approvals import models as _approval_models  # noqa: F401
 from app.deployments import models as _deployment_models  # noqa: F401
+from app.incidents import models as _incident_models  # noqa: F401
 from app.deployments.models import DeployTargetType
 from app.deployments.schemas import ApplicationCreate, ReleaseCreate
 from app.deployments.service import DeploymentLockConflictError, DeploymentService
