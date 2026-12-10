@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.approvals.models import AuditLog
 from app.assets.service import AssetService
 from app.db import required, utcnow
 from app.deployments.deployers import (
@@ -17,6 +18,7 @@ from app.deployments.deployers import (
 )
 from app.deployments.models import Application, DeployTargetType, DeploymentRelease, ReleaseStatus
 from app.deployments.schemas import ApplicationCreate, ReleaseCreate, ReleaseDiffSummary
+from app.gateway.policy import RiskLevel
 from app.security.vault import scrub_sensitive_text
 
 __all__ = ['DeploymentLockConflictError', 'DeploymentService']
@@ -149,7 +151,7 @@ class DeploymentService:
             status = ReleaseStatus.SUCCEEDED
             try:
                 await deployer.apply(session, app_obj, next_version, data)
-            except Exception:
+            except Exception as exc:
                 status = ReleaseStatus.FAILED
                 failed = DeploymentRelease(
                     app_id=app_id,
@@ -165,6 +167,19 @@ class DeploymentService:
                     note=masked_note,
                 )
                 session.add(failed)
+                if not operator.startswith('approved:'):
+                    action_label = 'manual_rollback_release' if rollback_from_version else 'manual_deploy_release'
+                    session.add(
+                        AuditLog(
+                            actor=operator,
+                            risk_level=RiskLevel.L2_HIGH_RISK,
+                            action_type=action_label,
+                            target_summary=f'{app_obj.slug} ({app_id})',
+                            command_summary=f'{action_label} v{next_version}',
+                            succeeded=False,
+                            output=scrub_sensitive_text(str(exc)),
+                        )
+                    )
                 await session.commit()
                 raise
 
@@ -183,6 +198,19 @@ class DeploymentService:
             )
             session.add(release)
             app_obj.active_version = next_version
+            if not operator.startswith('approved:'):
+                action_label = 'manual_rollback_release' if rollback_from_version else 'manual_deploy_release'
+                session.add(
+                    AuditLog(
+                        actor=operator,
+                        risk_level=RiskLevel.L2_HIGH_RISK,
+                        action_type=action_label,
+                        target_summary=f'{app_obj.slug} ({app_id})',
+                        command_summary=f'{action_label} v{next_version}',
+                        succeeded=True,
+                        output=f'Published release v{next_version} for {app_obj.slug}',
+                    )
+                )
             await session.commit()
             await session.refresh(release)
             return release

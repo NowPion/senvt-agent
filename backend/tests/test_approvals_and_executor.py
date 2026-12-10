@@ -135,9 +135,10 @@ async def test_execute_approved_rollback_succeeds_once_and_records_audit_log(
         await executor.execute_approved_action(db_session, ticket.id, token)
 
     audits = await executor.list_audit_logs(db_session)
-    assert len(audits) == 1
-    assert audits[0].ticket_id == ticket.id
-    assert audits[0].approver == 'sre-lead'
+    ticket_audits = [a for a in audits if a.ticket_id == ticket.id]
+    assert len(ticket_audits) == 1
+    assert ticket_audits[0].approver == 'sre-lead'
+    assert len(audits) == 3  # 2 manual releases (v1, v2) + 1 approved rollback
 
 
 @pytest.mark.asyncio
@@ -164,3 +165,24 @@ async def test_expired_ticket_cannot_be_approved(db_session, deployed_v1_v2_app)
         await svc.approve_ticket(db_session, ticket.id, approver='sre-late')
     refreshed = await svc.get_ticket(db_session, ticket.id)
     assert refreshed.status == TicketStatus.EXPIRED
+
+
+@pytest.mark.asyncio
+async def test_escalate_ticket_rejects_already_approved_ticket_with_conflict(db_session, deployed_v1_v2_app):
+    svc = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
+    action = StructuredActionPayload(
+        action_type=RemediationActionType.APP_ROLLBACK_RELEASE,
+        app_id=deployed_v1_v2_app.id,
+        params={'target_version': 1},
+        display_command='Rollback order-api from v2 to v1',
+    )
+    ticket = await svc.create_ticket(
+        db_session,
+        incident_id=uuid4(),
+        action=action,
+        env=EnvironmentType.PROD,
+        baseline_fingerprint='release:v2',
+    )
+    await svc.approve_ticket(db_session, ticket.id, approver='sre-lead')
+    with pytest.raises(TicketConflictError):
+        await svc.escalate_ticket(db_session, ticket.id, operator='sre-other')

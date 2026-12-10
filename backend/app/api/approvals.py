@@ -117,6 +117,8 @@ async def escalate_ticket(
         ticket = await container.approval_service.escalate_ticket(session, ticket_id, operator=body.operator)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TicketConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     final_state = await container.diagnosis_runner.resume_after_approval(
         ticket.incident_id,

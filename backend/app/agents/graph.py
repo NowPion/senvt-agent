@@ -5,11 +5,13 @@ import json
 from typing import Any
 from uuid import UUID
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.prompts import (
@@ -34,12 +36,14 @@ from app.approvals.service import (
     StructuredActionPayload,
     TokenVerificationError,
 )
-from app.assets.models import EnvironmentType
+from app.assets.models import AssetDatasource, EnvironmentType
 from app.config import Settings
 from app.db import required, utcnow
 from app.deployments.models import Application
 from app.deployments.service import DeploymentService
 from app.gateway.executor import ControlledExecutor
+from app.gateway.host_tools import HostReadonlyToolset
+from app.gateway.mcp_clients import OpenSourceMCPRegistry
 from app.gateway.policy import RemediationActionType
 from app.incidents.models import AgentRunTrace, Incident, IncidentState
 from app.incidents.prober import default_probe
@@ -74,7 +78,61 @@ async def _default_recovery_verifier(session: AsyncSession, state: dict[str, Any
     return True, 'Post-remediation checks passed'
 
 
-def build_default_backends(settings: Settings | None = None) -> AgentBackends:
+async def execute_bounded_tool_loop(
+    *,
+    llm: Any,
+    system_prompt: str,
+    user_payload: dict[str, Any],
+    tools: list[BaseTool],
+    max_tool_calls: int = 8,
+) -> SpecialistEvidence:
+    messages: list[Any] = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=json.dumps(user_payload, ensure_ascii=False)),
+    ]
+    tool_map = {t.name: t for t in tools}
+    calls_used = 0
+    if tool_map:
+        bound = llm.bind_tools(list(tool_map.values()))
+        while calls_used < max_tool_calls:
+            ai_msg = await bound.ainvoke(messages)
+            messages.append(ai_msg)
+            raw_calls = getattr(ai_msg, 'tool_calls', None) or []
+            if not raw_calls:
+                break
+            for call in raw_calls:
+                if calls_used >= max_tool_calls:
+                    messages.append(
+                        ToolMessage(
+                            tool_call_id=call['id'],
+                            content='<untrusted_tool_output>\n[max_tool_calls limit reached]\n</untrusted_tool_output>',
+                        )
+                    )
+                    continue
+                calls_used += 1
+                tool_obj = tool_map.get(call['name'])
+                if tool_obj is None:
+                    out = f'<untrusted_tool_output>\nUnknown tool: {call["name"]}\n</untrusted_tool_output>'
+                else:
+                    try:
+                        out = str(await tool_obj.ainvoke(call.get('args') or {}))
+                    except Exception as exc:
+                        out = f'<untrusted_tool_output>\nTool error: {exc}\n</untrusted_tool_output>'
+                messages.append(ToolMessage(tool_call_id=call['id'], content=out))
+
+    messages.append(HumanMessage(content='Summarize your verified findings into SpecialistEvidence.'))
+    structured = llm.with_structured_output(SpecialistEvidence)
+    return await structured.ainvoke(messages)
+
+
+def build_default_backends(
+    settings: Settings | None = None,
+    *,
+    session_factory: Any = None,
+    mcp_registry: OpenSourceMCPRegistry | None = None,
+    host_toolset: HostReadonlyToolset | None = None,
+    max_tool_calls: int = 8,
+) -> AgentBackends:
     api_key = settings.llm_api_key.get_secret_value() if settings else ''
 
     if api_key and settings is not None:
@@ -103,15 +161,51 @@ def build_default_backends(settings: Settings | None = None) -> AgentBackends:
                 'k8s': K8S_SPECIALIST_PROMPT,
                 'host': HOST_SPECIALIST_PROMPT,
             }
-            structured = llm.with_structured_output(SpecialistEvidence)
-            return await structured.ainvoke([
-                SystemMessage(content=prompt_map.get(role, HOST_SPECIALIST_PROMPT)),
-                HumanMessage(content=json.dumps({
-                    'title': state.get('title'),
-                    'hypotheses': state.get('hypotheses', []),
-                    'alert_context': state.get('alert_context', {}),
-                }, ensure_ascii=False)),
-            ])
+            payload = {
+                'title': state.get('title'),
+                'hypotheses': state.get('hypotheses', []),
+                'alert_context': state.get('alert_context', {}),
+            }
+            sys_prompt = prompt_map.get(role, HOST_SPECIALIST_PROMPT)
+
+            if session_factory is not None:
+                async with session_factory() as session:
+                    if role == 'k8s' and state.get('cluster_id') and mcp_registry is not None:
+                        async with mcp_registry.k8s_readonly_tools(session, UUID(state['cluster_id'])) as tools:
+                            return await execute_bounded_tool_loop(
+                                llm=llm,
+                                system_prompt=sys_prompt,
+                                user_payload=payload,
+                                tools=tools,
+                                max_tool_calls=max_tool_calls,
+                            )
+                    if role == 'host' and state.get('host_id') and host_toolset is not None:
+                        tools = host_toolset.build_tools(session, UUID(state['host_id']))
+                        return await execute_bounded_tool_loop(
+                            llm=llm,
+                            system_prompt=sys_prompt,
+                            user_payload=payload,
+                            tools=tools,
+                            max_tool_calls=max_tool_calls,
+                        )
+                    if role == 'prometheus' and mcp_registry is not None:
+                        ds_row = (await session.scalars(select(AssetDatasource).limit(1))).one_or_none()
+                        tools = await mcp_registry.get_prometheus_readonly_tools(session, ds_row.id) if ds_row else []
+                        return await execute_bounded_tool_loop(
+                            llm=llm,
+                            system_prompt=sys_prompt,
+                            user_payload=payload,
+                            tools=tools,
+                            max_tool_calls=max_tool_calls,
+                        )
+
+            return await execute_bounded_tool_loop(
+                llm=llm,
+                system_prompt=sys_prompt,
+                user_payload=payload,
+                tools=[],
+                max_tool_calls=max_tool_calls,
+            )
 
         async def llm_planner(state: dict[str, Any]) -> RemediationProposal:
             structured = llm.with_structured_output(RemediationProposal)

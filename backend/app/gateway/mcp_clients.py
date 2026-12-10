@@ -58,10 +58,6 @@ class OpenSourceMCPRegistry:
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
 
-    async def get_k8s_readonly_tools(self, session: AsyncSession, cluster_id: UUID) -> list[BaseTool]:
-        async with self.k8s_readonly_tools(session, cluster_id) as tools:
-            return tools
-
     async def get_prometheus_readonly_tools(self, session: AsyncSession, datasource_id: UUID) -> list[BaseTool]:
         ds = await self.assets.get_decrypted_datasource_auth(session, datasource_id)
         env = {'PROMETHEUS_URL': ds.url}

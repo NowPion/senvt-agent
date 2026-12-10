@@ -109,13 +109,16 @@ async def test_e2e_deploy_alert_diagnose_approve_rollback_and_audit(
         resolved = (await client.get(f'/api/v1/incidents/{incident_id}')).json()
         assert resolved['state'] == 'Resolved'
 
-        # 7. Re-approving same ticket returns 409 Conflict
+        # 7. Re-approving or escalating an already approved ticket returns 409 Conflict
         dup_approve = await client.post(f'/api/v1/approvals/{ticket_id}/approve', json={'approver': 'sre-other'})
         assert dup_approve.status_code == 409
+        late_escalate = await client.post(f'/api/v1/approvals/{ticket_id}/escalate', json={'operator': 'sre-other'})
+        assert late_escalate.status_code == 409
 
-        # 8. Audit log recorded
+        # 8. Audit log recorded for BOTH manual releases and approved remediation
         audits = (await client.get('/api/v1/audit-logs')).json()
         assert any(a['ticket_id'] == ticket_id and a['succeeded'] is True for a in audits)
+        assert sum(1 for a in audits if a['action_type'] == 'manual_deploy_release') == 2
 
         # 9. SSE stream replays traces cleanly for completed incident
         sse_resp = await client.get(f'/api/v1/incidents/{incident_id}/stream')

@@ -191,7 +191,7 @@ class ApprovalService:
         operator: str,
     ) -> ApprovalTicket:
         now = utcnow()
-        await session.execute(
+        result = await session.execute(
             update(ApprovalTicket)
             .where(
                 ApprovalTicket.id == ticket_id,
@@ -204,6 +204,9 @@ class ApprovalService:
                 rejection_guidance='Escalated to human operator',
             )
         )
+        if result.rowcount != 1:
+            await session.commit()
+            raise TicketConflictError(f'Ticket {ticket_id} cannot be escalated because it is no longer PENDING')
         await session.commit()
         return await required(session, ApprovalTicket, ticket_id)
 

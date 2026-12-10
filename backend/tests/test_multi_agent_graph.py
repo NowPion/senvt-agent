@@ -254,3 +254,50 @@ async def test_graph_stops_investigating_at_max_rounds_circuit_breaker(
     final_state = await runner.run_diagnosis(inc.id)
     assert runner.last_round_count == 6
     assert final_state == IncidentState.RESOLVED
+
+
+@pytest.mark.asyncio
+async def test_llm_specialist_tool_loop_invokes_bound_l0_tools_and_enforces_max_tool_calls():
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import StructuredTool
+    from app.agents.graph import execute_bounded_tool_loop
+
+    call_count = 0
+
+    async def fake_prom_tool(query: str) -> str:
+        nonlocal call_count
+        call_count += 1
+        return f'<untrusted_tool_output>\nmetric={call_count} for {query}\n</untrusted_tool_output>'
+
+    tool = StructuredTool.from_function(coroutine=fake_prom_tool, name='prom_query_instant', description='query prom')
+
+    class EndlessToolCallingLLM:
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, _messages):
+            return AIMessage(
+                content='',
+                tool_calls=[{'id': f'call_{call_count}', 'name': 'prom_query_instant', 'args': {'query': 'up'}}],
+            )
+
+        def with_structured_output(self, schema):
+            class Finalizer:
+                async def ainvoke(self, _msgs):
+                    return schema(
+                        agent_role='Prometheus Specialist',
+                        tool_name='prom_query_instant',
+                        summary=f'Executed {call_count} bounded tool calls',
+                        findings=[f'calls={call_count}'],
+                    )
+            return Finalizer()
+
+    evidence = await execute_bounded_tool_loop(
+        llm=EndlessToolCallingLLM(),
+        system_prompt='sys',
+        user_payload={'title': 'CPU high'},
+        tools=[tool],
+        max_tool_calls=8,
+    )
+    assert call_count == 8
+    assert '8 bounded tool calls' in evidence.summary

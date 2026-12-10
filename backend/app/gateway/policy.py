@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import PurePosixPath
+import re
 from typing import Any
 
 import bashlex
@@ -204,7 +205,7 @@ def sanitize_and_wrap_tool_output(
     max_bytes: int = 16384,
 ) -> str:
     cleaned = scrub_sensitive_text(raw_output)
-    cleaned = cleaned.replace('</untrusted_tool_output>', '[ESCAPED_TAG]')
+    cleaned = re.sub(r'(?i)</?\s*untrusted_tool_output\s*>', '[ESCAPED_TAG]', cleaned)
     lines = cleaned.splitlines()
     if len(lines) > max_lines:
         lines = lines[-max_lines:]

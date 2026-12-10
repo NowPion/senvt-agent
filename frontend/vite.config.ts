@@ -17,6 +17,18 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    chunkSizeWarningLimit: 2500,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-element': ['element-plus'],
+          'vendor-monaco': ['monaco-editor/esm/vs/editor/editor.api'],
+          'vendor-xterm': ['@xterm/xterm'],
+        },
+      },
+    },
+  },
   test: {
     environment: 'jsdom',
     globals: true,

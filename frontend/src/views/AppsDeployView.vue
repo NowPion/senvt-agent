@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { nextTick, onMounted, onUnmounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
-import * as monaco from 'monaco-editor';
+import * as monaco from 'monaco-editor/esm/vs/editor/editor.api';
+import 'monaco-editor/esm/vs/basic-languages/yaml/yaml.contribution';
 import { Terminal } from '@xterm/xterm';
 import { api } from '../api/client';
 import type { ApplicationRead, HostRead, K8sClusterRead, ReleaseRead } from '../types/domain';
@@ -67,11 +68,29 @@ async function handleCreateApp() {
   }
 }
 
+function cleanupDrawerInstances() {
+  monacoEditor?.dispose();
+  monacoEditor = null;
+  xterm?.dispose();
+  xterm = null;
+}
+
+function defaultTemplateFor(app: ApplicationRead): string {
+  if (app.target_type === 'k8s_manifest') {
+    return `apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ${app.slug}\n  namespace: ${app.namespace}\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: ${app.slug}\n  template:\n    metadata:\n      labels:\n        app: ${app.slug}\n    spec:\n      containers:\n        - name: ${app.slug}\n          image: nginx:alpine\n`;
+  }
+  return `services:\n  ${app.slug}:\n    image: nginx:alpine\n    ports:\n      - "8080:80"\n`;
+}
+
 async function openDeployDrawer(app: ApplicationRead) {
+  cleanupDrawerInstances();
   selectedApp.value = app;
+  releases.value = await api.listReleases(app.id);
+  artifactContent.value = releases.value[0]?.masked_artifact || defaultTemplateFor(app);
+  releaseNote.value = '';
   deployDrawerVisible.value = true;
   await nextTick();
-  if (editorEl.value && !monacoEditor) {
+  if (editorEl.value) {
     monacoEditor = monaco.editor.create(editorEl.value, {
       value: artifactContent.value,
       language: 'yaml',
@@ -83,10 +102,10 @@ async function openDeployDrawer(app: ApplicationRead) {
       artifactContent.value = monacoEditor?.getValue() || '';
     });
   }
-  if (termEl.value && !xterm) {
+  if (termEl.value) {
     xterm = new Terminal({ rows: 8, theme: { background: '#020617' } });
     xterm.open(termEl.value);
-    xterm.writeln('[senvt-deployer] Ready to publish artifact snapshot...');
+    xterm.writeln(`[senvt-deployer] Ready to publish artifact snapshot for ${app.slug}...`);
   }
 }
 
@@ -129,8 +148,7 @@ async function handleRollback(version: number) {
 onMounted(refreshAll);
 
 onUnmounted(() => {
-  monacoEditor?.dispose();
-  xterm?.dispose();
+  cleanupDrawerInstances();
 });
 </script>
 
@@ -245,7 +263,13 @@ onUnmounted(() => {
       </template>
     </el-dialog>
 
-    <el-drawer v-model="deployDrawerVisible" :title="`发布新版本 — ${selectedApp?.name || ''}`" size="55%">
+    <el-drawer
+      v-model="deployDrawerVisible"
+      :title="`发布新版本 — ${selectedApp?.name || ''}`"
+      size="55%"
+      destroy-on-close
+      @closed="cleanupDrawerInstances"
+    >
       <div class="space-y-4">
         <div>
           <div class="text-xs text-slate-400 mb-1">YAML / Docker Compose 制品清单 (Monaco Editor)</div>

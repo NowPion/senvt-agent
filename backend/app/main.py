@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -9,7 +10,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from redis.asyncio import from_url as redis_from_url
 
-from app.agents.graph import AgentBackends, DiagnosisRunner
+from app.agents.graph import AgentBackends, DiagnosisRunner, build_default_backends
 from app.api import approvals as approvals_api
 from app.api import apps as apps_api
 from app.api import assets as assets_api
@@ -26,8 +27,11 @@ from app.deployments import models as _deployment_models  # noqa: F401
 from app.deployments.deployers import RedisMutationLocks
 from app.deployments.service import DeploymentService
 from app.gateway.executor import ControlledExecutor
+from app.gateway.host_tools import HostReadonlyToolset
+from app.gateway.mcp_clients import OpenSourceMCPRegistry
 from app.incidents import models as _incident_models  # noqa: F401
 from app.incidents.ingest import IncidentIngestService
+from app.incidents.prober import HealthProberService
 from app.security.vault import VaultService
 
 
@@ -44,12 +48,15 @@ def create_app(
     lock_mgr=None,
     agent_backends: AgentBackends | None = None,
     verification_cooldown_seconds: int = 60,
+    enable_background_prober: bool | None = None,
+    prober_interval_seconds: int = 60,
 ) -> FastAPI:
-    cfg = settings or (Settings() if session_factory is None else None)
+    is_real_runtime = session_factory is None
+    cfg = settings or (Settings() if is_real_runtime else None)
     engine = None
     redis_client = None
 
-    if session_factory is None:
+    if is_real_runtime:
         assert cfg is not None
         engine, session_factory = database(cfg.database_url.get_secret_value())
         redis_client = redis_from_url(cfg.redis_url.get_secret_value(), decode_responses=True)
@@ -74,22 +81,50 @@ def create_app(
         asset_service=asset_service,
     )
     ingest_service = IncidentIngestService(dedup_window_seconds=300)
+    prober_service = HealthProberService(ingest_service=ingest_service)
+    mcp_registry = OpenSourceMCPRegistry(asset_service=asset_service, settings=cfg)
+    host_toolset = HostReadonlyToolset(asset_service=asset_service)
     trace_broker = TraceEventBroker()
+
+    resolved_backends = agent_backends or build_default_backends(
+        cfg,
+        session_factory=session_factory,
+        mcp_registry=mcp_registry,
+        host_toolset=host_toolset,
+    )
     runner = DiagnosisRunner(
         checkpointer=checkpointer or InMemorySaver(),
         session_factory=session_factory,
         deployment_service=deployment_service,
         approval_service=approval_service,
         executor=executor,
-        backends=agent_backends,
+        backends=resolved_backends,
         settings=cfg,
         trace_publisher=trace_broker.publish,
         verification_cooldown_seconds=verification_cooldown_seconds,
     )
 
+    run_prober = is_real_runtime if enable_background_prober is None else enable_background_prober
+
+    async def _prober_loop():
+        while True:
+            await asyncio.sleep(prober_interval_seconds)
+            try:
+                async with session_factory() as s:
+                    apps = await deployment_service.list_applications(s)
+                    for app_obj in apps:
+                        outcome = await prober_service.probe_application_once(s, app_obj)
+                        if outcome and outcome.should_trigger_diagnosis:
+                            asyncio.create_task(runner.run_diagnosis(outcome.incident_id))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         pg_pool = None
+        prober_task = None
         if engine is not None:
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
@@ -106,7 +141,13 @@ def create_app(
             await pg_saver.setup()
             runner.checkpointer = pg_saver
             runner.graph = runner._compile_graph()
+        if run_prober:
+            prober_task = asyncio.create_task(_prober_loop())
         yield
+        if prober_task is not None:
+            prober_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await prober_task
         if pg_pool is not None:
             await pg_pool.close()
         if redis_client is not None:
@@ -146,8 +187,22 @@ def create_app(
     return fastapi_app
 
 
-def get_app() -> FastAPI:
-    return create_app()
+class _LazyASGIApp:
+    """Defers Settings/DB creation until first ASGI call or .openapi() lookup so bare module imports work in CI."""
+
+    def __init__(self):
+        self._instance: FastAPI | None = None
+
+    def _get(self) -> FastAPI:
+        if self._instance is None:
+            self._instance = create_app()
+        return self._instance
+
+    def __getattr__(self, item: str):
+        return getattr(self._get(), item)
+
+    async def __call__(self, scope, receive, send):
+        await self._get()(scope, receive, send)
 
 
-app = create_app()
+app = _LazyASGIApp()
