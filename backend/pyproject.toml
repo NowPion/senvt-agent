@@ -1,0 +1,19 @@
+[project]
+name = "senvt-agent"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "asyncpg", "asyncssh", "bashlex", "cryptography", "fastapi", "httpx",
+    "kubernetes-asyncio", "langchain-mcp-adapters", "langchain-openai",
+    "langgraph>=0.3", "langgraph-checkpoint-postgres", "psycopg[binary,pool]",
+    "pydantic-settings", "pyyaml", "redis>=5", "sqlalchemy[asyncio]>=2.0", "uvicorn",
+]
+
+[dependency-groups]
+dev = ["aiosqlite", "pytest", "pytest-asyncio"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
