@@ -1,0 +1,19 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  group_by: ["alertname", "senvt_app_id", "instance"]
+  group_wait: 10s
+  group_interval: 30s
+  repeat_interval: 5m
+  receiver: "senvt-agent-webhook"
+
+receivers:
+  - name: "senvt-agent-webhook"
+    webhook_configs:
+      - url: "http://host.docker.internal:8000/api/v1/webhooks/alertmanager"
+        send_resolved: true
+        http_config:
+          authorization:
+            type: Bearer
+            credentials: "senvt-local-webhook-token"

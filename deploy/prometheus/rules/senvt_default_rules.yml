@@ -1,0 +1,11 @@
+groups:
+  - name: senvt-default-rules
+    rules:
+      - alert: TargetDown
+        expr: up{job!="senvt-backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scrape target {{ $labels.instance }} ({{ $labels.job }}) is down"
+          description: "Target {{ $labels.instance }} has been unreachable for more than 1 minute."

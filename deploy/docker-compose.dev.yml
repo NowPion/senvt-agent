@@ -1,0 +1,87 @@
+# senvt-agent local development observability stack
+#
+# By default, this compose file ONLY starts services not already running locally:
+#   - senvt-prometheus   (127.0.0.1:9090)
+#   - senvt-alertmanager (127.0.0.1:9093)
+#
+# Existing containers reused from localhost:
+#   - PostgreSQL 16: `atlapex-postgres` (127.0.0.1:5432, db: senvt_agent / senvt_agent_test)
+#   - Redis 7:       `my-redis`         (127.0.0.1:6379, db: 5)
+#
+# To run standalone Postgres + Redis on a clean machine without existing containers:
+#   docker compose -f deploy/docker-compose.dev.yml --profile standalone up -d
+
+name: senvt-agent
+
+services:
+  senvt-prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: senvt-prometheus
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+      - "--web.enable-lifecycle"
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - senvt_prometheus_data:/prometheus
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  senvt-alertmanager:
+    image: prom/alertmanager:v0.28.1
+    container_name: senvt-alertmanager
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - senvt_alertmanager_data:/alertmanager
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9093/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Optional standalone fallback (only started with `--profile standalone`)
+  senvt-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: senvt-postgres
+    profiles: ["standalone"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: senvt
+      POSTGRES_PASSWORD: senvt_dev_pass
+      POSTGRES_DB: senvt_agent
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - senvt_postgres_data:/var/lib/postgresql/data
+
+  senvt-redis:
+    image: redis:7-alpine
+    container_name: senvt-redis
+    profiles: ["standalone"]
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "123456"]
+    ports:
+      - "127.0.0.1:6379:6379"
+
+volumes:
+  senvt_prometheus_data:
+  senvt_alertmanager_data:
+  senvt_postgres_data:
