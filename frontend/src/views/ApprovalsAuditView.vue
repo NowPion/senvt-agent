@@ -62,17 +62,21 @@ onMounted(loadData);
 
 <template>
   <div class="space-y-6">
-    <header class="flex items-center justify-between">
+    <header class="flex flex-wrap items-end justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-white">高危审批队列与不可篡改安全审计</h1>
-        <p class="text-sm text-slate-400">所有 L2 变更动作均锁定 SHA-256 摘要与基线指纹，人工发布与审批执行全量脱敏留痕</p>
+        <h1 class="text-[28px] font-bold tracking-[-0.025em] text-[#1c1c1e] leading-tight">
+          高危审批与安全审计
+        </h1>
+        <p class="text-[14px] text-[#6e6e73] mt-1">
+          所有 L2 变更均锁定 SHA-256 摘要与基线指纹，人工发布与审批执行全量留痕
+        </p>
       </div>
-      <el-button size="small" @click="loadData">刷新</el-button>
+      <el-button plain @click="loadData">刷新数据</el-button>
     </header>
 
-    <section class="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+    <section class="ios-card p-5 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="text-sm font-medium text-amber-300">L2 高风险审批工单 ({{ tickets.length }})</div>
+        <div class="text-[15px] font-semibold text-[#1c1c1e]">L2 高风险审批工单 ({{ tickets.length }})</div>
         <el-radio-group
           v-model="statusFilter"
           data-testid="approval-status-filter"
@@ -88,7 +92,7 @@ onMounted(loadData);
         </el-radio-group>
       </div>
 
-      <el-table :data="tickets" border>
+      <el-table :data="tickets" class="w-full">
         <el-table-column prop="env" label="环境" width="80" />
         <el-table-column prop="action_type" label="动作类型" width="200" />
         <el-table-column prop="display_command" label="锁定执行动作" />
@@ -101,15 +105,15 @@ onMounted(loadData);
               <el-button size="small" type="warning" @click="openReject(row.id)">驳回</el-button>
               <el-button size="small" type="danger" plain @click="escalate(row.id)">转人工</el-button>
             </div>
-            <span v-else class="text-xs text-slate-400">{{ row.approver || '-' }}</span>
+            <span v-else class="text-[12px] text-[#6e6e73]">{{ row.approver || '-' }}</span>
           </template>
         </el-table-column>
       </el-table>
     </section>
 
-    <section class="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-      <div class="text-sm font-medium text-slate-200">全局操作审计日志 ({{ auditLogs.length }})</div>
-      <el-table :data="auditLogs" border>
+    <section class="ios-card p-5 space-y-4">
+      <div class="text-[15px] font-semibold text-[#1c1c1e]">全局操作审计日志 ({{ auditLogs.length }})</div>
+      <el-table :data="auditLogs" class="w-full">
         <el-table-column prop="risk_level" label="风险" width="75" />
         <el-table-column prop="action_type" label="动作" width="200" />
         <el-table-column prop="command_summary" label="命令摘要" />
@@ -119,9 +123,12 @@ onMounted(loadData);
         </el-table-column>
         <el-table-column label="结果" width="90">
           <template #default="{ row }">
-            <el-tag :type="row.succeeded ? 'success' : 'danger'" size="small">
+            <span
+              class="px-2 py-0.5 rounded-full text-[11px] font-semibold"
+              :class="row.succeeded ? 'bg-[#34c759]/14 text-[#1f8b3c]' : 'bg-[#ff3b30]/14 text-[#c81e15]'"
+            >
               {{ row.succeeded ? '成功' : '失败' }}
-            </el-tag>
+            </span>
           </template>
         </el-table-column>
         <el-table-column prop="output" label="脱敏输出" />

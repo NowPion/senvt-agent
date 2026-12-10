@@ -109,7 +109,7 @@ async function openDeployDrawer(app: ApplicationRead) {
     monacoEditor = monaco.editor.create(editorEl.value, {
       value: artifactContent.value,
       language: 'yaml',
-      theme: 'vs-dark',
+      theme: 'vs',
       minimap: { enabled: false },
       automaticLayout: true,
     });
@@ -118,7 +118,7 @@ async function openDeployDrawer(app: ApplicationRead) {
     });
   }
   if (termEl.value) {
-    xterm = new Terminal({ rows: 9, theme: { background: '#020617' } });
+    xterm = new Terminal({ rows: 9, theme: { background: '#1c1c1e', foreground: '#f2f2f7' } });
     xterm.open(termEl.value);
     xterm.writeln(`[senvt-deployer] Ready to stream deployment for ${app.slug}...`);
   }
@@ -176,48 +176,89 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="space-y-5">
-    <header class="flex items-center justify-between">
+  <div class="space-y-6">
+    <header class="flex flex-wrap items-end justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-white">轻量制品应用部署中心（路线 A）</h1>
-        <p class="text-sm text-slate-400">Docker Compose / K8s YAML 零客户端发布 · 不可变快照与一键回滚 · 实时流式发布日志</p>
+        <h1 class="text-[28px] font-bold tracking-[-0.025em] text-[#1c1c1e] leading-tight">
+          应用部署中心
+        </h1>
+        <p class="text-[14px] text-[#6e6e73] mt-1">
+          零客户端发布 Docker Compose 与 Kubernetes 清单，保留不可变版本快照并支持一键回滚
+        </p>
       </div>
       <el-button type="primary" @click="createDialogVisible = true">新建应用</el-button>
     </header>
 
-    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      <div class="lg:col-span-5 space-y-3">
-        <div
-          v-for="app in apps"
-          :key="app.id"
-          class="rounded-xl border p-4 cursor-pointer transition-colors"
-          :class="selectedApp?.id === app.id ? 'border-emerald-500/60 bg-emerald-500/10' : 'border-slate-800 bg-slate-900/70'"
-          @click="selectApp(app)"
-        >
-          <div class="flex items-center justify-between">
-            <div>
-              <div class="font-semibold text-white">{{ app.name }}</div>
-              <div class="text-xs font-mono text-slate-400">{{ app.slug }} · {{ app.target_type }}</div>
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <!-- Left: App List -->
+      <div class="lg:col-span-5 ios-card overflow-hidden">
+        <div class="px-5 py-3.5 border-b border-black/[0.06] flex items-center justify-between">
+          <span class="text-[14px] font-semibold text-[#1c1c1e]">已纳管应用</span>
+          <span class="text-[12px] font-medium px-2 py-0.5 rounded-full bg-black/[0.05] text-[#6e6e73]">
+            {{ apps.length }}
+          </span>
+        </div>
+
+        <div v-if="apps.length === 0" class="px-6 py-12 text-center space-y-1.5">
+          <div class="text-[14px] font-medium text-[#3a3a3c]">尚未创建应用</div>
+          <div class="text-[12px] text-[#6e6e73]">点击右上角「新建应用」绑定主机或 K8s 集群开始发布</div>
+        </div>
+
+        <div v-else class="divide-y divide-black/[0.06]">
+          <div
+            v-for="app in apps"
+            :key="app.id"
+            class="px-5 py-4 cursor-pointer transition-colors"
+            :class="selectedApp?.id === app.id ? 'bg-[#007aff]/[0.07]' : 'hover:bg-black/[0.02]'"
+            @click="selectApp(app)"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <div class="text-[15px] font-semibold text-[#1c1c1e]">{{ app.name }}</div>
+                <div class="text-[12px] font-mono text-[#6e6e73] mt-0.5">{{ app.slug }} ({{ app.target_type }})</div>
+              </div>
+              <span
+                class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold uppercase"
+                :class="app.env === 'prod' ? 'bg-[#ff3b30]/14 text-[#c81e15]' : 'bg-[#007aff]/12 text-[#0062cc]'"
+              >
+                {{ app.env }}
+              </span>
             </div>
-            <el-tag :type="app.env === 'prod' ? 'danger' : 'info'" size="small">{{ app.env.toUpperCase() }}</el-tag>
-          </div>
-          <div class="mt-3 flex items-center justify-between text-xs text-slate-400">
-            <span>当前活跃版本：v{{ app.active_version }}</span>
-            <el-button size="small" type="primary" plain @click.stop="openDeployDrawer(app)">发布新版本</el-button>
+            <div class="mt-3 flex items-center justify-between text-[12px]">
+              <span class="text-[#6e6e73]">当前活跃版本：<strong class="text-[#1c1c1e] font-mono">v{{ app.active_version }}</strong></span>
+              <el-button size="small" type="primary" plain @click.stop="openDeployDrawer(app)">发布新版本</el-button>
+            </div>
           </div>
         </div>
       </div>
 
-      <div class="lg:col-span-7 rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
-        <div class="text-sm font-medium text-slate-200">
+      <!-- Right: Release Snapshots -->
+      <div class="lg:col-span-7 ios-card p-6 space-y-4">
+        <div class="text-[15px] font-semibold text-[#1c1c1e]">
           {{ selectedApp ? `${selectedApp.name} — 版本快照与脱敏 Diff` : '请选择左侧应用查看发布历史' }}
         </div>
-        <div v-for="rel in releases" :key="rel.id" class="rounded-lg border border-slate-800 bg-slate-950/70 p-4 space-y-2">
-          <div class="flex items-center justify-between">
+
+        <div v-if="selectedApp && releases.length === 0" class="py-10 text-center text-[13px] text-[#6e6e73]">
+          该应用暂无发布记录，点击「发布新版本」推送首个制品快照
+        </div>
+
+        <div
+          v-for="rel in releases"
+          :key="rel.id"
+          class="ios-grouped-item p-4 space-y-2.5"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
-              <span class="font-mono font-semibold text-emerald-300">v{{ rel.version }}</span>
-              <el-tag :type="rel.status === 'succeeded' ? 'success' : 'danger'" size="small">{{ rel.status }}</el-tag>
-              <span v-if="rel.rollback_from_version" class="text-xs text-amber-300">回滚自 v{{ rel.rollback_from_version }}</span>
+              <span class="font-mono font-semibold text-[#007aff] text-[14px]">v{{ rel.version }}</span>
+              <span
+                class="px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                :class="rel.status === 'succeeded' ? 'bg-[#34c759]/14 text-[#1f8b3c]' : 'bg-[#ff3b30]/14 text-[#c81e15]'"
+              >
+                {{ rel.status }}
+              </span>
+              <span v-if="rel.rollback_from_version" class="text-[12px] text-[#b26200] font-medium">
+                回滚自 v{{ rel.rollback_from_version }}
+              </span>
             </div>
             <el-button
               v-if="rel.status === 'succeeded' && selectedApp && rel.version !== selectedApp.active_version"
@@ -229,19 +270,19 @@ onUnmounted(() => {
               一键回滚到此版本
             </el-button>
           </div>
-          <div class="text-xs text-slate-400">操作人：{{ rel.operator }} · 备注：{{ rel.note || '-' }}</div>
-          <div v-if="Object.keys(rel.secret_change_flags).length" class="flex flex-wrap gap-2 text-xs">
+          <div class="text-[12px] text-[#6e6e73]">操作人：{{ rel.operator }}，备注：{{ rel.note || '无' }}</div>
+          <div v-if="Object.keys(rel.secret_change_flags).length" class="flex flex-wrap gap-2 text-[11px]">
             <span
               v-for="(flag, key) in rel.secret_change_flags"
               :key="key"
-              class="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-mono"
+              class="px-2 py-0.5 rounded-full bg-[#ff9500]/16 text-[#9a5400] font-mono"
             >
               {{ key }}: {{ flag }}
             </span>
           </div>
           <pre
             v-if="rel.artifact_unified_diff"
-            class="text-xs font-mono text-slate-300 bg-slate-900 p-3 rounded overflow-x-auto"
+            class="ios-code-panel text-[12px] p-3.5 overflow-x-auto"
           >{{ rel.artifact_unified_diff }}</pre>
         </div>
       </div>
@@ -250,7 +291,7 @@ onUnmounted(() => {
     <el-dialog v-model="createDialogVisible" title="新建平台纳管应用" width="520px">
       <el-form label-position="top">
         <el-form-item label="应用名称"><el-input v-model="appForm.name" /></el-form-item>
-        <el-form-item label="应用标识 Slug (小写字母/数字/横线)"><el-input v-model="appForm.slug" /></el-form-item>
+        <el-form-item label="应用标识 Slug（小写字母、数字与横线）"><el-input v-model="appForm.slug" /></el-form-item>
         <div class="grid grid-cols-2 gap-3">
           <el-form-item label="环境">
             <el-select v-model="appForm.env" class="w-full">
@@ -276,18 +317,18 @@ onUnmounted(() => {
             <el-option v-for="c in clusters" :key="c.id" :label="c.name" :value="c.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="关联私有镜像仓库 (可选)">
+        <el-form-item label="关联私有镜像仓库（可选）">
           <el-select v-model="appForm.registry_id" clearable class="w-full">
             <el-option v-for="r in registries" :key="r.id" :label="`${r.name} (${r.url})`" :value="r.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="健康检查探针 URL (可选，内置巡检兜底报警)">
+        <el-form-item label="健康检查探针 URL（可选，内置巡检兜底报警）">
           <el-input v-model="appForm.healthcheck_url" placeholder="http://10.0.1.15:8080/healthz" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="createDialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleCreateApp">创建</el-button>
+        <el-button type="primary" @click="handleCreateApp">创建应用</el-button>
       </template>
     </el-dialog>
 
@@ -307,25 +348,25 @@ onUnmounted(() => {
           title="上一成功版本包含已脱敏的内联敏感值，已自动跳过脱敏文本以避免误发布 [REDACTED]；请通过下方「加密业务 Secret」安全注入密钥。"
         />
         <div>
-          <div class="text-xs text-slate-400 mb-1">YAML / Docker Compose 制品清单 (Monaco Editor)</div>
-          <div ref="editorEl" class="h-64 rounded border border-slate-700 overflow-hidden" />
+          <div class="text-[12px] font-medium text-[#6e6e73] mb-1.5">YAML / Docker Compose 制品清单</div>
+          <div ref="editorEl" class="h-64 rounded-[14px] border border-black/[0.12] overflow-hidden" />
         </div>
-        <el-input v-model="releaseNote" placeholder="本次发布说明（严禁填写明文密钥）" />
+        <el-input v-model="releaseNote" placeholder="本次发布说明（请勿填写明文密钥）" />
         <div class="grid grid-cols-2 gap-4">
-          <div class="space-y-2">
-            <div class="flex items-center justify-between text-xs text-slate-300">
+          <div class="ios-grouped-item p-3 space-y-2">
+            <div class="flex items-center justify-between text-[12px] font-medium text-[#3a3a3c]">
               <span>普通环境变量</span>
-              <el-button size="small" text @click="envPairs.push({ key: '', value: '' })">+ 添加</el-button>
+              <el-button size="small" text type="primary" @click="envPairs.push({ key: '', value: '' })">+ 添加</el-button>
             </div>
             <div v-for="(item, idx) in envPairs" :key="idx" class="flex gap-2">
               <el-input v-model="item.key" placeholder="KEY" size="small" />
               <el-input v-model="item.value" placeholder="VALUE" size="small" />
             </div>
           </div>
-          <div class="space-y-2">
-            <div class="flex items-center justify-between text-xs text-amber-300">
-              <span>加密业务 Secret (Diff 自动掩码)</span>
-              <el-button size="small" text @click="secretPairs.push({ key: '', value: '' })">+ 添加</el-button>
+          <div class="ios-grouped-item p-3 space-y-2">
+            <div class="flex items-center justify-between text-[12px] font-medium text-[#b26200]">
+              <span>加密业务 Secret</span>
+              <el-button size="small" text type="warning" @click="secretPairs.push({ key: '', value: '' })">+ 添加</el-button>
             </div>
             <div v-for="(item, idx) in secretPairs" :key="idx" class="flex gap-2">
               <el-input v-model="item.key" placeholder="SECRET_KEY" size="small" />
@@ -334,9 +375,16 @@ onUnmounted(() => {
           </div>
         </div>
         <el-button type="primary" :loading="deploying" @click="handleDeploySubmit">执行流式发布并固化快照</el-button>
-        <div>
-          <div class="text-xs text-slate-400 mb-1">实时远端发布日志流 (Xterm.js)</div>
-          <div ref="termEl" class="rounded border border-slate-800 p-2 bg-slate-950" />
+
+        <!-- macOS Window Styled Live Xterm Output -->
+        <div class="rounded-[16px] overflow-hidden border border-black/[0.14] bg-[#1c1c1e]">
+          <div class="px-3.5 py-2 bg-[#2c2c2e] flex items-center gap-1.5">
+            <span class="h-2.5 w-2.5 rounded-full bg-[#ff5f57]" />
+            <span class="h-2.5 w-2.5 rounded-full bg-[#febc2e]" />
+            <span class="h-2.5 w-2.5 rounded-full bg-[#28c840]" />
+            <span class="ml-2 text-[11px] text-[#aeaeb2] font-mono">实时远端发布日志流</span>
+          </div>
+          <div ref="termEl" class="p-2.5" />
         </div>
       </div>
     </el-drawer>

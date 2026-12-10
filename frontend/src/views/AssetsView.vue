@@ -4,11 +4,18 @@ import { ElMessage } from 'element-plus';
 import { api } from '../api/client';
 import type { DatasourceRead, HostRead, K8sClusterRead, RegistryRead } from '../types/domain';
 
-const activeTab = ref('hosts');
+const activeTab = ref<'hosts' | 'registries' | 'k8s' | 'prom'>('hosts');
 const hosts = ref<HostRead[]>([]);
 const registries = ref<RegistryRead[]>([]);
 const clusters = ref<K8sClusterRead[]>([]);
 const datasources = ref<DatasourceRead[]>([]);
+
+const tabs = [
+  { id: 'hosts', label: 'SSH 主机' },
+  { id: 'registries', label: '私有镜像仓库' },
+  { id: 'k8s', label: 'Kubernetes 集群' },
+  { id: 'prom', label: 'Prometheus 数据源' },
+] as const;
 
 const hostForm = ref({
   name: '',
@@ -130,123 +137,142 @@ onMounted(loadAssets);
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="space-y-6">
     <header>
-      <h1 class="text-xl font-semibold text-white">基础设施资产与凭证保险箱</h1>
-      <p class="text-sm text-slate-400">零客户端侵入纳管 · AES-256-GCM 信封加密 · 前端与大模型上下文零明文泄漏</p>
+      <h1 class="text-[28px] font-bold tracking-[-0.025em] text-[#1c1c1e] leading-tight">
+        基础设施资产与凭证保险箱
+      </h1>
+      <p class="text-[14px] text-[#6e6e73] mt-1">
+        所有 SSH 密钥、Kubeconfig 与仓库密码均采用 AES-256-GCM 加密存储，前端与模型上下文零明文泄漏
+      </p>
     </header>
 
-    <div class="rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-4 py-3 text-xs text-emerald-200 flex items-center justify-between">
-      <span>Alertmanager Webhook 接入地址：<code class="font-mono text-emerald-300">{{ webhookEndpoint }}</code></span>
-      <span class="text-slate-400">鉴权：Authorization: Bearer &lt;WEBHOOK_TOKEN&gt;</span>
+    <!-- Alertmanager Webhook Banner -->
+    <div class="ios-card px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+      <div class="text-[13px] text-[#3a3a3c]">
+        Alertmanager Webhook 接入地址：
+        <code class="font-mono text-[#007aff] bg-[#007aff]/10 px-2 py-0.5 rounded-md">{{ webhookEndpoint }}</code>
+      </div>
+      <span class="text-[12px] text-[#6e6e73]">鉴权：Authorization: Bearer &lt;WEBHOOK_TOKEN&gt;</span>
     </div>
 
-    <el-tabs v-model="activeTab">
-      <el-tab-pane label="SSH 主机" name="hosts">
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div class="lg:col-span-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-            <div class="text-sm font-medium text-white">纳管新主机</div>
-            <el-input v-model="hostForm.name" placeholder="主机名 (e.g. prod-web-01)" />
-            <div class="grid grid-cols-3 gap-2">
-              <el-input v-model="hostForm.ip" placeholder="IP 地址" class="col-span-2" />
-              <el-input-number v-model="hostForm.port" :min="1" :max="65535" class="w-full" />
-            </div>
-            <div class="grid grid-cols-2 gap-2">
-              <el-input v-model="hostForm.username" placeholder="SSH 用户名" />
-              <el-select v-model="hostForm.env">
-                <el-option label="PROD" value="prod" />
-                <el-option label="STAGING" value="staging" />
-                <el-option label="DEV" value="dev" />
-              </el-select>
-            </div>
-            <el-input v-model="hostForm.secret_material" type="textarea" :rows="3" placeholder="SSH 私钥或密码" />
-            <el-checkbox v-model="hostForm.use_sudo">允许受控 sudo 提权</el-checkbox>
-            <el-button type="primary" class="w-full" @click="addHost">加密保存主机</el-button>
-          </div>
+    <!-- iOS Segmented Control -->
+    <div>
+      <div class="ios-segmented">
+        <button
+          v-for="tab in tabs"
+          :key="tab.id"
+          type="button"
+          class="ios-segmented-btn"
+          :class="{ 'is-active': activeTab === tab.id }"
+          @click="activeTab = tab.id"
+        >
+          {{ tab.label }}
+        </button>
+      </div>
+    </div>
 
-          <div class="lg:col-span-8">
-            <el-table :data="hosts" border class="w-full">
-              <el-table-column prop="name" label="名称" />
-              <el-table-column prop="ip" label="IP" />
-              <el-table-column prop="env" label="环境" width="90" />
-              <el-table-column prop="secret_masked" label="凭证" width="90" />
-              <el-table-column label="操作" width="130">
-                <template #default="{ row }">
-                  <el-button size="small" type="success" plain @click="probeHost(row.id)">连通探测</el-button>
-                </template>
-              </el-table-column>
-            </el-table>
-          </div>
+    <!-- Hosts -->
+    <div v-if="activeTab === 'hosts'" class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <div class="lg:col-span-4 ios-card p-5 space-y-3">
+        <div class="text-[15px] font-semibold text-[#1c1c1e]">纳管新主机</div>
+        <el-input v-model="hostForm.name" placeholder="主机名 (e.g. prod-web-01)" />
+        <div class="grid grid-cols-3 gap-2">
+          <el-input v-model="hostForm.ip" placeholder="IP 地址" class="col-span-2" />
+          <el-input-number v-model="hostForm.port" :min="1" :max="65535" controls-position="right" style="width: 100%" />
         </div>
-      </el-tab-pane>
+        <div class="grid grid-cols-2 gap-2">
+          <el-input v-model="hostForm.username" placeholder="SSH 用户名" />
+          <el-select v-model="hostForm.env">
+            <el-option label="PROD" value="prod" />
+            <el-option label="STAGING" value="staging" />
+            <el-option label="DEV" value="dev" />
+          </el-select>
+        </div>
+        <el-input v-model="hostForm.secret_material" type="textarea" :rows="3" placeholder="SSH 私钥或密码" />
+        <el-checkbox v-model="hostForm.use_sudo">允许受控 sudo 提权</el-checkbox>
+        <el-button type="primary" class="w-full" @click="addHost">加密保存主机</el-button>
+      </div>
 
-      <el-tab-pane label="私有镜像仓库" name="registries">
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div class="lg:col-span-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-            <div class="text-sm font-medium text-white">纳管私有镜像仓库</div>
-            <el-input v-model="registryForm.name" placeholder="仓库名称 (e.g. Harbor Prod)" />
-            <el-input v-model="registryForm.url" placeholder="仓库域名 (e.g. harbor.corp.local)" />
-            <el-input v-model="registryForm.username" placeholder="拉取账号" />
-            <el-input v-model="registryForm.password" type="password" show-password placeholder="拉取密码 / Token" />
-            <el-button type="primary" class="w-full" @click="addRegistry">加密保存镜像仓库</el-button>
-          </div>
-          <div class="lg:col-span-8">
-            <el-table :data="registries" border>
-              <el-table-column prop="name" label="名称" />
-              <el-table-column prop="url" label="仓库地址" />
-              <el-table-column prop="username" label="账号" width="140" />
-              <el-table-column prop="secret_masked" label="凭证" width="90" />
-            </el-table>
-          </div>
-        </div>
-      </el-tab-pane>
+      <div class="lg:col-span-8 ios-card p-4">
+        <el-table :data="hosts" class="w-full">
+          <el-table-column prop="name" label="名称" />
+          <el-table-column prop="ip" label="IP" />
+          <el-table-column prop="env" label="环境" width="90" />
+          <el-table-column prop="secret_masked" label="凭证" width="90" />
+          <el-table-column label="操作" width="120">
+            <template #default="{ row }">
+              <el-button size="small" type="success" plain @click="probeHost(row.id)">连通探测</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+    </div>
 
-      <el-tab-pane label="Kubernetes 集群" name="k8s">
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div class="lg:col-span-5 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-            <div class="text-sm font-medium text-white">纳管 K8s 集群（支持读写双凭证分离）</div>
-            <el-input v-model="clusterForm.name" placeholder="集群名称" />
-            <el-input v-model="clusterForm.allowed_namespaces" placeholder="允许纳管的 Namespace（逗号分隔）" />
-            <el-input v-model="clusterForm.diagnostic_kubeconfig" type="textarea" :rows="3" placeholder="只读 Diagnostic Kubeconfig (必填)" />
-            <el-input v-model="clusterForm.executor_kubeconfig" type="textarea" :rows="3" placeholder="执行 Executor Kubeconfig (可选)" />
-            <el-button type="primary" class="w-full" @click="addCluster">加密保存集群</el-button>
-          </div>
-          <div class="lg:col-span-7">
-            <el-table :data="clusters" border>
-              <el-table-column prop="name" label="集群名称" />
-              <el-table-column prop="env" label="环境" width="90" />
-              <el-table-column label="允许命名空间">
-                <template #default="{ row }">{{ row.allowed_namespaces.join(', ') }}</template>
-              </el-table-column>
-              <el-table-column prop="secret_masked" label="凭证" width="90" />
-            </el-table>
-          </div>
-        </div>
-      </el-tab-pane>
+    <!-- Private Registries -->
+    <div v-else-if="activeTab === 'registries'" class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <div class="lg:col-span-4 ios-card p-5 space-y-3">
+        <div class="text-[15px] font-semibold text-[#1c1c1e]">纳管私有镜像仓库</div>
+        <el-input v-model="registryForm.name" placeholder="仓库名称 (e.g. Harbor Prod)" />
+        <el-input v-model="registryForm.url" placeholder="仓库域名 (e.g. harbor.corp.local)" />
+        <el-input v-model="registryForm.username" placeholder="拉取账号" />
+        <el-input v-model="registryForm.password" type="password" show-password placeholder="拉取密码 / Token" />
+        <el-button type="primary" class="w-full" @click="addRegistry">加密保存镜像仓库</el-button>
+      </div>
+      <div class="lg:col-span-8 ios-card p-4">
+        <el-table :data="registries" class="w-full">
+          <el-table-column prop="name" label="名称" />
+          <el-table-column prop="url" label="仓库地址" />
+          <el-table-column prop="username" label="账号" width="140" />
+          <el-table-column prop="secret_masked" label="凭证" width="90" />
+        </el-table>
+      </div>
+    </div>
 
-      <el-tab-pane label="Prometheus 数据源" name="prom">
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div class="lg:col-span-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-            <el-input v-model="datasourceForm.name" placeholder="数据源名称" />
-            <el-input v-model="datasourceForm.url" placeholder="http://127.0.0.1:9090" />
-            <el-select v-model="datasourceForm.host_id" clearable placeholder="绑定主机范围 (可选)" class="w-full">
-              <el-option v-for="h in hosts" :key="h.id" :label="`${h.name} (${h.ip})`" :value="h.id" />
-            </el-select>
-            <el-select v-model="datasourceForm.cluster_id" clearable placeholder="绑定 K8s 集群范围 (可选)" class="w-full">
-              <el-option v-for="c in clusters" :key="c.id" :label="c.name" :value="c.id" />
-            </el-select>
-            <el-input v-model="datasourceForm.bearer_token" type="password" placeholder="Bearer Token (可选)" />
-            <el-button type="primary" class="w-full" @click="addDatasource">保存数据源</el-button>
-          </div>
-          <div class="lg:col-span-8">
-            <el-table :data="datasources" border>
-              <el-table-column prop="name" label="名称" />
-              <el-table-column prop="url" label="Endpoint" />
-              <el-table-column prop="secret_masked" label="凭证" width="90" />
-            </el-table>
-          </div>
-        </div>
-      </el-tab-pane>
-    </el-tabs>
+    <!-- Kubernetes Clusters -->
+    <div v-else-if="activeTab === 'k8s'" class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <div class="lg:col-span-5 ios-card p-5 space-y-3">
+        <div class="text-[15px] font-semibold text-[#1c1c1e]">纳管 K8s 集群（读写双凭证分离）</div>
+        <el-input v-model="clusterForm.name" placeholder="集群名称" />
+        <el-input v-model="clusterForm.allowed_namespaces" placeholder="允许纳管的 Namespace（逗号分隔）" />
+        <el-input v-model="clusterForm.diagnostic_kubeconfig" type="textarea" :rows="3" placeholder="只读 Diagnostic Kubeconfig (必填)" />
+        <el-input v-model="clusterForm.executor_kubeconfig" type="textarea" :rows="3" placeholder="执行 Executor Kubeconfig (可选)" />
+        <el-button type="primary" class="w-full" @click="addCluster">加密保存集群</el-button>
+      </div>
+      <div class="lg:col-span-7 ios-card p-4">
+        <el-table :data="clusters" class="w-full">
+          <el-table-column prop="name" label="集群名称" />
+          <el-table-column prop="env" label="环境" width="90" />
+          <el-table-column label="允许命名空间">
+            <template #default="{ row }">{{ row.allowed_namespaces.join(', ') }}</template>
+          </el-table-column>
+          <el-table-column prop="secret_masked" label="凭证" width="90" />
+        </el-table>
+      </div>
+    </div>
+
+    <!-- Prometheus Datasources -->
+    <div v-else class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <div class="lg:col-span-4 ios-card p-5 space-y-3">
+        <div class="text-[15px] font-semibold text-[#1c1c1e]">接入 Prometheus 数据源</div>
+        <el-input v-model="datasourceForm.name" placeholder="数据源名称" />
+        <el-input v-model="datasourceForm.url" placeholder="http://127.0.0.1:9090" />
+        <el-select v-model="datasourceForm.host_id" clearable placeholder="绑定主机范围（可选）" class="w-full">
+          <el-option v-for="h in hosts" :key="h.id" :label="`${h.name} (${h.ip})`" :value="h.id" />
+        </el-select>
+        <el-select v-model="datasourceForm.cluster_id" clearable placeholder="绑定 K8s 集群范围（可选）" class="w-full">
+          <el-option v-for="c in clusters" :key="c.id" :label="c.name" :value="c.id" />
+        </el-select>
+        <el-input v-model="datasourceForm.bearer_token" type="password" placeholder="Bearer Token（可选）" />
+        <el-button type="primary" class="w-full" @click="addDatasource">保存数据源</el-button>
+      </div>
+      <div class="lg:col-span-8 ios-card p-4">
+        <el-table :data="datasources" class="w-full">
+          <el-table-column prop="name" label="名称" />
+          <el-table-column prop="url" label="Endpoint" />
+          <el-table-column prop="secret_masked" label="凭证" width="90" />
+        </el-table>
+      </div>
+    </div>
   </div>
 </template>

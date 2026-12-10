@@ -90,6 +90,13 @@ def _ensure_wrapped_tool_output(raw: str) -> str:
     return sanitize_and_wrap_tool_output(raw)
 
 
+def _with_structured(llm: Any, schema: type):
+    try:
+        return llm.with_structured_output(schema, method='function_calling')
+    except TypeError:
+        return llm.with_structured_output(schema)
+
+
 async def execute_bounded_tool_loop(
     *,
     llm: Any,
@@ -133,7 +140,7 @@ async def execute_bounded_tool_loop(
                 messages.append(ToolMessage(tool_call_id=call['id'], content=out))
 
     messages.append(HumanMessage(content='Summarize your verified findings into SpecialistEvidence.'))
-    structured = llm.with_structured_output(SpecialistEvidence)
+    structured = _with_structured(llm, SpecialistEvidence)
     return await structured.ainvoke(messages)
 
 
@@ -194,7 +201,7 @@ def build_default_backends(
         )
 
         async def llm_triage(state: dict[str, Any]) -> TriageDecision:
-            structured = llm.with_structured_output(TriageDecision)
+            structured = _with_structured(llm, TriageDecision)
             return await structured.ainvoke([
                 SystemMessage(content=TRIAGE_PROMPT),
                 HumanMessage(content=json.dumps({
@@ -263,7 +270,7 @@ def build_default_backends(
             )
 
         async def llm_planner(state: dict[str, Any]) -> RemediationProposal:
-            structured = llm.with_structured_output(RemediationProposal)
+            structured = _with_structured(llm, RemediationProposal)
             return await structured.ainvoke([
                 SystemMessage(content=REMEDIATION_PLANNER_PROMPT),
                 HumanMessage(content=json.dumps({
