@@ -317,13 +317,12 @@ class CopilotService:
         session.add(user_msg)
         await session.commit()
 
-        history = list(
-            await session.scalars(
-                select(CopilotMessage)
-                .where(CopilotMessage.session_id == session_id)
-                .order_by(CopilotMessage.created_at)
-            )
-        )[-12:]
+        history = await session.scalars(
+            select(CopilotMessage)
+            .where(CopilotMessage.session_id == session_id)
+            .order_by(CopilotMessage.created_at.desc())
+            .limit(12)
+        )
 
         started = time.perf_counter()
         host_env = EnvironmentType.DEV
@@ -359,7 +358,7 @@ class CopilotService:
             messages: list[Any] = [
                 SystemMessage(content=f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'),
             ]
-            for h in history:
+            for h in reversed(history.all()):
                 if h.role == 'user':
                     messages.append(HumanMessage(content=h.content))
                 else:
@@ -455,7 +454,8 @@ class CopilotService:
                             succeeded=ok,
                         )
                     )
-                reply_text = '已直连主机完成容器与系统状态采集，展开上方工具输出即可查看实时原始结果。'
+                reply_text = ('当前使用基础采集，部分检查失败，请展开查看原因。' if any(not r.succeeded for r in tool_runs)
+                              else '当前使用基础采集，已获取容器和系统状态。展开工具输出查看结果。')
             else:
                 reply_text = '请先在顶部选择一台已连通的 SSH 主机，再发起巡检或运维对话。'
 

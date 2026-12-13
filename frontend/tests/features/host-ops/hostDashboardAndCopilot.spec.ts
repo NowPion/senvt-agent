@@ -3,10 +3,10 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createRouter, createMemoryHistory } from 'vue-router';
 import ElementPlus from 'element-plus';
-import HostDashboardView from '../src/views/HostDashboardView.vue';
-import IncidentWorkbenchView from '../src/views/IncidentWorkbenchView.vue';
-import { api } from '../src/api/client';
-import { useIncidentStore } from '../src/stores/incidentStore';
+import HostDashboardView from '../../../src/pages/HostDashboardPage.vue';
+import IncidentWorkbenchView from '../../../src/pages/IncidentWorkbenchPage.vue';
+import { api } from '../../../src/app/api';
+import { useIncidentStore } from '../../../src/features/incidents/store';
 
 describe('V2 Host Dashboard & Interactive AI Copilot', () => {
   beforeEach(() => {
