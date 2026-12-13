@@ -1,0 +1,29 @@
+import { expect, it, vi } from 'vitest';
+import { mount } from '@vue/test-utils';
+import { createMemoryHistory, createRouter } from 'vue-router';
+import { createPinia } from 'pinia';
+import OperationsLayout from '../../src/app/layouts/OperationsLayout.vue';
+import { routes } from '../../src/app/router';
+
+it('keeps one current destination when a saved chat and an incident share the workbench path', async () => {
+  const router = createRouter({ history: createMemoryHistory(), routes });
+  const originalTitle = document.title;
+  await router.push('/workbench?sessionId=previous');
+  vi.stubGlobal('fetch', async () => Response.json({ status: 'ok' }));
+  const wrapper = mount(OperationsLayout, { global: { plugins: [createPinia(), router], stubs: { RouterView: true } } });
+  try {
+    const selected = () => wrapper.findAll('nav a[aria-current="page"]').map(link => link.attributes('href'));
+    expect(selected()).toEqual(['/workbench?mode=copilot']);
+    expect(document.title).toContain('运维助手');
+    await router.push('/workbench?appId=orders');
+    expect(selected()).toEqual(['/workbench?mode=incidents']);
+    expect(document.title).toContain('故障排查');
+    await router.push('/workbench?mode=copilot&appId=orders');
+    expect(selected()).toEqual(['/workbench?mode=copilot']);
+    expect(document.title).toContain('运维助手');
+  } finally {
+    wrapper.unmount();
+    document.title = originalTitle;
+    vi.unstubAllGlobals();
+  }
+});

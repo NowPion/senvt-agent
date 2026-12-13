@@ -1,0 +1,169 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue';
+import { useRoute } from 'vue-router';
+import { useWorkbenchMode } from '../router/workbench';
+import AppIcon from '../../shared/AppIcon.vue';
+import ThemePicker from './ThemePicker.vue';
+
+const route = useRoute();
+const mode = useWorkbenchMode(computed(() => route.query));
+const current = computed(() => route.path === '/workbench' ? mode.value : route.name);
+const sections = [
+  { title: '工作区', links: [
+    { name: 'overview', label: '值班工作台', short: '值班', to: '/' },
+    { name: 'apps', label: '应用与发布', short: '应用', to: '/apps' },
+    { name: 'incidents', label: '故障排查', short: '排查', to: '/workbench?mode=incidents' },
+    { name: 'copilot', label: '运维助手', short: '助手', to: '/workbench?mode=copilot' },
+  ] },
+  { title: '资源与审计', links: [
+    { name: 'hosts', label: '主机与容器', short: '主机', to: '/hosts' },
+    { name: 'assets', label: '基础设施', short: '资产', to: '/assets' },
+    { name: 'approvals', label: '审批与审计', short: '审批', to: '/approvals' },
+  ] },
+] as const;
+const moreOpen = ref(false);
+const moreButton = ref<HTMLButtonElement[]>([]);
+const inMore = computed(() => sections[1].links.some(link => link.name === current.value));
+watch(() => route.fullPath, () => { moreOpen.value = false; });
+watchEffect(() => {
+  const title = current.value === 'copilot' ? '运维助手' : route.meta.title;
+  document.title = `${title ?? '运维控制台'} · senvt-agent`;
+});
+function closeMore() {
+  if (!moreOpen.value) return;
+  moreOpen.value = false;
+  moreButton.value[0]?.focus();
+}
+
+const connected = ref<boolean | null>(null);
+let timer: number;
+async function checkConnection() {
+  if (document.hidden) return;
+  try {
+    const res = await fetch('/healthz', { cache: 'no-store', signal: AbortSignal.timeout(4500) });
+    connected.value = res.ok && (await res.json()).status === 'ok';
+  } catch {
+    connected.value = false;
+  }
+}
+onMounted(() => {
+  void checkConnection();
+  timer = window.setInterval(checkConnection, 30_000);
+  document.addEventListener('visibilitychange', checkConnection);
+});
+onUnmounted(() => {
+  clearInterval(timer);
+  document.removeEventListener('visibilitychange', checkConnection);
+});
+</script>
+
+<template>
+  <div class="workspace" @keydown.esc="closeMore">
+    <a href="#main" class="skip" @focus="moreOpen = false">跳到主要内容</a>
+    <aside class="sidebar">
+      <RouterLink to="/" class="brand" aria-label="senvt-agent 首页" @focus="moreOpen = false">
+        <svg viewBox="0 0 36 36" aria-hidden="true" width="36" height="36">
+          <path d="M28 8H13a5 5 0 0 0 0 10h10a5 5 0 0 1 0 10H8" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" />
+          <path d="M20 7 12 19l7 1-4 10 11-14-8-1z" fill="currentColor" stroke="var(--blue)" stroke-width="1.2" stroke-linejoin="round" />
+        </svg>
+        <span>senvt<span class="brand-detail">-agent</span></span>
+      </RouterLink>
+      <div v-if="moreOpen" class="backdrop" aria-hidden="true" @click="closeMore" />
+      <nav aria-label="主导航">
+        <div v-for="(section, index) in sections" :key="section.title" :class="index ? 'secondary' : 'primary'">
+          <button v-if="index" ref="moreButton" class="more" type="button" :class="{ selected: inMore || moreOpen }"
+            :aria-expanded="moreOpen" aria-controls="more-pages" @click="moreOpen = !moreOpen">
+            <AppIcon name="more" />更多
+          </button>
+          <div class="links" :id="index ? 'more-pages' : undefined" :class="{ open: moreOpen }">
+            <div class="group-title">{{ section.title }}</div>
+            <RouterLink v-for="item in section.links" :key="item.name" :to="item.to" :aria-label="item.label"
+              :aria-current-value="current === item.name ? 'page' : 'false'" :class="{ selected: current === item.name }" @click="moreOpen = false">
+              <span class="symbol" :class="item.name"><AppIcon :name="item.name" /></span>
+              <span class="full">{{ item.label }}</span><span class="short">{{ item.short }}</span>
+            </RouterLink>
+          </div>
+        </div>
+      </nav>
+      <div class="preferences">
+        <ThemePicker />
+        <div class="connection" :class="{ online: connected, offline: connected === false }" role="status">
+          {{ connected == null ? '正在连接 API' : connected ? 'API 已连接' : 'API 无法连接' }}
+        </div>
+      </div>
+    </aside>
+    <main id="main" tabindex="-1" @focusin="moreOpen = false"><RouterView /></main>
+  </div>
+</template>
+
+<style scoped>
+.workspace { display:grid; grid-template-columns:clamp(210px, 17vw, 254px) minmax(0, 1fr); min-height:100dvh }
+.skip { position:fixed; left:16px; top:-100px; z-index:100; padding:10px 16px; border-radius:12px; background:var(--surface) }
+.skip:focus { top:12px }
+.sidebar { position:sticky; top:0; display:flex; flex-direction:column; border-right:1px solid var(--line); background:var(--sidebar); height:100dvh; overflow:auto; padding:0 14px max(20px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left)) }
+.brand, nav a, .connection, .more { display:flex; align-items:center; gap:12px }
+.brand { gap:10px; margin:32px 10px 6px; font-size:1.3rem; font-weight:730; letter-spacing:-.7px; min-height:44px }
+.brand svg { color:white; background:linear-gradient(160deg,#3da1ff,var(--blue) 72%); box-shadow:0 3px 8px #007aff24; border-radius:10px; flex:none }
+.brand-detail { font-weight:510 }
+.group-title { margin:30px 14px 6px; color:var(--muted); font-size:.8125rem; font-weight:550 }
+.links { display:grid; gap:4px }
+nav a { min-height:48px; border-radius:14px; padding:6px 12px; font-size:.9375rem; font-weight:510; transition:background-color .18s, color .18s }
+nav a:hover { background:var(--fill) }
+nav a.selected { background:var(--selection); color:var(--accent); font-weight:650 }
+.symbol { display:grid; place-items:center; flex:none; font-size:1.125rem; width:28px; height:28px; border-radius:8px; color:white; background:var(--blue) }
+.apps { background:var(--indigo) }
+.incidents { background:var(--red) }
+.copilot { background:linear-gradient(130deg,var(--indigo),var(--purple)) }
+.hosts { background:var(--teal) }
+.assets { background:var(--slate) }
+.approvals { background:var(--orange) }
+.preferences { display:flex; flex-direction:column; gap:16px; margin-top:auto; padding-top:24px }
+.connection { gap:9px; padding:0 14px 5px; color:var(--muted); font-size:.8125rem }
+.connection::before { content:''; width:8px; height:8px; border-radius:50%; background:var(--muted); flex:none }
+.online::before { background:var(--green); box-shadow:0 0 0 4px var(--success-soft) }
+.offline { color:var(--danger) }
+.offline::before { background:var(--red) }
+.more, .short, .backdrop { display:none }
+main { width:100%; min-width:0; max-width:1600px; margin:0 auto; padding:clamp(24px,2.4vw,40px) max(clamp(20px,3vw,48px),env(safe-area-inset-right)) 48px; outline:none }
+@media (max-width:1023px) {
+  .workspace { grid-template-columns:calc(88px + env(safe-area-inset-left)) minmax(0,1fr) }
+  .brand > span, .full, .group-title { display:none }
+  .short { display:block }
+  .sidebar { padding-inline:calc(8px + env(safe-area-inset-left)) 8px }
+  .brand { margin:18px auto 22px }
+  nav a, .more { justify-content:center; flex-direction:column; gap:3px; font-size:.75rem; padding:7px 3px; color:var(--muted); border-radius:16px }
+  .symbol { color:inherit; background:none; width:1em; height:1em; font-size:1.375rem }
+  .secondary { margin-top:12px; padding-top:12px; border-top:1px solid var(--line) }
+  .connection { flex-direction:column; font-size:.75rem; padding-inline:0; text-align:center }
+}
+@media (max-width:767px) {
+  .workspace { display:block }
+  .sidebar { position:static; flex-direction:row; align-items:center; justify-content:space-between; height:auto; overflow:visible; background:none; border:none; padding:calc(7px + env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) 0 max(18px,env(safe-area-inset-left)) }
+  .brand { margin:0; font-size:1.0625rem; gap:8px }
+  .brand > span { display:inline }
+  .brand svg { width:29px; height:29px; border-radius:8px }
+  .preferences { flex-direction:row-reverse; align-items:center; padding:0; margin:0; gap:14px }
+  .connection { flex-direction:row; padding:0; gap:7px }
+  main { padding:14px max(16px,env(safe-area-inset-right)) var(--dock-space) max(16px,env(safe-area-inset-left)) }
+  nav, .secondary .links { border:1px solid var(--glass-edge); background:var(--glass); box-shadow:var(--floating-shadow); -webkit-backdrop-filter:blur(24px) saturate(155%); backdrop-filter:blur(24px) saturate(155%) }
+  nav { position:fixed; z-index:35; inset:auto max(12px,env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left)); max-width:460px; margin:auto; display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); padding:5px; border-radius:38px }
+  .primary, .primary .links { display:contents }
+  .primary a, .more { display:flex; min-height:54px; width:100%; border-radius:30px; gap:2px; padding:4px 1px; font-weight:580; line-height:1.25 }
+  .more svg { font-size:1.375rem }
+  .more.selected, nav a.selected { color:var(--accent); background:var(--selection) }
+  .secondary { padding:0; border:0; margin:0 }
+  .secondary .links { display:none; position:absolute; right:0; bottom:calc(100% + 10px); padding:8px; width:min(230px,100%); border-radius:24px; background:var(--surface); max-height:calc(100dvh - var(--dock-space) - env(safe-area-inset-top)); overflow:auto }
+  .secondary .links.open { display:grid }
+  .secondary a { flex-direction:row; gap:14px; justify-content:flex-start; font-size:.9375rem; padding:10px 16px; color:var(--ink) }
+  .secondary .short { display:none }
+  .secondary .full { display:block }
+  .backdrop { display:block; position:fixed; inset:0; z-index:34; background:rgb(10 16 26 / .16) }
+}
+@media (max-width:429px) {
+  .brand-detail { display:none }
+  .preferences { gap:10px }
+}
+@media (max-width:364px) {
+  .brand > span { display:none }
+}
+</style>

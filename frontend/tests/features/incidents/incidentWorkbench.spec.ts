@@ -1,14 +1,17 @@
 import { describe, it, expect, vi } from 'vitest';
-import { mount } from '@vue/test-utils';
+import { flushPromises, mount } from '@vue/test-utils';
+import { createMemoryHistory, createRouter } from 'vue-router';
+import { routes } from '../../../src/app/router';
 import { createPinia, setActivePinia } from 'pinia';
 import ElementPlus from 'element-plus';
-import IncidentWorkbenchView from '../src/views/IncidentWorkbenchView.vue';
-import AssetsView from '../src/views/AssetsView.vue';
-import ApprovalsAuditView from '../src/views/ApprovalsAuditView.vue';
-import { pickSafePrefillArtifact } from '../src/views/deployPrefill';
-import { api } from '../src/api/client';
-import { useIncidentStore } from '../src/stores/incidentStore';
-import type { IncidentDetailRead, ReleaseRead } from '../src/types/domain';
+import IncidentWorkbenchView from '../../../src/pages/IncidentWorkbenchPage.vue';
+import AssetsView from '../../../src/pages/AssetsPage.vue';
+import ApprovalsAuditView from '../../../src/pages/ApprovalsAuditPage.vue';
+import { pickSafePrefillArtifact } from '../../../src/features/deployments/deployPrefill';
+import { api } from '../../../src/app/api';
+import { useIncidentStore } from '../../../src/features/incidents/store';
+import type { IncidentDetailRead } from '../../../src/features/incidents/types';
+import type { ReleaseRead } from '../../../src/features/deployments/types';
 
 describe('Frontend 18-point review fixes', () => {
   it('groups 5-agent traces by role, displays live TTL countdown, and submits approve/escalate', async () => {
@@ -205,8 +208,10 @@ describe('Frontend 18-point review fixes', () => {
     expect(assetsWrapper.find('[data-testid="btn-upload-ssh-key"]').exists()).toBe(true);
     expect(assetsWrapper.find('[data-testid="ssh-key-file-input"]').exists()).toBe(true);
 
-    const auditWrapper = mount(ApprovalsAuditView, { global: { plugins: [pinia, ElementPlus] } });
-    await new Promise((r) => setTimeout(r, 10));
+    const router = createRouter({ history: createMemoryHistory(), routes });
+    await router.push('/approvals');
+    const auditWrapper = mount(ApprovalsAuditView, { global: { plugins: [pinia, ElementPlus, router] } });
+    await flushPromises();
     expect(auditWrapper.find('[data-testid="approval-status-filter"]').exists()).toBe(true);
     expect(auditWrapper.text()).toContain('alice-dev');
   });
