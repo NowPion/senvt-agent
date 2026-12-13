@@ -4,7 +4,7 @@ from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import desc, or_, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assets.models import AssetHost, AssetK8sCluster, EnvironmentType
@@ -108,6 +108,9 @@ class IncidentIngestService:
             alertname = alert.labels.get('alertname') or alert.fingerprint or 'Alert'
             dedup_key = f'{target_key}:{alertname}'
 
+            # Serialize the absent-row case too. A row lock alone cannot protect the first delivery.
+            await session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(dedup_key, 0))))
+
             existing = (
                 await session.scalars(
                     select(Incident)
@@ -120,6 +123,8 @@ class IncidentIngestService:
                     )
                     .order_by(desc(Incident.created_at))
                     .limit(1)
+                    .execution_options(populate_existing=True)
+                    .with_for_update()
                 )
             ).one_or_none()
 
@@ -208,7 +213,11 @@ class IncidentIngestService:
         return await required(session, Incident, incident_id)
 
     async def list_incidents(self, session: AsyncSession, limit: int = 50) -> list[Incident]:
-        return list(await session.scalars(select(Incident).order_by(desc(Incident.created_at)).limit(limit)))
+        recent = select(Incident.id).order_by(desc(Incident.created_at)).limit(limit)
+        return list(await session.scalars(
+            select(Incident).where(or_(Incident.state != IncidentState.RESOLVED, Incident.id.in_(recent)))
+            .order_by(desc(Incident.created_at))
+        ))
 
     async def list_traces(self, session: AsyncSession, incident_id: UUID) -> list[AgentRunTrace]:
         return list(

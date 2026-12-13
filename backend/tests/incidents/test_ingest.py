@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from app.incidents.ingest import AlertmanagerWebhookPayload, IncidentIngestService
@@ -42,6 +44,24 @@ async def test_alert_storm_appends_to_active_incident_without_spawning_duplicate
 
     refreshed = await svc.get_incident(db_session, first.incident_id)
     assert refreshed.alert_count == 6
+
+
+async def test_concurrent_deliveries_start_one_diagnosis_and_retain_all_alerts(session_factory):
+    service = IncidentIngestService()
+    payload = AlertmanagerWebhookPayload.model_validate({
+        'alerts': [{'labels': {'alertname': 'Unavailable', 'instance': 'unbound:9000'}}],
+    })
+
+    async def deliver():
+        async with session_factory() as session:
+            return (await service.ingest_alertmanager_payload(session, payload))[0]
+
+    deliveries = await asyncio.gather(*(deliver() for _ in range(5)))
+    assert sum(item.should_trigger_diagnosis for item in deliveries) == 1
+    async with session_factory() as session:
+        incident, = await service.list_incidents(session)
+        assert incident.alert_count == 5
+        assert len(incident.raw_alerts) == 5
 
 
 @pytest.mark.asyncio
