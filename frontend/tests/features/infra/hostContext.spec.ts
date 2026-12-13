@@ -30,7 +30,8 @@ function snapshot(host: HostRead): HostLiveSnapshot {
 async function dashboard(id: string) {
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: [{ path: '/hosts', component: HostDashboardPage }],
+    routes: [{ path: '/hosts', component: HostDashboardPage },
+      ...['/terminal', '/logs', '/monitor'].map(path => ({ path, component: {} }))],
   });
   await router.push({ path: '/hosts', query: { hostId: id } });
   vi.spyOn(api, 'listHosts').mockResolvedValue(hosts);
@@ -60,6 +61,10 @@ describe('主机切换与资产可用性', () => {
       await flushPromises();
       expect(page.text()).toContain('node-alpha');
       expect(page.text()).not.toContain('node-beta');
+      for (const path of ['/terminal', '/logs', '/monitor']) {
+        expect(page.find(`a[href="${path}?hostId=alpha"]`).exists()).toBe(true);
+        expect(page.find(`a[href="${path}?hostId=beta"]`).exists()).toBe(false);
+      }
     } finally {
       page.unmount();
     }

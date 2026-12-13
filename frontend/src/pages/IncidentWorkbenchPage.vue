@@ -26,7 +26,8 @@ function navigate(next: LocationQuery, replace = false) {
     <header class="page-head">
       <div>
         <h1>{{ mode === 'incidents' ? '故障排查' : '运维助手' }}</h1>
-        <p>{{ mode === 'incidents' ? '跟踪告警、研判根因，核对变更与恢复证据。' : '选择目标，巡检主机或继续追问。变更需人工审批。' }}</p>
+        <p v-if="mode === 'incidents'">跟踪告警、研判根因，核对变更与恢复证据。</p>
+        <p v-else>选择目标，巡检主机或继续追问。变更需人工审批。<a class="text-[var(--accent)] hover:underline" href="/automation">编排巡检与复盘</a></p>
       </div>
       <div class="segmented" role="group" aria-label="工作台模式">
         <button class="segmented-btn" :class="{ 'is-active': mode === 'incidents' }" :aria-pressed="mode === 'incidents'"

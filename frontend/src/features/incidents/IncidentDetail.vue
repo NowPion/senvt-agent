@@ -34,6 +34,7 @@ const history = computed(() => props.incident.tickets.filter((ticket) => ticket.
           <time>开始于 {{ localTime(incident.created_at) }}</time>
           <a v-if="incident.host_id" :href="`/hosts?hostId=${encodeURIComponent(incident.host_id)}`">主机 {{ hostName || incident.host_id }}</a>
           <span v-if="incident.cluster_id">集群 {{ clusterName || incident.cluster_id }}</span>
+          <a :href="`/automation?incidentId=${encodeURIComponent(incident.id)}`">AI 故障复盘</a>
           <span v-if="store.loadingDetail">正在同步详情…</span>
         </div>
         <p v-if="incident.user_query && incident.user_query !== incident.title">排障描述：{{ incident.user_query }}</p>

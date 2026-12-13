@@ -15,7 +15,14 @@ const sections = [
     { name: 'incidents', label: '故障排查', short: '排查', to: '/workbench?mode=incidents' },
     { name: 'copilot', label: '运维助手', short: '助手', to: '/workbench?mode=copilot' },
   ] },
-  { title: '资源与审计', links: [
+  { title: '常用工具', links: [
+    { name: 'terminal', label: 'SSH 终端', short: '终端', to: '/terminal' },
+    { name: 'logs', label: '实时日志', short: '日志', to: '/logs' },
+    { name: 'monitor', label: '监控大盘', short: '监控', to: '/monitor' },
+    { name: 'databases', label: '数据库管理', short: '数据库', to: '/databases' },
+    { name: 'schedules', label: '定时任务', short: '定时', to: '/schedules' },
+    { name: 'automation', label: 'AI 自动化', short: '自动化', to: '/automation' },
+    { name: 'inspections', label: '巡检中心', short: '巡检', to: '/inspections' },
     { name: 'hosts', label: '主机与容器', short: '主机', to: '/hosts' },
     { name: 'assets', label: '基础设施', short: '资产', to: '/assets' },
     { name: 'approvals', label: '审批与审计', short: '审批', to: '/approvals' },
@@ -77,11 +84,14 @@ onUnmounted(() => {
           </button>
           <div class="links" :id="index ? 'more-pages' : undefined" :class="{ open: moreOpen }">
             <div class="group-title">{{ section.title }}</div>
-            <RouterLink v-for="item in section.links" :key="item.name" :to="item.to" :aria-label="item.label"
-              :aria-current-value="current === item.name ? 'page' : 'false'" :class="{ selected: current === item.name }" @click="moreOpen = false">
-              <span class="symbol" :class="item.name"><AppIcon :name="item.name" /></span>
-              <span class="full">{{ item.label }}</span><span class="short">{{ item.short }}</span>
-            </RouterLink>
+            <template v-for="item in section.links" :key="item.name">
+              <div v-if="item.name === 'inspections'" class="group-title">资源与审计</div>
+              <RouterLink :to="item.to" :aria-label="item.label" :aria-current-value="current === item.name ? 'page' : 'false'"
+                :class="{ selected: current === item.name }" @click="moreOpen = false">
+                <span class="symbol" :class="`symbol-${item.name}`"><AppIcon :name="item.name" /></span>
+                <span class="full">{{ item.label }}</span><span class="short">{{ item.short }}</span>
+              </RouterLink>
+            </template>
           </div>
         </div>
       </nav>
@@ -111,12 +121,16 @@ nav a { min-height:48px; border-radius:14px; padding:6px 12px; font-size:.9375re
 nav a:hover { background:var(--fill) }
 nav a.selected { background:var(--selection); color:var(--accent); font-weight:650 }
 .symbol { display:grid; place-items:center; flex:none; font-size:1.125rem; width:28px; height:28px; border-radius:8px; color:white; background:var(--blue) }
-.apps { background:var(--indigo) }
-.incidents { background:var(--red) }
-.copilot { background:linear-gradient(130deg,var(--indigo),var(--purple)) }
-.hosts { background:var(--teal) }
-.assets { background:var(--slate) }
-.approvals { background:var(--orange) }
+.symbol-apps, .symbol-databases { background:var(--indigo) }
+.symbol-terminal { background:var(--code-bg) }
+.symbol-logs, .symbol-hosts { background:var(--teal) }
+.symbol-monitor { background:var(--green) }
+.symbol-schedules, .symbol-approvals { background:var(--orange) }
+.symbol-automation { background:var(--purple) }
+.symbol-incidents { background:var(--red) }
+.symbol-copilot { background:linear-gradient(130deg,var(--indigo),var(--purple)) }
+.symbol-inspections { background:var(--success) }
+.symbol-assets { background:var(--slate) }
 .preferences { display:flex; flex-direction:column; gap:16px; margin-top:auto; padding-top:24px }
 .connection { gap:9px; padding:0 14px 5px; color:var(--muted); font-size:.8125rem }
 .connection::before { content:''; width:8px; height:8px; border-radius:50%; background:var(--muted); flex:none }
@@ -153,8 +167,8 @@ main { width:100%; min-width:0; max-width:1600px; margin:0 auto; padding:clamp(2
   .more.selected, nav a.selected { color:var(--accent); background:var(--selection) }
   .secondary { padding:0; border:0; margin:0 }
   .secondary .links { display:none; position:absolute; right:0; bottom:calc(100% + 10px); padding:8px; width:min(230px,100%); border-radius:24px; background:var(--surface); max-height:calc(100dvh - var(--dock-space) - env(safe-area-inset-top)); overflow:auto }
-  .secondary .links.open { display:grid }
-  .secondary a { flex-direction:row; gap:14px; justify-content:flex-start; font-size:.9375rem; padding:10px 16px; color:var(--ink) }
+  .secondary .links.open { display:grid; width:min(380px,100%); grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .secondary a { flex-direction:row; gap:7px; justify-content:flex-start; font-size:.875rem; padding:9px 8px; color:var(--ink) }
   .secondary .short { display:none }
   .secondary .full { display:block }
   .backdrop { display:block; position:fixed; inset:0; z-index:34; background:rgb(10 16 26 / .16) }

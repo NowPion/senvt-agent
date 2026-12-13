@@ -6,6 +6,13 @@ describe('运维人员保存的链接', () => {
   const router = createRouter({ history: createMemoryHistory(), routes });
   it.each([
     ['/apps?appId=orders', 'apps', 'appId', 'orders'],
+    ['/inspections?runId=night', 'inspections', 'runId', 'night'],
+    ['/terminal?hostId=node-a', 'terminal', 'hostId', 'node-a'],
+    ['/schedules?runId=night', 'schedules', 'runId', 'night'],
+    ['/logs?hostId=node-a&container=orders', 'logs', 'container', 'orders'],
+    ['/monitor?hostId=node-a', 'monitor', 'hostId', 'node-a'],
+    ['/databases?connectionId=orders', 'databases', 'connectionId', 'orders'],
+    ['/automation?incidentId=case-a', 'automation', 'incidentId', 'case-a'],
     ['/workbench?mode=incidents&incidentId=case-a', 'workbench', 'incidentId', 'case-a'],
     ['/hosts?hostId=node-a', 'hosts', 'hostId', 'node-a'],
     ['/workbench?mode=copilot&sessionId=conversation', 'workbench', 'sessionId', 'conversation'],

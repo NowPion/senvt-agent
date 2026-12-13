@@ -6,7 +6,10 @@ import OperationsLayout from '../../src/app/layouts/OperationsLayout.vue';
 import { routes } from '../../src/app/router';
 
 it('keeps one current destination when a saved chat and an incident share the workbench path', async () => {
-  const router = createRouter({ history: createMemoryHistory(), routes });
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: routes.map(({ path, name, meta }) => ({ path, name, meta, component: {} })),
+  });
   const originalTitle = document.title;
   await router.push('/workbench?sessionId=previous');
   vi.stubGlobal('fetch', async () => Response.json({ status: 'ok' }));
@@ -18,6 +21,13 @@ it('keeps one current destination when a saved chat and an incident share the wo
     await router.push('/workbench?appId=orders');
     expect(selected()).toEqual(['/workbench?mode=incidents']);
     expect(document.title).toContain('故障排查');
+    await router.push('/monitor?hostId=node-a');
+    expect(selected()).toEqual(['/monitor']);
+    await wrapper.get('button[aria-controls="more-pages"]').trigger('click');
+    await router.push('/terminal?hostId=node-a');
+    expect(wrapper.get('button[aria-controls="more-pages"]').attributes('aria-expanded')).toBe('false');
+    expect(selected()).toEqual(['/terminal']);
+    expect(document.title).toContain('SSH');
     await router.push('/workbench?mode=copilot&appId=orders');
     expect(selected()).toEqual(['/workbench?mode=copilot']);
     expect(document.title).toContain('运维助手');

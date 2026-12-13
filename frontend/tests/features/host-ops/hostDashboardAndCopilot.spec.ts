@@ -20,6 +20,7 @@ describe('V2 Host Dashboard & Interactive AI Copilot', () => {
       history: createMemoryHistory(),
       routes: [
         { path: '/hosts', component: HostDashboardView },
+        ...['/terminal', '/logs', '/monitor'].map(path => ({ path, component: {} })),
         { path: '/workbench', component: { template: '<div />' } },
         { path: '/assets', component: { template: '<div />' } },
       ],

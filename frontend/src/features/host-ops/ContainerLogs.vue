@@ -49,6 +49,7 @@ watch([tail, revision], async ([lines], _, onCleanup) => {
           <el-option v-for="n in [100, 150, 300, 500]" :key="n" :value="n" :label="`最近 ${n} 行`" />
         </el-select>
         <el-button :loading="loading" type="primary" @click="revision++">刷新日志</el-button>
+        <RouterLink class="text-[var(--accent)] font-medium" :to="{ path: '/logs', query: { hostId, container } }">在日志中心跟踪</RouterLink>
       </div>
       <el-alert v-if="errorText" :title="errorText" type="error" :closable="false" />
       <div v-else-if="loading" class="empty-state" role="status">正在读取日志…</div>

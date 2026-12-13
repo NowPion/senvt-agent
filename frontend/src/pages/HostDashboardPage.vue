@@ -8,6 +8,9 @@ import HostMetrics from '../features/host-ops/HostMetrics.vue';
 import ContainerList from '../features/host-ops/ContainerList.vue';
 import HostDiagnostics from '../features/host-ops/HostDiagnostics.vue';
 
+const hostTools = [
+  { path: '/terminal', label: 'SSH 终端' }, { path: '/logs', label: '实时日志' }, { path: '/monitor', label: '监控大盘' },
+];
 const route = useRoute();
 const router = useRouter();
 const hosts = shallowRef<HostRead[]>([]);
@@ -116,6 +119,10 @@ onMounted(loadHosts);
             :label="`${host.name} · ${host.ip}:${host.port} · ${host.env.toUpperCase()}`" />
         </el-select>
         <el-checkbox v-model="automatic" :disabled="!selected">每 15 秒刷新</el-checkbox>
+        <div v-if="selected" class="flex flex-wrap items-center gap-x-4 text-sm font-medium text-[var(--accent)]">
+          <RouterLink v-for="tool in hostTools"
+            :key="tool.path" class="inline-flex min-h-11 items-center hover:underline" :to="{ path: tool.path, query: { hostId: selected.id } }">{{ tool.label }}</RouterLink>
+        </div>
         <div class="flex flex-wrap gap-2">
           <el-button :loading="collecting" :disabled="!selected" @click="refresh">刷新数据</el-button>
           <el-button type="primary" :disabled="!selected" @click="askCopilot('全面巡检这台服务器的负载、内存、磁盘、Docker 容器和业务端口是否健康')">AI 巡检</el-button>
