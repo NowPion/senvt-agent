@@ -13,6 +13,7 @@ from app.approvals.models import ApprovalTicket, TicketStatus
 from app.assets.models import EnvironmentType
 from app.db import required, utcnow
 from app.gateway.policy import PolicyEngine, RemediationActionType, RiskLevel
+from app.incidents.models import AgentRunTrace, Incident, IncidentState
 
 
 class TicketConflictError(RuntimeError):
@@ -95,12 +96,6 @@ class ApprovalService:
     async def get_ticket(self, session: AsyncSession, ticket_id: UUID) -> ApprovalTicket:
         return await required(session, ApprovalTicket, ticket_id)
 
-    async def list_tickets(self, session: AsyncSession, status: TicketStatus | None = None) -> list[ApprovalTicket]:
-        stmt = select(ApprovalTicket).order_by(desc(ApprovalTicket.created_at))
-        if status is not None:
-            stmt = stmt.where(ApprovalTicket.status == status)
-        return list(await session.scalars(stmt))
-
     async def list_for_incident(self, session: AsyncSession, incident_id: UUID) -> list[ApprovalTicket]:
         rows = await session.scalars(
             select(ApprovalTicket)
@@ -108,6 +103,27 @@ class ApprovalService:
             .order_by(ApprovalTicket.created_at.asc())
         )
         return list(rows)
+
+    async def expire_pending(self, session: AsyncSession) -> None:
+        now = utcnow()
+        expired = await session.scalars(
+            update(ApprovalTicket).where(
+                ApprovalTicket.status == TicketStatus.PENDING, ApprovalTicket.expires_at <= now,
+            ).values(status=TicketStatus.EXPIRED, decided_at=now).returning(ApprovalTicket.incident_id)
+        )
+        owners = set(expired)
+        if owners:
+            pending = select(ApprovalTicket.incident_id).where(ApprovalTicket.status == TicketStatus.PENDING)
+            affected = await session.scalars(
+                update(Incident).where(Incident.id.in_(owners), Incident.state == IncidentState.AWAITING_APPROVAL,
+                                       ~Incident.id.in_(pending))
+                .values(state=IncidentState.ESCALATED).returning(Incident.id)
+            )
+            session.add_all(AgentRunTrace(
+                incident_id=key, agent_role='审批中心', tool_name='approval_expired',
+                summary='审批超时，未执行变更，请人工核对服务状态。',
+            ) for key in affected)
+        await session.commit()
 
     async def approve_ticket(
         self,
@@ -133,16 +149,7 @@ class ApprovalService:
         )
         if result.rowcount != 1:
             await required(session, ApprovalTicket, ticket_id)
-            await session.execute(
-                update(ApprovalTicket)
-                .where(
-                    ApprovalTicket.id == ticket_id,
-                    ApprovalTicket.status == TicketStatus.PENDING,
-                    ApprovalTicket.expires_at <= now,
-                )
-                .values(status=TicketStatus.EXPIRED, decided_at=now)
-            )
-            await session.commit()
+            await self.expire_pending(session)
             raise TicketConflictError(f'Ticket {ticket_id} is no longer PENDING or has expired')
 
         await session.commit()
@@ -198,6 +205,7 @@ class ApprovalService:
             .where(
                 ApprovalTicket.id == ticket_id,
                 ApprovalTicket.status == TicketStatus.PENDING,
+                ApprovalTicket.expires_at > now,
             )
             .values(
                 status=TicketStatus.ESCALATED,

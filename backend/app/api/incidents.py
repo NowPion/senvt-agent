@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import AppContainer, get_container, get_session
 from app.approvals.models import TicketStatus
+from app.approvals.queue import TicketSource
 from app.assets.models import EnvironmentType
 from app.gateway.policy import RemediationActionType
 from app.incidents.models import IncidentState, TERMINAL_STATES
@@ -32,6 +33,9 @@ class TraceRead(BaseModel):
 
 class TicketSummaryRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+    source: TicketSource = 'incident'
+    target: str | None = None
+    incident_title: str | None = None
     id: UUID
     incident_id: UUID
     action_type: RemediationActionType

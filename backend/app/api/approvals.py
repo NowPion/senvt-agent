@@ -6,9 +6,13 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.state import ApprovalResumeInput
-from app.api.deps import AppContainer, get_container, get_session
+from app.api.deps import get_container, get_session
+from app.runtime.container import AppContainer
 from app.api.incidents import TicketSummaryRead
 from app.approvals.models import TicketStatus
+from app.deployments.models import Application
+from app.incidents.models import Incident
+from app.approvals.queue import decision_queue, require_incident_owner
 from app.approvals.service import DriftDetectedError, TicketConflictError
 from app.gateway.policy import RiskLevel
 
@@ -48,10 +52,23 @@ class AuditLogRead(BaseModel):
 async def list_approvals(
     status: TicketStatus | None = None,
     session: AsyncSession = Depends(get_session),
-    container: AppContainer = Depends(get_container),
 ):
-    tickets = await container.approval_service.list_tickets(session, status=status)
-    return [TicketSummaryRead.model_validate(t) for t in tickets]
+    rows = await session.execute(
+        decision_queue(status).add_columns(Incident.title, Application.id, Application.name, Application.slug)
+        .outerjoin(Application, Application.id == Incident.app_id)
+    )
+    results = []
+    for ticket, source, current, title, app_id, name, slug in rows:
+        target = f'{name} ({slug})' if app_id and str(app_id) == ticket.action_payload.get('app_id') else None
+        if not target:
+            for field, label in [('app_id', '应用'), ('host_id', '主机'), ('cluster_id', '集群')]:
+                if value := ticket.action_payload.get(field):
+                    target = f'{label} {value}'
+                    break
+        results.append(TicketSummaryRead.model_validate(ticket).model_copy(update={
+            'source': source, 'status': current, 'target': target, 'incident_title': title,
+        }))
+    return results
 
 
 @router.post('/approvals/{ticket_id}/approve')
@@ -62,7 +79,7 @@ async def approve_ticket(
     container: AppContainer = Depends(get_container),
 ):
     try:
-        ticket = await container.approval_service.get_ticket(session, ticket_id)
+        ticket = await require_incident_owner(session, ticket_id)
         token = await container.approval_service.approve_ticket(session, ticket_id, approver=body.approver)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -88,6 +105,7 @@ async def reject_ticket(
     container: AppContainer = Depends(get_container),
 ):
     try:
+        await require_incident_owner(session, ticket_id)
         ticket = await container.approval_service.reject_ticket(
             session,
             ticket_id,
@@ -114,6 +132,7 @@ async def escalate_ticket(
     container: AppContainer = Depends(get_container),
 ):
     try:
+        await require_incident_owner(session, ticket_id)
         ticket = await container.approval_service.escalate_ticket(session, ticket_id, operator=body.operator)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
