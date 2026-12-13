@@ -112,7 +112,7 @@ class CopilotService:
         self.llm_factory = llm_factory
         self.max_tool_calls = max_tool_calls
 
-    def _build_llm(self) -> Any | None:
+    def build_llm(self) -> Any | None:
         if self.llm_factory is not None:
             return self.llm_factory()
         if self.settings is None:
@@ -352,7 +352,7 @@ class CopilotService:
 
         tool_runs: list[ToolRunItem] = []
         reply_text = ''
-        llm = self._build_llm()
+        llm = self.build_llm()
 
         if llm is not None:
             messages: list[Any] = [

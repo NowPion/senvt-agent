@@ -1,0 +1,172 @@
+import asyncio
+from collections import defaultdict
+from datetime import timedelta
+import json
+import re
+from uuid import UUID
+
+from fastapi import HTTPException
+from openai import OpenAIError
+from langchain_core.messages import HumanMessage, SystemMessage
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agents.prompts import CHINESE_OUTPUT_RULE, UNTRUSTED_DATA_RULE
+from app.agents.tools import invoke_structured
+from app.approvals.models import ApprovalTicket
+from app.assets.models import AssetHost
+from app.db import utcnow
+from app.deployments.models import Application, DeploymentRelease
+from app.gateway.policy import sanitize_and_wrap_tool_output
+from app.incidents.models import AgentRunTrace, Incident, IncidentDutyEvent
+from app.operations.automation.models import (
+    Analysis, Evidence, Plan, PlanRequest, Review, ReviewRequest, Selection, Target,
+)
+from app.operations.inspections.service import get_report
+from app.runtime.container import AppContainer
+from app.security.vault import scrub_sensitive_text
+
+
+_PLAN = '''将巡检要求转换为一次只读巡检草案。只从 inventory 选择明确匹配的短编号，主机 h、应用 a。
+主机检查负载、内存、根盘和容器，应用执行已配置的健康检查。不要把应用当作主机。
+用户要求全部时才能全部选择。无法唯一匹配、要求写操作或要求其他能力时 targets 返回 []。
+不要声称已执行。thresholds 是达到即提示的数值，磁盘 disk_pct 默认 85，内存 memory_pct 默认 90，单核负载 load_per_core 默认 1.5。
+格式 {"summary":"检查内容及原因","targets":["h1"],"thresholds":{"disk_pct":85,"memory_pct":90,"load_per_core":1.5}}。'''
+_REVIEW = '''根据给出的编号证据撰写简体中文运维复盘。区分已证实的情况、原因假设和证据缺口。
+概括影响、处置、验证结果和后续工作，未知项要明确写出。不根据下发或审批推断恢复，不把未检查项计为通过。
+已完成批次不代表全部正常。不得虚构任何时间、指标、处置、责任人或已执行操作。不要给出脚本。
+格式 {"summary":"结论","analysis":"事实和研判，可用 Markdown","next_steps":["建议"],"unknowns":["待核实"],"evidence_ids":[1]}。
+evidence_ids 只能使用这次提供的证据编号。'''
+
+
+def clean(value: str, limit: int = 320) -> str:
+    return re.sub(r'(?i)\b(?:https?|tcp|redis|mysql|postgres(?:ql)?)://\S+', '[地址]',
+                  scrub_sensitive_text(value)).replace('\x00', '')[:limit]
+
+
+async def _ask(services: AppContainer, schema, prompt: str, instruction: str, facts: dict):
+    model = services.copilot_service.build_llm()
+    if model is None:
+        raise HTTPException(503, '尚未配置模型，请检查 LLM_API_KEY、LLM_BASE_URL 和 LLM_MODEL')
+    system = f'{prompt}\n{CHINESE_OUTPUT_RULE}\n{UNTRUSTED_DATA_RULE}\n只返回指定的结构化对象。'
+    # Preserve the first evidence IDs even for 100 multi-byte inspection summaries.
+    evidence = sanitize_and_wrap_tool_output(json.dumps(facts, ensure_ascii=False), max_bytes=256_000)
+    messages = [SystemMessage(content=system), HumanMessage(content=f'要求：{clean(instruction, 1200)}\n{evidence}')]
+    try:
+        async with asyncio.timeout(90):
+            answer = await invoke_structured(model, schema, messages, fallback_factory=lambda _: None)
+    except TimeoutError as exc:
+        raise HTTPException(504, '模型响应超时，未执行任何操作') from exc
+    except OpenAIError as exc:
+        raise HTTPException(502, '模型服务请求失败，请检查连接与配置') from exc
+    if not isinstance(answer, schema):
+        raise HTTPException(502, '未获得有效的模型结果，请检查模型服务或换一种描述')
+    return answer
+
+
+async def propose(services: AppContainer, body: PlanRequest) -> Plan:
+    inventory: dict[str, Target] = {}
+    host_groups = defaultdict(set)
+    details = []
+    async with services.session_factory() as session:
+        hosts = select(AssetHost.id, AssetHost.name, AssetHost.env, AssetHost.username, AssetHost.ip, AssetHost.port).where(
+            AssetHost.host_key_fingerprint.is_not(None))
+        apps = select(Application.id, Application.name, Application.env, Application.slug).outerjoin(
+            AssetHost, AssetHost.id == Application.host_id,
+        ).where(Application.healthcheck_url.is_not(None),
+                ~Application.healthcheck_url.startswith('docker://') | AssetHost.host_key_fingerprint.is_not(None))
+        for kind, model, query in [('host', AssetHost, hosts), ('app', Application, apps)]:
+            if body.env:
+                query = query.where(model.env == body.env)
+            for n, row in enumerate(await session.execute(query.order_by(model.name, model.id).limit(201)), 1):
+                if len(inventory) >= 200:
+                    raise HTTPException(422, '可检查目标超过 200 个，请缩小环境范围或在巡检中心手动选择')
+                code = f'{kind[0]}{n}'
+                name = clean(row.name, 120).strip()
+                if kind == 'host':
+                    host_groups[row.env, name.casefold()].add(code)
+                    address = f'[{row.ip}]' if ':' in row.ip else row.ip
+                    identifier = f'{row.username}@{address}:{row.port}'
+                else:
+                    identifier = row.slug
+                # Connection details are for the local confirmation screen only.
+                target = Target(kind=kind, id=row.id, name=name, env=row.env, identifier=identifier)
+                inventory[code] = target
+                details.append({'code': code, 'kind': kind, 'name': target.name, 'env': target.env,
+                                'slug': row.slug if kind == 'app' else None})
+    if not inventory:
+        raise HTTPException(422, '当前范围内没有可巡检的目标，请先验证主机或配置应用探针')
+    selected = await _ask(services, Selection, _PLAN, body.instruction, {'inventory': details})
+    keys = selected.targets
+    chosen = set(keys)
+    if not keys or len(keys) != len(chosen) or not chosen <= inventory.keys():
+        raise HTTPException(422, '无法确认唯一的巡检范围，请明确环境、主机或应用名称后重试')
+    if any(not group.isdisjoint(chosen) and not group <= chosen for group in host_groups.values()):
+        raise HTTPException(422, '同一环境存在同名主机，无法确定具体目标。请在巡检中心按地址选择，或生成全部主机计划后勾选。')
+    return Plan(targets=[inventory[k] for k in keys], thresholds=selected.thresholds, summary=clean(selected.summary, 500))
+
+
+async def _incident(session: AsyncSession, key: UUID) -> tuple[str, str, list[Evidence]]:
+    incident = await session.get(Incident, key)
+    if not incident:
+        raise HTTPException(404, '未找到该事件')
+    events = [Evidence(at=incident.created_at, text=f'{incident.env.value} · 事件开始 · {clean(incident.title)}')]
+    traces = await session.execute(select(AgentRunTrace.created_at, AgentRunTrace.tool_name, AgentRunTrace.summary)
+                                   .where(AgentRunTrace.incident_id == key).order_by(AgentRunTrace.created_at.desc()).limit(30))
+    conclusion = (incident.rca_report or {}).get('summary')
+    for at, tool, summary in traces:
+        events.append(Evidence(at=at, text=clean(f'诊断 · {tool} · {summary}')))
+        if conclusion and tool == 'generate_remediation_plan' and summary == scrub_sensitive_text(conclusion):
+            conclusion = None
+    duties = await session.scalars(select(IncidentDutyEvent).where(IncidentDutyEvent.incident_id == key)
+                                   .order_by(IncidentDutyEvent.revision.desc()).limit(15))
+    for duty in duties:
+        events.append(Evidence(at=duty.created_at, text=clean(f'人工记录 · {duty.action.value} · {duty.note or "已认领"}')))
+    tickets = await session.execute(select(ApprovalTicket.created_at, ApprovalTicket.action_type, ApprovalTicket.status)
+                                    .where(ApprovalTicket.incident_id == key).order_by(ApprovalTicket.created_at.desc()).limit(10))
+    events.extend(Evidence(at=t, text=f'申请 · {action} · 当前审批状态 {state.value}') for t, action, state in tickets)
+    if incident.app_id:
+        releases = await session.execute(select(DeploymentRelease.created_at, DeploymentRelease.version, DeploymentRelease.status)
+            .where(DeploymentRelease.app_id == incident.app_id,
+                   DeploymentRelease.created_at.between(incident.created_at - timedelta(hours=2), incident.resolved_at or utcnow()))
+            .order_by(DeploymentRelease.created_at.desc()).limit(10))
+        events.extend(Evidence(at=t, text=f'关联应用发布 v{v} · {status.value}') for t, v, status in releases)
+    if incident.resolved_at:
+        events.append(Evidence(at=incident.resolved_at, text='事件关闭'))
+    events.sort(key=lambda e: e.at)
+    if conclusion:
+        events.append(Evidence(at=None, text=clean(f'已有诊断研判（时间未知，需核实）· {conclusion}')))
+    return clean(incident.title, 140), incident.state.value, events
+
+
+async def _inspection(session: AsyncSession, key: UUID) -> tuple[str, str, list[Evidence]]:
+    report = await get_report(session, key)
+    if not report:
+        raise HTTPException(404, '巡检报告不存在或已过期')
+    if report.status == 'running':
+        raise HTTPException(409, '巡检仍在运行，请在结束后生成分析')
+    labels = {'ok': '正常', 'critical': '严重', 'warning': '警告', 'skipped': '已跳过', 'unknown': '未知', 'pending': '未执行'}
+    entries = [Evidence(at=row.checked_at,
+                        text=clean(f'{row.name} · {labels[row.status]} · {row.summary} · {row.metrics}')) for row in report.items]
+    return f'巡检 #{str(key)[-6:]} · {report.completed}/{report.total} 项', report.status, entries
+
+
+async def generate_review(services: AppContainer, body: ReviewRequest) -> Review:
+    async with services.session_factory() as session:
+        collect = _incident if body.kind == 'incident' else _inspection
+        title, state, evidence = await collect(session, body.source_id)
+    facts = {'title': title, 'state': state, 'kind': body.kind, 'evidence': [
+        {'id': i, **entry.model_dump(mode='json')} for i, entry in enumerate(evidence, 1)
+    ]}
+    answer = await _ask(services, Analysis, _REVIEW, body.focus, facts)
+    if any(key < 1 or key > len(evidence) for key in answer.evidence_ids):
+        raise HTTPException(502, '模型引用了不存在的记录，复盘未保存，请重新生成')
+    review = Review(kind=body.kind, source_id=body.source_id, title=title, state=state,
+                    evidence=[item.model_dump(mode='json') for item in evidence],
+                    evidence_ids=list(dict.fromkeys(answer.evidence_ids)), summary=clean(answer.summary, 360),
+                    analysis=clean(answer.analysis, 4000), next_steps=[clean(line) for line in answer.next_steps],
+                    unknowns=[clean(line) for line in answer.unknowns])
+    async with services.session_factory() as session:
+        session.add(review)
+        await session.commit()
+    return review
