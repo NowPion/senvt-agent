@@ -1,0 +1,95 @@
+import re
+from datetime import UTC, datetime
+from time import monotonic
+
+from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
+from redis.exceptions import ResponseError
+
+from .models import CatalogItem, DatabaseConnection, Probe, Session, SlowQuery, Snapshot, version
+
+
+_INFO = {
+    'uptime_in_seconds': 'uptime_sec', 'connected_clients': 'connections', 'blocked_clients': 'blocked',
+    'maxclients': 'max_connections', 'used_memory': 'memory_bytes', 'used_memory_peak': 'peak_bytes',
+    'instantaneous_ops_per_sec': 'ops_sec', 'keyspace_hits': 'cache_hits', 'keyspace_misses': 'cache_misses',
+    'evicted_keys': 'evictions', 'expired_keys': 'expired',
+}
+_COMMANDS = frozenset('GET SET DEL UNLINK EXISTS MGET MSET GETSET GETDEL GETEX INCR INCRBY DECR DECRBY '
+                      'EXPIRE TTL PTTL SETEX SETNX PSETEX APPEND GETRANGE SETRANGE STRLEN INCRBYFLOAT '
+                      'HGET HSET HMGET HMSET HGETALL HDEL HINCRBY HKEYS HLEN HSCAN HVALS HEXISTS '
+                      'LPUSH RPUSH LPOP RPOP BLPOP BRPOP LLEN LRANGE LTRIM LREM LINDEX LMOVE '
+                      'SADD SREM SCARD SMEMBERS SISMEMBER SSCAN SINTER SUNION SDIFF SPOP '
+                      'ZADD ZCARD ZCOUNT ZRANGE ZREVRANGE ZRANGEBYSCORE ZREM ZSCAN ZSCORE ZRANK '
+                      'XADD XREAD XREADGROUP XACK XRANGE XLEN XPENDING EVAL EVALSHA EVAL_RO EVALSHA_RO '
+                      'FCALL FCALL_RO SCRIPT KEYS SCAN TYPE SORT DUMP RESTORE RENAME MIGRATE COPY '
+                      'PUBLISH SUBSCRIBE PSUBSCRIBE MULTI EXEC WATCH UNWATCH FLUSHDB FLUSHALL '
+                      'INFO CLIENT PING COMMAND SELECT AUTH SLOWLOG CONFIG DBSIZE SAVE BGSAVE '
+                      'JSON.GET JSON.SET FT.SEARCH FT.AGGREGATE'.split())
+
+
+def command_name(value: bytes | str) -> str:
+    if isinstance(value, bytes):
+        value = value[:32].decode('ascii', errors='replace')
+    verb = value.partition(' ')[0].upper()
+    return verb if verb in _COMMANDS else '其他'
+
+
+def slow_entry(item) -> SlowQuery:
+    duration = item['duration'] / 1000
+    return SlowQuery(operation=command_name(item['command']), fingerprint=str(item['id']), calls=1,
+                     started_at=datetime.fromtimestamp(item['start_time'], UTC),
+                     average_ms=duration, maximum_ms=duration, total_ms=duration)
+
+
+def populate_info(report: Snapshot, info: dict):
+    report.version = version(info.get('redis_version', ''))
+    report.metrics.update({key: int(info[source]) for source, key in _INFO.items() if source in info})
+    for name, data in info.items():
+        if re.fullmatch(r'db[0-9]+', name) and isinstance(data, dict):
+            report.objects.append(CatalogItem(name=name, count=data['keys'], expires=data.get('expires'),
+                                              avg_ttl_ms=data.get('avg_ttl')))
+            if len(report.objects) == 100:
+                break
+
+
+async def inspect(profile: DatabaseConnection, password: str, *, full: bool) -> Probe:
+    client = Redis(host=profile.host, port=profile.port, username=profile.username or None, password=password or None,
+                   db=int(profile.database), socket_connect_timeout=4, socket_timeout=3, max_connections=1,
+                   ssl=profile.tls, ssl_check_hostname=profile.tls, ssl_cert_reqs='required',
+                   protocol=2, decode_responses=False, retry=Retry(NoBackoff(), 0))
+    try:
+        start = monotonic()
+        await client.ping()
+        latency = round((monotonic() - start) * 1000, 2)
+        if not full:
+            return Probe(latency_ms=latency)
+        report = Snapshot(latency_ms=latency)
+        try:
+            populate_info(report, await client.info())
+        except ResponseError:
+            report.warnings.append('无法读取版本、运行状态和键空间，请检查 INFO 权限。')
+        # CLIENT LIST has no LIMIT option. Do not request unbounded lists on busy instances.
+        if report.metrics.get('connections', 2001) > 2000:
+            report.warnings.append('连接超过 2,000 或数量未知，已跳过 CLIENT LIST。')
+        else:
+            try:
+                clients = await client.client_list()
+                clients.sort(key=lambda row: int(row['idle']))
+                for row in clients[:50]:
+                    report.sessions.append(Session(
+                        id=int(row['id']), database=f"db{int(row['db'])}",
+                        state='阻塞' if 'b' in row['flags'] else '已连接',
+                        operation=command_name(row['cmd']), elapsed_ms=int(row['idle']) * 1000,
+                    ))
+            except ResponseError:
+                report.warnings.append('无法读取客户端连接，请检查 CLIENT LIST 权限。')
+        try:
+            entries = await client.slowlog_get(50)
+            report.slow_queries = [slow_entry(item) for item in entries]
+        except ResponseError:
+            report.warnings.append('无法读取慢日志，请检查 SLOWLOG GET 权限。')
+        return report
+    finally:
+        await client.aclose()

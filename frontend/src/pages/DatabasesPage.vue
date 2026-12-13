@@ -1,0 +1,222 @@
+<script setup lang="ts">
+import { computed, ref, shallowRef, onBeforeUnmount, onMounted, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { api } from '../app/api';
+import { engines, type DatabaseProfile, type DatabaseSnapshot } from '../features/databases/api';
+import DatabaseEditor from '../features/databases/DatabaseEditor.vue';
+import DatabaseReport from '../features/databases/DatabaseReport.vue';
+
+const route = useRoute();
+const router = useRouter();
+const profiles = ref<DatabaseProfile[]>([]);
+const selected = ref('');
+const active = computed(() => profiles.value.find((row) => row.id === selected.value));
+const filter = ref('');
+const visible = computed(() => {
+  const needle = filter.value.trim().toLowerCase();
+  return profiles.value.filter((row) => [row.name, row.host, row.engine, row.database, row.username]
+    .some((field) => field.toLowerCase().includes(needle)));
+});
+const mode = ref<'new' | 'edit' | 'delete' | 'view'>('view');
+const loading = ref(true);
+const loadError = ref('');
+const saving = ref(false);
+const pending = ref<'test' | 'status' | ''>('');
+const message = ref('');
+const error = ref('');
+const snapshot = shallowRef<DatabaseSnapshot>();
+let request: AbortController | undefined;
+let disposed = false;
+
+function reset() {
+  request?.abort();
+  request = undefined;
+  pending.value = '';
+  message.value = '';
+  error.value = '';
+  snapshot.value = undefined;
+}
+function select(id: string) {
+  if (saving.value || (mode.value === 'view' && id === selected.value)) return;
+  reset();
+  selected.value = id;
+  mode.value = 'view';
+  if (route.query.connectionId !== (id || undefined)) {
+    void router.replace({ query: { ...route.query, connectionId: id || undefined }, hash: route.hash });
+  }
+}
+function applyRoute() {
+  const target = route.query.connectionId;
+  if (target === undefined) {
+    select(profiles.value[0]?.id ?? '');
+    return;
+  }
+  if (target === selected.value && active.value) return;
+  reset();
+  selected.value = typeof target === 'string' ? target : '';
+  mode.value = 'view';
+  filter.value = '';
+}
+watch(() => route.query.connectionId, () => {
+  if (!loading.value) {
+    saving.value = false;
+    applyRoute();
+  }
+});
+function start(action: 'new' | 'edit' | 'delete') {
+  reset();
+  mode.value = action;
+}
+async function load() {
+  loading.value = true;
+  loadError.value = '';
+  try {
+    profiles.value = await api.listDatabases();
+    if (!disposed) applyRoute();
+  } catch (cause) {
+    loadError.value = cause instanceof Error ? cause.message : '无法读取已保存的连接';
+  } finally {
+    loading.value = false;
+  }
+}
+function saved(row: DatabaseProfile) {
+  const index = profiles.value.findIndex((item) => item.id === row.id);
+  if (index < 0) profiles.value.push(row);
+  else profiles.value[index] = row;
+  saving.value = false;
+  filter.value = '';
+  select(row.id);
+  message.value = '连接已保存';
+}
+async function remove() {
+  if (!active.value || saving.value) return;
+  const id = active.value.id;
+  saving.value = true;
+  error.value = '';
+  try {
+    await api.deleteDatabase(id);
+    profiles.value = profiles.value.filter((item) => item.id !== id);
+    if (disposed || selected.value !== id) return;
+    saving.value = false;
+    select(visible.value[0]?.id ?? profiles.value[0]?.id ?? '');
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '删除连接失败';
+  } finally {
+    saving.value = false;
+  }
+}
+async function inspect(action: 'test' | 'status') {
+  if (!active.value || pending.value) return;
+  const id = active.value.id;
+  const controller = new AbortController();
+  request = controller;
+  pending.value = action;
+  message.value = error.value = '';
+  try {
+    if (action === 'test') {
+      const result = await api.testDatabase(id, controller.signal);
+      if (!controller.signal.aborted) message.value = `连接成功，用时 ${result.latency_ms} ms`;
+    } else {
+      const result = await api.databaseStatus(id, controller.signal);
+      if (!controller.signal.aborted) snapshot.value = result;
+    }
+  } catch (cause) {
+    if (!controller.signal.aborted) {
+      error.value = cause instanceof Error ? cause.message : '连接失败，请检查网络和账号权限';
+      if (snapshot.value) error.value += '。下方保留上次采集的结果。';
+    }
+  } finally {
+    if (!controller.signal.aborted) pending.value = '';
+  }
+}
+onMounted(load);
+onBeforeUnmount(() => {
+  disposed = true;
+  request?.abort();
+});
+</script>
+
+<template>
+  <div>
+    <header class="page-head">
+      <div><h1>数据库管理</h1><p>按需查看 MySQL、PostgreSQL 和 Redis 的运行状态与慢查询。</p></div>
+      <el-button type="primary" :disabled="loading || !!loadError || mode !== 'view'" @click="start('new')">新建连接</el-button>
+    </header>
+    <p v-if="loading" class="panel empty-state" role="status">正在读取连接列表…</p>
+    <section v-else-if="loadError" class="panel empty-state" role="alert">
+      <p class="mb-3">{{ loadError }}</p><el-button @click="load">重试</el-button>
+    </section>
+    <div v-else class="workspace">
+      <aside class="panel inventory" aria-label="数据库连接">
+        <div class="p-4"><h2 class="font-semibold mb-3">已存连接 · {{ profiles.length }}</h2>
+          <el-input v-model="filter" type="search" clearable aria-label="筛选连接" placeholder="名称、地址或类型" />
+        </div>
+        <div v-if="visible.length" class="connections">
+          <button v-for="row in visible" :key="row.id" type="button" :aria-pressed="selected === row.id && mode !== 'new'"
+            :aria-label="`选择${row.name}`" :disabled="mode !== 'view'" @click="select(row.id)">
+            <strong>{{ row.name }}</strong><span>{{ engines[row.engine] }}</span>
+            <small>{{ row.host }}:{{ row.port }}{{ row.database ? ` / ${row.database}` : '' }}</small>
+          </button>
+        </div>
+        <p v-else class="empty-state">{{ profiles.length ? '没有匹配的连接' : '还没有保存连接' }}</p>
+      </aside>
+      <DatabaseEditor v-if="mode === 'edit' || mode === 'new'" :key="mode" :profile="mode === 'edit' ? active : undefined"
+        @busy="saving = $event" @saved="saved" @cancel="mode = 'view'" />
+      <section v-else-if="!active && route.query.connectionId !== undefined" class="panel empty-state" role="alert">
+        <h2 class="font-semibold mb-2">链接中的连接无效或已删除</h2>
+        <p>请选择已保存的连接，或新建连接。</p>
+      </section>
+      <section v-else-if="!active" class="panel empty-state">
+        <h2 class="font-semibold mb-2">添加第一个只读连接</h2>
+        <p>点击“新建连接”，填写主机、端口和只读账号。密码由本机密钥加密保存。</p>
+        <p>仅在测试连接或刷新状态时访问实例。</p>
+      </section>
+      <section v-else-if="mode === 'delete'" class="panel p-5 space-y-3 break-all">
+        <h2 class="font-semibold">删除连接“{{ active.name }}”？</h2>
+        <p class="muted">将从本机移除连接配置和加密密码。远端数据库和数据不受影响。</p>
+        <p v-if="error" role="alert" class="error">{{ error }}</p>
+        <div class="flex gap-2 flex-wrap">
+          <el-button :disabled="saving" @click="select(active.id)">取消</el-button>
+          <el-button type="danger" :loading="saving" @click="remove">确认删除</el-button>
+        </div>
+      </section>
+      <section v-else class="panel">
+        <header class="panel-head">
+          <h2>{{ active.name }}</h2>
+          <div class="flex gap-2">
+            <el-button text @click="start('edit')">编辑</el-button>
+            <el-button text type="danger" @click="start('delete')">删除</el-button>
+          </div>
+        </header>
+        <div class="p-4 space-y-3">
+          <div class="details">
+            <p class="break-all">{{ engines[active.engine] }} · {{ active.host }}:{{ active.port }}{{ active.database ? ` / ${active.database}` : '' }}</p>
+            <p class="muted text-sm break-all">{{ active.username || '默认账号' }} · {{ active.has_password ? '密码已加密' : '未保存密码' }} · {{ active.tls ? 'TLS 证书校验' : '未启用 TLS' }}</p>
+          </div>
+          <div class="flex gap-2 flex-wrap">
+            <el-button :loading="pending === 'test'" :disabled="!!pending" @click="inspect('test')">测试连接</el-button>
+            <el-button type="primary" :loading="pending === 'status'" :disabled="!!pending" @click="inspect('status')">刷新状态</el-button>
+          </div>
+          <p v-if="pending || message" class="feedback" role="status">{{ pending ? '正在连接数据库…' : message }}</p>
+          <p v-if="error" role="alert" class="error">{{ error }}</p>
+          <p v-if="!snapshot && !pending" class="muted text-sm">点击“刷新状态”读取一次运行指标、{{ active.engine === 'redis' ? '键空间' : '库表容量' }}、活动连接和慢查询。完成后自动断开。</p>
+        </div>
+        <DatabaseReport v-if="snapshot" :report="snapshot" :engine="active.engine" />
+      </section>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.workspace { display:grid; grid-template-columns:minmax(0,1fr); align-items:start; gap:16px }
+.inventory { min-width:0 }
+.connections { display:grid; padding:0 10px 10px; max-height:240px; overflow:auto; gap:4px }
+.connections button { border-radius:var(--control-radius); display:grid; align-items:center; gap:4px 8px; grid-template-columns:minmax(0,1fr) auto; text-align:left; padding:12px; overflow-wrap:anywhere }
+.connections button:hover { background:var(--soft) }
+.connections button[aria-pressed=true] { background:var(--selection); color:var(--accent) }
+.connections small { grid-column:1/-1; color:var(--muted); font-size:.8125rem }
+.connections span { font-size:.75rem; font-weight:550 }
+.error { color:var(--danger); font-size:.875rem }
+.feedback { color:var(--success); font-size:.875rem }
+@media(min-width:1024px) { .workspace { grid-template-columns:minmax(224px,26%) minmax(0,1fr) } .connections { max-height:62vh } }
+</style>
