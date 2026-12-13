@@ -1,0 +1,175 @@
+from dataclasses import dataclass
+import json
+from typing import Any
+from uuid import UUID
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.tools import BaseTool
+
+from app.agents.prompts import (
+    HOST_SPECIALIST_PROMPT,
+    K8S_SPECIALIST_PROMPT,
+    PROMETHEUS_SPECIALIST_PROMPT,
+    REMEDIATION_PLANNER_PROMPT,
+    TRIAGE_PROMPT,
+)
+from app.agents.state import RCAReport, RemediationProposal, SpecialistEvidence, TriageDecision
+from app.agents.tools import ROLE_LABELS, datasource_for_state, execute_bounded_tool_loop, invoke_structured
+from app.gateway.host_tools import HostReadonlyToolset
+from app.gateway.mcp_clients import OpenSourceMCPRegistry
+
+
+@dataclass
+class ModelBackend:
+    llm: Any
+    session_factory: Any
+    mcp_registry: OpenSourceMCPRegistry | None
+    host_toolset: HostReadonlyToolset | None
+    max_tool_calls: int
+
+    async def _available_specialists(self, state: dict[str, Any]) -> list[str]:
+        available = []
+        if state.get('host_id'):
+            available.append('host')
+        if state.get('cluster_id'):
+            available.append('k8s')
+        if self.session_factory is not None:
+            async with self.session_factory() as session:
+                if await datasource_for_state(session, state) is not None:
+                    available.append('prometheus')
+        return available
+
+    async def triage(self, state: dict[str, Any]) -> TriageDecision:
+        available = await self._available_specialists(state)
+        round_count = int(state.get('round_count', 0))
+        evidences = state.get('evidences', [])
+
+        # Fast convergence: once all configured specialists have already returned evidence, skip extra Triage LLM round
+        if round_count >= 1 and available and len(evidences) >= len(available):
+            return TriageDecision(
+                need_more_evidence=False,
+                dispatch_specialists=[],
+                hypotheses=state.get('hypotheses', []),
+                rationale=f'已收到全部已配置专家（{", ".join(available)}）的巡检结果，快速进入根因汇总与预案生成。',
+            )
+
+        def _fallback_triage(raw_text: str) -> TriageDecision:
+            if round_count == 0 and available:
+                return TriageDecision(
+                    need_more_evidence=True,
+                    dispatch_specialists=available,  # type: ignore[arg-type]
+                    hypotheses=[f'针对「{state.get("title", "")}」执行只读巡检取证'],
+                    rationale=raw_text[:300] or f'首轮自动派发已配置资产对应的只读专家：{", ".join(available)}。',
+                )
+            return TriageDecision(
+                need_more_evidence=False,
+                dispatch_specialists=[],
+                hypotheses=state.get('hypotheses', []),
+                rationale=raw_text[:300] or '已完成只读取证，转入根因汇总与修复规划阶段。',
+            )
+
+        decision = await invoke_structured(
+            self.llm,
+            TriageDecision,
+            [
+                SystemMessage(content=TRIAGE_PROMPT),
+                HumanMessage(content=json.dumps({
+                    'title': state.get('title'),
+                    'round_count': round_count,
+                    'available_specialists': available,
+                    'recent_deploy_diffs': state.get('recent_deploy_diffs', []),
+                    'evidences': evidences,
+                }, ensure_ascii=False)),
+            ],
+            fallback_factory=_fallback_triage,
+        )
+
+
+        scoped = [role for role in decision.dispatch_specialists if role in available]
+        if round_count == 0 and not evidences and available:
+            decision.need_more_evidence = True
+            decision.dispatch_specialists = scoped or available
+        else:
+            decision.dispatch_specialists = scoped
+            if not scoped:
+                decision.need_more_evidence = False
+        return decision
+
+    async def specialist(self, role: str, state: dict[str, Any]) -> SpecialistEvidence:
+        prompts = {
+            'prometheus': PROMETHEUS_SPECIALIST_PROMPT,
+            'k8s': K8S_SPECIALIST_PROMPT,
+            'host': HOST_SPECIALIST_PROMPT,
+        }
+
+        async def inspect(tools: list[BaseTool]) -> SpecialistEvidence:
+            return await execute_bounded_tool_loop(
+                llm=self.llm,
+                system_prompt=prompts[role],
+                user_payload={
+                    'title': state.get('title'),
+                    'hypotheses': state.get('hypotheses', []),
+                    'alert_context': state.get('alert_context', {}),
+                },
+                tools=tools,
+                max_tool_calls=self.max_tool_calls,
+                role_label=ROLE_LABELS[role],
+            )
+
+        if self.session_factory is not None:
+            async with self.session_factory() as session:
+                if role == 'k8s' and state.get('cluster_id') and self.mcp_registry is not None:
+                    async with self.mcp_registry.k8s_readonly_tools(session, UUID(state['cluster_id'])) as tools:
+                        return await inspect(tools)
+                if role == 'host' and state.get('host_id') and self.host_toolset is not None:
+                    return await inspect(self.host_toolset.build_tools(session, UUID(state['host_id'])))
+                if role == 'prometheus' and self.mcp_registry is not None:
+                    ds = await datasource_for_state(session, state)
+                    if ds:
+                        return await inspect(await self.mcp_registry.get_prometheus_readonly_tools(session, ds.id))
+        return await inspect([])
+
+    async def planner(self, state: dict[str, Any]) -> RemediationProposal:
+        evidence_lines = [e['summary'] for e in state.get('evidences', []) if e.get('summary') and e.get('findings')]
+        if not evidence_lines and not state.get('recent_deploy_diffs'):
+            return RemediationProposal(
+                rca=RCAReport(
+                    summary='缺少可核实的巡检结果和近期发布记录。',
+                    root_cause='无法确认根因，请检查关联资产、监控数据源和巡检权限。',
+                    confidence=0.0,
+                ),
+                requires_mutation=False,
+            )
+
+        def _fallback_planner(raw_text: str) -> RemediationProposal:
+            summary = raw_text[:400] or f'已完成对「{state.get("title", "")}」的多 Agent 只读排查。'
+            return RemediationProposal(
+                rca=RCAReport(
+                    summary=summary,
+                    root_cause='模型未返回结构化变更动作，当前保留只读诊断结论，建议结合上方专家证据人工复核。',
+                    confidence=0.0,
+                    key_evidence=evidence_lines[:6],
+                    caused_by_recent_deploy=False,
+                ),
+                requires_mutation=False,
+                action=None,
+            )
+
+        return await invoke_structured(
+            self.llm,
+            RemediationProposal,
+            [
+                SystemMessage(content=REMEDIATION_PLANNER_PROMPT),
+                HumanMessage(content=json.dumps({
+                    'title': state.get('title'),
+                    'app_id': state.get('app_id'),
+                    'active_version': state.get('active_version'),
+                    'host_id': state.get('host_id'),
+                    'cluster_id': state.get('cluster_id'),
+                    'recent_deploy_diffs': state.get('recent_deploy_diffs', []),
+                    'evidences': state.get('evidences', []),
+                    'rejection_guidance': state.get('rejection_guidance'),
+                }, ensure_ascii=False)),
+            ],
+            fallback_factory=_fallback_planner,
+        )

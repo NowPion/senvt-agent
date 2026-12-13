@@ -1,7 +1,10 @@
+from uuid import uuid4
+
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
-from app.agents.graph import AgentBackends, DiagnosisRunner
+from app.agents.backends import AgentBackends, build_default_backends
+from app.agents.graph import DiagnosisRunner
 from app.agents.state import (
     ApprovalResumeInput,
     RCAReport,
@@ -9,11 +12,15 @@ from app.agents.state import (
     SpecialistEvidence,
     TriageDecision,
 )
+from app.agents.tools import execute_bounded_tool_loop, resolve_incident_datasource
 from app.approvals.service import ApprovalService, StructuredActionPayload
+from app.deployments.models import ApplicationHealth
+from app.deployments.schemas import ReleaseCreate
 from app.gateway.executor import ControlledExecutor
 from app.gateway.policy import RemediationActionType
 from app.incidents.ingest import AlertmanagerWebhookPayload, IncidentIngestService
 from app.incidents.models import IncidentState
+from app.incidents.prober import HealthProberService
 
 
 @pytest.mark.asyncio
@@ -42,6 +49,11 @@ async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verif
 
     approval_svc = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
     scaled_calls: list[dict] = []
+    live_traces = []
+
+    async def record_event(_incident_id, event):
+        if event['event'] == 'trace':
+            live_traces.append(event['data'])
 
     async def fake_k8s_scale(_session, action: StructuredActionPayload) -> str:
         scaled_calls.append(action.params)
@@ -76,7 +88,9 @@ async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verif
             tool_name=f'{role}_readonly_probe',
             summary=f'{role} confirmed OOM spike right after v2',
             findings=[f'{role}: memory saturation 100%'],
+            output_preview=f'{role}: OOMKilled',
             duration_ms=42,
+            tokens_used=135,
         )
 
     async def planner_fn(state: dict) -> RemediationProposal:
@@ -127,11 +141,15 @@ async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verif
             planner=planner_fn,
             verifier=verifier_fn,
         ),
+        trace_publisher=record_event,
         verification_cooldown_seconds=0,
     )
 
     paused_state = await runner.run_diagnosis(outcome.incident_id)
     assert paused_state == IncidentState.AWAITING_APPROVAL
+    host_trace = next(t for t in live_traces if t['tool_name'] == 'host_readonly_probe')
+    assert host_trace['output_preview'] == 'host: OOMKilled'
+    assert host_trace['tokens_used'] == 135
     tickets = await approval_svc.list_for_incident(db_session, outcome.incident_id)
     assert len(tickets) == 1
     assert tickets[0].action_type == RemediationActionType.APP_ROLLBACK_RELEASE
@@ -158,7 +176,9 @@ async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verif
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('verification', ['unhealthy', 'error', 'no_check', 'checkpoint_lost'])
 async def test_failed_post_remediation_verification_escalates_without_blind_retry(
+    verification,
     session_factory,
     db_session,
     deployed_v1_v2_app,
@@ -189,7 +209,13 @@ async def test_failed_post_remediation_verification_escalates_without_blind_retr
         )
 
     async def still_failing_verifier(_session, _state):
+        if verification == 'error':
+            raise RuntimeError('probe transport unavailable')
         return False, 'HTTP 500 still firing after rollback'
+
+    if verification == 'no_check':
+        deployed_v1_v2_app.healthcheck_url = None
+        await db_session.commit()
 
     runner = DiagnosisRunner(
         checkpointer=InMemorySaver(),
@@ -197,18 +223,31 @@ async def test_failed_post_remediation_verification_escalates_without_blind_retr
         deployment_service=deployment_service,
         approval_service=approval_svc,
         executor=executor,
-        backends=AgentBackends(triage=triage_fn, specialist=specialist_fn, planner=planner_fn, verifier=still_failing_verifier),
+        backends=AgentBackends(
+            triage=triage_fn, specialist=specialist_fn, planner=planner_fn,
+            verifier=None if verification == 'no_check' else still_failing_verifier,
+        ),
         verification_cooldown_seconds=0,
     )
     assert await runner.run_diagnosis(inc.id) == IncidentState.AWAITING_APPROVAL
     ticket = (await approval_svc.list_for_incident(db_session, inc.id))[0]
     token = await approval_svc.approve_ticket(db_session, ticket.id, approver='sre-oncall')
+    if verification == 'checkpoint_lost':
+        await runner.checkpointer.adelete_thread(str(inc.id))
     final_state = await runner.resume_after_approval(
         inc.id,
         ApprovalResumeInput(decision='approved', ticket_id=ticket.id, token=token),
     )
     assert final_state == IncidentState.ESCALATED
     assert len(await approval_svc.list_for_incident(db_session, inc.id)) == 1
+    await db_session.refresh(inc)
+    assert inc.resolved_at is None
+    expected_reason = {
+        'unhealthy': 'HTTP 500', 'error': 'probe transport unavailable', 'no_check': '健康检查',
+        'checkpoint_lost': '审批',
+    }
+    traces = await ingest.list_traces(db_session, inc.id)
+    assert any(expected_reason[verification] in trace.summary for trace in traces)
 
 
 @pytest.mark.asyncio
@@ -253,14 +292,17 @@ async def test_graph_stops_investigating_at_max_rounds_circuit_breaker(
     )
     final_state = await runner.run_diagnosis(inc.id)
     assert runner.last_round_count == 6
-    assert final_state == IncidentState.RESOLVED
+    assert final_state == IncidentState.ESCALATED
+    await db_session.refresh(inc)
+    assert inc.resolved_at is None
+    assert '人工' in inc.rca_report['summary']
+    assert inc.rca_report['key_evidence'] == ['p99']
 
 
 @pytest.mark.asyncio
 async def test_llm_specialist_tool_loop_invokes_bound_l0_tools_and_enforces_max_tool_calls():
     from langchain_core.messages import AIMessage
     from langchain_core.tools import StructuredTool
-    from app.agents.graph import execute_bounded_tool_loop
 
     call_count = 0
 
@@ -307,7 +349,6 @@ async def test_llm_specialist_tool_loop_invokes_bound_l0_tools_and_enforces_max_
 async def test_tool_loop_escapes_tag_breakout_inside_tool_exception_and_unknown_tool():
     from langchain_core.messages import AIMessage
     from langchain_core.tools import StructuredTool
-    from app.agents.graph import execute_bounded_tool_loop
 
     captured_messages = []
 
@@ -366,10 +407,15 @@ async def test_sse_emits_rca_and_approval_ticket_before_awaiting_approval_state(
         emitted.append((ev['event'], ev['data']))
 
     ingest = IncidentIngestService()
-    inc = await ingest.create_manual_incident(db_session, query='OOM after v2', app_id=deployed_v1_v2_app.id)
+    outcome, = await ingest.ingest_alertmanager_payload(db_session, AlertmanagerWebhookPayload.model_validate({
+        'status': 'firing',
+        'alerts': [{
+            'status': 'firing',
+            'labels': {'alertname': 'OOMKilled', 'senvt_app_id': str(deployed_v1_v2_app.id)},
+        }],
+    }))
     approval_svc = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
     executor = ControlledExecutor(approval_svc, deployment_service, asset_service)
-    from app.agents.graph import build_default_backends
 
     runner = DiagnosisRunner(
         checkpointer=InMemorySaver(),
@@ -381,12 +427,59 @@ async def test_sse_emits_rca_and_approval_ticket_before_awaiting_approval_state(
         trace_publisher=capture_pub,
         verification_cooldown_seconds=0,
     )
-    await runner.run_diagnosis(inc.id)
+    await runner.run_diagnosis(outcome.incident_id)
     event_names = [name for name, _ in emitted]
     ticket_idx = event_names.index('approval_ticket')
     awaiting_idx = next(i for i, (n, d) in enumerate(emitted) if n == 'state' and d.get('state') == 'AwaitingApproval')
     assert ticket_idx < awaiting_idx
-    assert emitted[awaiting_idx][1].get('rca') is not None
+    rca = emitted[awaiting_idx][1]['rca']
+    assert not rca['caused_by_recent_deploy']
+    assert 'v2' in rca['summary'] and 'v1' in rca['summary']
+    assert '审批' in rca['summary']
+    plan_trace = next(data for name, data in emitted if name == 'trace' and data['tool_name'] == 'generate_remediation_plan')
+    assert 'v2' in plan_trace['output_preview']
+    assert plan_trace['tokens_used'] == 0
+
+    ticket, = await approval_svc.list_for_incident(db_session, outcome.incident_id)
+    await approval_svc.reject_ticket(db_session, ticket.id, approver='sre', guidance='暂不回滚')
+    state = await runner.resume_after_approval(
+        outcome.incident_id,
+        ApprovalResumeInput(decision='rejected', ticket_id=ticket.id, rejection_guidance='暂不回滚'),
+    )
+    assert state == IncidentState.ESCALATED
+    assert len(await approval_svc.list_for_incident(db_session, outcome.incident_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_release_during_diagnosis_invalidates_offline_rollback(
+    session_factory, db_session, deployed_v1_v2_app, deployment_service, asset_service,
+):
+    ingest = IncidentIngestService()
+    outcome, = await ingest.ingest_alertmanager_payload(db_session, AlertmanagerWebhookPayload.model_validate({
+        'status': 'firing',
+        'alerts': [{
+            'status': 'firing',
+            'labels': {'alertname': 'HighLatency', 'senvt_app_id': str(deployed_v1_v2_app.id)},
+        }],
+    }))
+    approvals = ApprovalService(signing_key=b'test-hmac-signing-key-32-bytes!!')
+    offline = build_default_backends()
+
+    async def release_during_triage(state):
+        await deployment_service.deploy_release(
+            db_session, deployed_v1_v2_app.id,
+            ReleaseCreate(artifact_content='services:\n  api:\n    image: app:v3\n'), operator='sre',
+        )
+        return await offline.triage(state)
+
+    runner = DiagnosisRunner(
+        checkpointer=InMemorySaver(), session_factory=session_factory,
+        deployment_service=deployment_service, approval_service=approvals,
+        executor=ControlledExecutor(approvals, deployment_service, asset_service),
+        backends=AgentBackends(triage=release_during_triage, specialist=offline.specialist, planner=offline.planner),
+    )
+    assert await runner.run_diagnosis(outcome.incident_id) == IncidentState.ESCALATED
+    assert not await approvals.list_for_incident(db_session, outcome.incident_id)
 
 
 @pytest.mark.asyncio
@@ -399,7 +492,6 @@ async def test_scoped_datasource_resolution_and_key_free_real_host_probe(
     from app.assets.schemas import DatasourceCreate, HostCreate
     from app.assets.models import EnvironmentType
     from app.gateway.host_tools import HostReadonlyToolset
-    from app.agents.graph import build_default_backends, resolve_incident_datasource
 
     other_host = await asset_service.create_host(
         db_session,
@@ -441,7 +533,6 @@ async def test_scoped_datasource_resolution_and_key_free_real_host_probe(
 async def test_bounded_tool_loop_recovers_when_structured_output_returns_none():
     from langchain_core.messages import AIMessage
     from langchain_core.tools import StructuredTool
-    from app.agents.graph import execute_bounded_tool_loop
 
     async def inspect_docker() -> str:
         return 'CONTAINER ID   NAMES\nabc123   web-app   Up 3 days'
@@ -528,7 +619,7 @@ async def test_run_diagnosis_escalates_on_unhandled_backend_error(
 @pytest.mark.asyncio
 async def test_llm_triage_scopes_dispatch_to_available_specialists(monkeypatch, session_factory, sample_prod_host):
     from pydantic import SecretStr
-    from app.agents import graph as graph_mod
+    from app.agents import backends
     from app.config import Settings
 
     class HallucinatingTriageLLM:
@@ -547,10 +638,10 @@ async def test_llm_triage_scopes_dispatch_to_available_specialists(monkeypatch, 
                     )
             return FakeTriage()
 
-    monkeypatch.setattr(graph_mod, 'ChatOpenAI', HallucinatingTriageLLM)
+    monkeypatch.setattr(backends, 'ChatOpenAI', HallucinatingTriageLLM)
     settings = Settings(llm_api_key=SecretStr('test-key'), llm_base_url='http://127.0.0.1:9999/v1', llm_model='test')
-    backends = graph_mod.build_default_backends(settings, session_factory=session_factory)
-    decision = await backends.triage({
+    model = build_default_backends(settings, session_factory=session_factory)
+    decision = await model.triage({
         'title': '查看docker',
         'round_count': 0,
         'host_id': str(sample_prod_host.id),
@@ -561,3 +652,82 @@ async def test_llm_triage_scopes_dispatch_to_available_specialists(monkeypatch, 
     })
     assert decision.need_more_evidence is True
     assert decision.dispatch_specialists == ['host']
+    no_assets = await model.triage({'title': '检查服务状态'})
+    assert not no_assets.dispatch_specialists
+    assert not no_assets.need_more_evidence
+    no_evidence = await model.planner({'title': '检查服务状态', 'evidences': []})
+    assert not no_evidence.requires_mutation
+    assert no_evidence.action is None
+    assert not no_evidence.rca.key_evidence
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('url, expected', [
+    ('docker://orders-worker', (True, 'running orders-worker')),
+    ('http://example.test/health', (False, 'unavailable http://example.test/health')),
+    ('tcp://example.test:3306', (False, 'unavailable tcp://example.test:3306')),
+])
+async def test_recovery_uses_configured_probe_and_records_current_version(
+    db_session, deployed_v1_v2_app, url, expected,
+):
+    async def docker_probe(session, host_id, container):
+        assert session is db_session and host_id == deployed_v1_v2_app.host_id
+        return True, f'running {container}'
+
+    async def endpoint_probe(target):
+        return False, f'unavailable {target}'
+
+    prober = HealthProberService(IncidentIngestService(), probe_fn=endpoint_probe, docker_probe_fn=docker_probe)
+    deployed_v1_v2_app.healthcheck_url = url
+    verifier = build_default_backends(health_prober=prober).verifier
+    result = await verifier(db_session, {'app_id': str(deployed_v1_v2_app.id)})
+    assert result == expected
+    health = await db_session.get(ApplicationHealth, deployed_v1_v2_app.id)
+    assert (health.healthy, health.detail) == expected
+    assert health.version == 2
+
+
+@pytest.mark.asyncio
+async def test_no_application_is_not_proof_of_recovery(db_session):
+    verifier = build_default_backends().verifier
+    for app_id in (None, str(uuid4())):
+        healthy, reason = await verifier(db_session, {'app_id': app_id})
+        assert not healthy and '应用' in reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('active, statuses, firing, target', [
+    (2, ['failed', 'succeeded', 'succeeded'], True, None),
+    (1, ['succeeded', 'succeeded'], True, None),
+    (2, ['succeeded', 'failed'], True, None),
+    (2, ['succeeded', 'succeeded'], False, None),
+    (3, ['succeeded', 'failed', 'succeeded'], True, 1),
+])
+async def test_offline_rollback_requires_current_and_prior_successful_releases(active, statuses, firing, target):
+    state = {
+        'app_id': str(uuid4()), 'host_id': str(uuid4()), 'active_version': active,
+        'alert_context': {'raw_alerts': [{'status': 'firing'}] if firing else []},
+        'recent_deploy_diffs': [
+            {'version': len(statuses) - i, 'status': status} for i, status in enumerate(statuses)
+        ],
+    }
+    proposal = await build_default_backends().planner(state)
+    assert not proposal.rca.caused_by_recent_deploy
+    if target is None:
+        assert proposal.action is None and not proposal.requires_mutation
+        assert '人工' in proposal.rca.summary
+    else:
+        assert proposal.action.action_type == RemediationActionType.APP_ROLLBACK_RELEASE
+        assert proposal.action.params['target_version'] == target
+
+
+@pytest.mark.asyncio
+async def test_offline_host_without_evidence_never_guesses_a_container():
+    backend = build_default_backends()
+    state = {'host_id': str(uuid4()), 'title': '检查主机负载'}
+    triage = await backend.triage(state)
+    assert not triage.dispatch_specialists
+    proposal = await backend.planner(state)
+    assert not proposal.requires_mutation and proposal.action is None
+    assert not proposal.rca.key_evidence
+    assert '人工' in proposal.rca.summary

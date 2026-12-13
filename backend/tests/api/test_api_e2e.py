@@ -2,7 +2,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import InMemorySaver
 
-from app.agents.graph import AgentBackends, build_default_backends
+from app.agents.backends import AgentBackends, build_default_backends
 from app.main import create_app
 
 
@@ -18,6 +18,9 @@ async def test_e2e_deploy_alert_diagnose_approve_rollback_and_audit(
     async def healthy_verifier(_session, _state):
         return True, 'HTTP 200 OK after rollback'
 
+    async def probe_test_deployment(_url):
+        return True, 'HTTP 200'
+
     test_app = create_app(
         session_factory=session_factory,
         master_key=master_key,
@@ -26,6 +29,7 @@ async def test_e2e_deploy_alert_diagnose_approve_rollback_and_audit(
         checkpointer=InMemorySaver(),
         ssh_transport=fake_ssh_transport,
         lock_mgr=fake_lock_mgr,
+        probe_fn=probe_test_deployment,
         agent_backends=AgentBackends(
             triage=default_backends.triage,
             specialist=default_backends.specialist,
@@ -191,7 +195,7 @@ async def test_streaming_deploy_endpoint_and_redis_trace_broker_and_prober_immed
     import asyncio
     import json
     from uuid import uuid4
-    from app.api.deps import TraceEventBroker
+    from app.runtime.events import TraceEventBroker
 
     # 1. Multi-worker Redis Pub/Sub TraceEventBroker test
     channels: dict[str, list[asyncio.Queue]] = {}

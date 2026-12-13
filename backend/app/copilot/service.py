@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.graph import _ensure_wrapped_tool_output, _unwrap_tool_output, resolve_incident_datasource
+from app.agents.tools import _ensure_wrapped_tool_output, _unwrap_tool_output, resolve_incident_datasource
 from app.agents.prompts import UNTRUSTED_DATA_RULE
 from app.approvals.models import ApprovalTicket, AuditLog, TicketStatus
 from app.approvals.service import ApprovalService, StructuredActionPayload
