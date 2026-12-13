@@ -7,6 +7,11 @@ import { incidentsApi } from '../features/incidents/api';
 import { inspectionsApi } from '../features/inspections/api';
 import { approvalsApi } from '../features/approvals/api';
 import { overviewApi } from '../features/overview/api';
+import { automationApi } from '../features/automation/api';
+import { databasesApi } from '../features/databases/api';
+import { logsApi } from '../features/logs/api';
+import { monitorApi } from '../features/monitor/api';
+import { schedulesApi } from '../features/schedules/api';
 
 export const api = {
   ...assetsApi,
@@ -18,4 +23,9 @@ export const api = {
   ...inspectionsApi,
   ...approvalsApi,
   ...overviewApi,
+  ...automationApi,
+  ...databasesApi,
+  ...logsApi,
+  ...monitorApi,
+  ...schedulesApi,
 };
