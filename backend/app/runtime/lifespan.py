@@ -1,0 +1,98 @@
+import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
+import logging
+
+from fastapi import FastAPI
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+from sqlalchemy import select, text
+
+from app.db import Base
+from app.deployments.models import Application
+from app.runtime.container import AppContainer
+
+logger = logging.getLogger(__name__)
+
+
+class MonitoringLoop:
+    def __init__(self, services: AppContainer, interval_seconds: int):
+        self.services = services
+        self.interval = interval_seconds
+        self.diagnoses: set[asyncio.Task] = set()
+
+    async def _diagnose(self, incident_id):
+        try:
+            await self.services.diagnosis_runner.run_diagnosis(incident_id)
+        except Exception:
+            logger.exception('Background diagnosis failed for incident %s', incident_id)
+
+    async def _probe(self, app_id):
+        try:
+            async with self.services.session_factory() as session:
+                app = await session.get(Application, app_id)
+                if app is None:
+                    return
+                result = await self.services.prober_service.probe_application_once(session, app)
+            if result and result.should_trigger_diagnosis:
+                task = asyncio.create_task(self._diagnose(result.incident_id))
+                self.diagnoses.add(task)
+                task.add_done_callback(self.diagnoses.discard)
+        except Exception:
+            logger.exception('Health probe failed for application %s', app_id)
+
+    async def run(self):
+        while True:
+            try:
+                async with self.services.session_factory() as session:
+                    await self.services.approval_service.expire_pending(session)
+                    targets = list(await session.scalars(
+                        select(Application.id).where(Application.healthcheck_url.is_not(None))
+                    ))
+                # Use independent sessions and leave pool capacity for interactive requests.
+                for offset in range(0, len(targets), 4):
+                    await asyncio.gather(*(self._probe(key) for key in targets[offset:offset + 4]))
+            except Exception:
+                logger.exception('Health prober iteration failed')
+            await asyncio.sleep(self.interval)
+
+    async def stop(self, loop_task):
+        active = [loop_task, *self.diagnoses]
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+
+
+def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, interval_seconds):
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        services: AppContainer = app.state.container
+        async with AsyncExitStack() as stack:
+            if engine is not None:
+                stack.push_async_callback(engine.dispose)
+            if redis_client is not None:
+                stack.push_async_callback(redis_client.aclose)
+            if engine is not None:
+                async with engine.begin() as conn:
+                    await conn.run_sync(Base.metadata.create_all)
+                    if conn.dialect.name == 'postgresql':
+                        await conn.execute(text("ALTER TYPE remediationactiontype ADD VALUE IF NOT EXISTS 'HOST_CUSTOM_COMMAND'"))
+            if checkpoint_url:
+                pool = AsyncConnectionPool(
+                    conninfo=checkpoint_url.replace('postgresql+asyncpg://', 'postgresql://'),
+                    max_size=10, open=False,
+                    kwargs={'autocommit': True, 'prepare_threshold': 0, 'row_factory': dict_row},
+                )
+                stack.push_async_callback(pool.close)
+                await pool.open()
+                saver = AsyncPostgresSaver(pool)
+                await saver.setup()
+                runner = services.diagnosis_runner
+                runner.checkpointer = saver
+                runner.graph = runner._compile_graph()
+            if run_prober:
+                monitor = MonitoringLoop(services, interval_seconds)
+                stack.push_async_callback(monitor.stop, asyncio.create_task(monitor.run()))
+            yield
+
+    return lifespan

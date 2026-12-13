@@ -3,7 +3,8 @@ import hmac
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import AppContainer, get_container, get_session
+from app.api.deps import get_container, get_session
+from app.runtime.container import AppContainer
 from app.incidents.ingest import AlertmanagerWebhookPayload
 
 router = APIRouter(prefix='/api/v1/webhooks', tags=['webhooks'])

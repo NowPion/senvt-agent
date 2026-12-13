@@ -3,7 +3,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import AppContainer, get_container, get_session
+from app.api.deps import get_container, get_session
+from app.runtime.container import AppContainer
 from app.incidents.notifier import AlertWebhookCreate, AlertWebhookRead
 
 router = APIRouter(prefix='/api/v1/notifications', tags=['notifications'])
