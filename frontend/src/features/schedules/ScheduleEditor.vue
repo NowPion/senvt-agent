@@ -1,0 +1,204 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, shallowRef } from 'vue';
+import { api } from '../../app/api';
+import type { InspectionRequest } from '../inspections/types';
+import type { Schedule, ScheduleInput, ScheduleRule } from './api';
+import { weekdays } from './rules';
+
+const props = defineProps<{
+  initial?: Schedule;
+  draft?: InspectionRequest;
+  busy: boolean;
+  error: string;
+}>();
+const emit = defineEmits<{ save: [body: ScheduleInput]; cancel: [] }>();
+const original = props.initial;
+const source = original?.inspection ?? props.draft;
+const rule = original?.rule;
+const title = ref<HTMLHeadingElement>();
+const name = ref(original?.name ?? (props.draft ? '定期巡检' : ''));
+const kind = ref<ScheduleInput['kind']>(original?.kind ?? 'inspection');
+const enabled = ref(original?.enabled ?? true);
+const frequency = ref<ScheduleRule['frequency']>(rule?.frequency ?? 'daily');
+const frequencies = [
+  { value: 'daily', label: '每天' }, { value: 'weekly', label: '每周' }, { value: 'interval', label: '固定间隔' },
+] as const;
+const at = ref(rule && rule.frequency !== 'interval' ? rule.at : '09:00');
+const weekday = ref(rule?.frequency === 'weekly' ? rule.weekday : 0);
+const minutes = ref(rule?.frequency === 'interval' ? rule.minutes : 30);
+const timezone = ref(rule?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'Asia/Shanghai');
+const zones = [...new Set([timezone.value, 'Asia/Shanghai', 'UTC', ...(Intl.supportedValuesOf?.('timeZone') ?? [])])];
+const retention = ref(original?.retention ?? 7);
+const thresholds = ref(source ? { ...source.thresholds } : { disk_pct: 85, memory_pct: 90, load_per_core: 1.5 });
+const hostIds = ref([...(source?.host_ids ?? [])]);
+const appIds = ref([...(source?.app_ids ?? [])]);
+const targetCount = computed(() => hostIds.value.length + appIds.value.length);
+const targetsValid = computed(() => kind.value === 'backup' || (targetCount.value > 0 && targetCount.value <= 100));
+const loading = ref(false);
+const loadError = ref('');
+const query = ref('');
+interface Target { id: string; label: string; note: string }
+const hosts = shallowRef<Target[]>([]);
+const apps = shallowRef<Target[]>([]);
+const groups = computed(() => {
+  const filter = query.value.trim().toLowerCase();
+  return [
+    { label: '主机', inventory: hosts.value, selected: hostIds.value },
+    { label: '应用', inventory: apps.value, selected: appIds.value },
+  ].map(({ label, inventory, selected }) => {
+    const available = new Set(inventory.map((target) => target.id));
+    const removed = selected.filter((id) => !available.has(id)).map((id) => ({
+      id, label: id, note: loading.value ? '正在核对' : '未在列表中，仍将保留原 ID',
+    }));
+    const visible = inventory.filter((item) => !filter || item.label.toLowerCase().includes(filter));
+    return { label, items: [...removed, ...visible] };
+  });
+});
+
+async function load() {
+  loading.value = true;
+  loadError.value = '';
+  const [hostList, appList] = await Promise.allSettled([api.listHosts(), api.listApps()]);
+  const missing: string[] = [];
+  if (hostList.status === 'fulfilled') {
+    hosts.value = hostList.value.map((host) => ({
+      id: host.id, label: `${host.name} · ${host.env} · ${host.ip}:${host.port}`,
+      note: host.host_key_fingerprint ? '' : '主机指纹未验证，将跳过',
+    }));
+  } else missing.push('主机');
+  if (appList.status === 'fulfilled') {
+    apps.value = appList.value.map((app) => ({
+      id: app.id, label: `${app.name} · ${app.env} · ${app.slug}`,
+      note: app.healthcheck_url ? '' : '未配置健康检查，将跳过',
+    }));
+  } else missing.push('应用');
+  if (missing.length) loadError.value = `${missing.join('、')}列表加载失败，原有选择已保留。`;
+  loading.value = false;
+}
+
+function save() {
+  if (props.busy || !targetsValid.value || !name.value.trim()) return;
+  const zone = timezone.value;
+  const scheduleRule: ScheduleRule = frequency.value === 'interval'
+    ? { frequency: 'interval', minutes: minutes.value, timezone: zone }
+    : frequency.value === 'weekly'
+      ? { frequency: 'weekly', at: at.value, weekday: weekday.value, timezone: zone }
+      : { frequency: 'daily', at: at.value, timezone: zone };
+  emit('save', {
+    name: name.value.trim(), enabled: enabled.value, kind: kind.value, rule: scheduleRule,
+    inspection: kind.value === 'inspection' ? {
+      host_ids: hostIds.value, app_ids: appIds.value, thresholds: thresholds.value,
+    } : null,
+    retention: kind.value === 'backup' ? retention.value : null,
+  });
+}
+
+onMounted(() => {
+  title.value?.focus();
+  if (kind.value === 'inspection') void load();
+});
+</script>
+
+<template>
+  <section class="panel editor" aria-label="任务设置">
+    <div class="panel-head">
+      <h2 ref="title" tabindex="-1">{{ initial ? '编辑任务' : '新建任务' }}</h2>
+      <el-button text :disabled="busy" @click="emit('cancel')">取消</el-button>
+    </div>
+    <form class="space-y-4 p-4 sm:p-5" @submit.prevent="save">
+      <fieldset :disabled="busy" class="space-y-4 min-w-0">
+        <p v-if="draft" class="hint">已带入巡检目标和阈值，请核对后选择执行时间。保存前不会安排任务。</p>
+        <div v-if="!initial" class="segmented" role="group" aria-label="任务类型">
+          <button type="button" class="segmented-btn" :class="{ 'is-active': kind === 'inspection' }"
+                  :aria-pressed="kind === 'inspection'" @click="kind = 'inspection'">定期巡检</button>
+          <button type="button" class="segmented-btn" :class="{ 'is-active': kind === 'backup' }"
+                  :aria-pressed="kind === 'backup'" @click="kind = 'backup'">数据库备份</button>
+        </div>
+        <label class="field">任务名称
+          <input v-model="name" required maxlength="80" aria-label="任务名称" :placeholder="kind === 'backup' ? '例如：控制台夜间备份' : '例如：生产环境晨检'" />
+        </label>
+        <div class="segmented" role="group" aria-label="执行频率">
+          <button v-for="option in frequencies" :key="option.value" type="button" class="segmented-btn"
+                  :class="{ 'is-active': frequency === option.value }" :aria-pressed="frequency === option.value"
+                  @click="frequency = option.value">{{ option.label }}</button>
+        </div>
+        <div class="fields">
+          <label v-if="frequency === 'weekly'" class="field">星期
+            <select v-model.number="weekday" aria-label="星期">
+              <option v-for="(label, index) in weekdays" :key="index" :value="index">{{ label }}</option>
+            </select>
+          </label>
+          <label v-if="frequency === 'interval'" class="field">间隔分钟数（1–10080）
+            <input v-model.number="minutes" type="number" min="1" max="10080" step="1" required />
+          </label>
+          <label v-else class="field">执行时间<input v-model="at" type="time" required /></label>
+          <label class="field">时区
+            <select v-model="timezone" required aria-label="时区">
+              <option v-for="zone in zones" :key="zone" :value="zone">{{ zone }}</option>
+            </select>
+          </label>
+        </div>
+        <p class="muted">{{ frequency === 'interval' ? '从启用或更改规则时开始计时。' : '按所选时区执行。夏令时跳过不存在的时间，重复时间仅运行一次。' }}</p>
+        <template v-if="kind === 'inspection'">
+          <div class="section-line flex flex-wrap items-center justify-between gap-2">
+            <h3 class="font-semibold">巡检目标</h3>
+            <span role="status" :class="targetCount > 100 ? 'text-[var(--danger)]' : 'muted'">已选 {{ hostIds.length }} 台主机、{{ appIds.length }} 个应用，共选 1–100 个</span>
+          </div>
+          <p v-if="loadError" role="alert" class="text-[var(--warning)]">{{ loadError }} <el-button link type="primary" @click="load">重试</el-button></p>
+          <input v-model="query" type="search" aria-label="搜索巡检目标" placeholder="按名称、IP、标识或环境筛选" />
+          <div class="targets">
+            <div v-for="group in groups" :key="group.label" class="min-w-0">
+              <h4 class="font-semibold mb-1">{{ group.label }}</h4>
+              <div class="options">
+                <label v-for="target in group.items" :key="target.id" class="choice">
+                  <input v-if="group.label === '主机'" v-model="hostIds" type="checkbox" :value="target.id" />
+                  <input v-else v-model="appIds" type="checkbox" :value="target.id" />
+                  <span>{{ target.label }}<small v-if="target.note" class="block text-[var(--warning)]">{{ target.note }}</small></span>
+                </label>
+                <p v-if="!group.items.length" class="muted py-2">{{ loading ? '正在加载…' : '没有匹配的目标' }}</p>
+              </div>
+            </div>
+          </div>
+          <h3 class="font-semibold">告警阈值</h3>
+          <div class="fields">
+            <label class="field">磁盘使用率（%）<input v-model.number="thresholds.disk_pct" type="number" step="any" min="1" max="100" required /></label>
+            <label class="field">内存使用率（%）<input v-model.number="thresholds.memory_pct" type="number" step="any" min="1" max="100" required /></label>
+            <label class="field">1 分钟每核负载<input v-model.number="thresholds.load_per_core" type="number" step="any" min="0.1" max="100" required /></label>
+          </div>
+        </template>
+        <template v-else>
+          <label class="field section-line">保留最近几份（1–90）
+            <input v-model.number="retention" type="number" aria-label="保留份数" min="1" max="90" required />
+          </label>
+          <div class="hint space-y-1">
+            <p>仅备份本控制台的 PostgreSQL 数据库。优先使用本机 pg_dump，缺少时通过 Docker 运行 postgres:16-alpine。</p>
+            <p>文件写入后端用户的 <span class="mono">~/.senvt-agent/backups/</span>。每次成功后只清理同一数据库、同一任务超出份数的旧备份。</p>
+            <p>备份文件未额外加密，请妥善保管，并单独保存控制台的主加密密钥。</p>
+          </div>
+        </template>
+        <label class="choice"><input v-model="enabled" type="checkbox" />保存后启用定时执行</label>
+      </fieldset>
+      <p v-if="error" role="alert" class="text-[var(--danger)]">{{ error }}</p>
+      <div class="flex flex-wrap justify-end gap-2">
+        <el-button :disabled="busy" @click="emit('cancel')">取消</el-button>
+        <el-button native-type="submit" type="primary" :loading="busy" :disabled="!targetsValid || !name.trim()">保存任务</el-button>
+      </div>
+    </form>
+  </section>
+</template>
+
+<style scoped>
+.editor { font-size:.875rem; overflow-wrap:anywhere }
+.fields, .targets { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr)); gap:14px }
+.targets { grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr)) }
+.section-line { border-top:1px solid var(--line); padding-top:16px }
+.field { display:grid; gap:6px; min-width:0; font-weight:520 }
+input:not([type=checkbox]), select { width:100%; min-width:0; padding:8px 12px; font-size:1rem; font-weight:400; min-height:var(--el-component-size); border-radius:var(--control-radius); background:var(--soft); color:var(--ink); border:1px solid var(--line) }
+.options { max-height:14rem; overflow:auto; overscroll-behavior:contain }
+.choice { min-height:44px; display:flex; align-items:center; gap:10px; padding:6px; border-radius:var(--control-radius); cursor:pointer }
+.choice:has(input:checked), .hint { background:var(--selection) }
+.choice:focus-within { outline:2px solid var(--accent); outline-offset:-2px }
+.choice input { width:18px; height:18px; accent-color:var(--primary-fill); flex:none }
+.choice small { font-size:.8125rem }
+.hint { padding:12px 14px; border-radius:var(--control-radius) }
+</style>

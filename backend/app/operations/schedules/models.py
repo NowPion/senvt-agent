@@ -1,0 +1,39 @@
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import JSON, ForeignKey, Index
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db import Record
+
+
+class Schedule(Record):
+    __tablename__ = 'schedules'
+    __table_args__ = (Index('ix_schedules_due', 'kind', 'next_run_at'),)
+    name: Mapped[str]
+    kind: Mapped[str]
+    rule: Mapped[dict] = mapped_column(JSON)
+    inspection: Mapped[dict | None] = mapped_column(JSON)
+    retention: Mapped[int | None]
+    next_run_at: Mapped[datetime | None]
+
+    @property
+    def enabled(self) -> bool:
+        return self.next_run_at is not None
+
+
+class ScheduleRun(Record):
+    """Keep the original label and result even if the user later deletes or renames the task."""
+    __tablename__ = 'schedule_runs'
+    __table_args__ = (Index('ix_schedule_runs_active', 'kind', 'status', 'created_at'),)
+    schedule_id: Mapped[UUID]
+    name: Mapped[str]
+    kind: Mapped[str]
+    timezone: Mapped[str]
+    trigger: Mapped[str]
+    status: Mapped[str]
+    message: Mapped[str]
+    started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+    report_id: Mapped[UUID | None] = mapped_column(ForeignKey('inspection_runs.id', ondelete='SET NULL'))
+    backup_path: Mapped[str | None]
