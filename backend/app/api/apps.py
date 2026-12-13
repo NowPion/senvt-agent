@@ -8,10 +8,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import AppContainer, get_container, get_session
+from app.api.deps import get_container, get_session
+from app.runtime.container import AppContainer
 from app.assets.models import EnvironmentType
 from app.deployments.models import DeployTargetType, ReleaseStatus
-from app.deployments.schemas import ApplicationCreate, ReleaseCreate, ReleaseDiffSummary
+from app.deployments.schemas import ApplicationCreate, ReleaseCreate, ReleaseDiffSummary, ReleasePreview
 from app.deployments.service import DeploymentLockConflictError
 
 router = APIRouter(prefix='/api/v1/apps', tags=['apps'])
@@ -34,6 +35,13 @@ class ApplicationRead(BaseModel):
     created_at: datetime
 
 
+class HealthRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    healthy: bool
+    detail: str
+    checked_at: datetime
+
+
 class ReleaseRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
@@ -41,6 +49,7 @@ class ReleaseRead(BaseModel):
     version: int
     status: ReleaseStatus
     rollback_from_version: int | None
+    health: HealthRead | None = None
     masked_artifact: str
     artifact_unified_diff: str
     secret_change_flags: dict[str, str]
@@ -51,6 +60,7 @@ class ReleaseRead(BaseModel):
 
 class RollbackRequest(BaseModel):
     target_version: int
+    expected_active_version: int | None = None
     operator: str = 'operator'
 
 
@@ -78,6 +88,23 @@ async def list_releases(
     container: AppContainer = Depends(get_container),
 ):
     return await container.deployment_service.list_releases(session, app_id)
+
+
+@router.post('/{app_id}/releases/preview')
+async def preview_release(
+    app_id: UUID,
+    body: ReleaseCreate,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+) -> ReleasePreview:
+    try:
+        return await container.deployment_service.preview_release(session, app_id, body)
+    except DeploymentLockConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post('/{app_id}/releases', response_model=ReleaseRead, status_code=status.HTTP_201_CREATED)
@@ -151,6 +178,8 @@ async def deploy_release_stream(
             await task
 
     return StreamingResponse(ndjson_generator(), media_type='application/x-ndjson')
+
+
 @router.post('/{app_id}/rollback', response_model=ReleaseRead)
 async def rollback_release(
     app_id: UUID,
@@ -163,6 +192,7 @@ async def rollback_release(
             session,
             app_id,
             target_version=body.target_version,
+            expected_active_version=body.expected_active_version,
             operator=body.operator,
         )
     except DeploymentLockConflictError as exc:
@@ -184,8 +214,12 @@ async def probe_app_now(
         raise HTTPException(status_code=404, detail='Application does not exist')
     if container.prober_service is None:
         raise HTTPException(status_code=503, detail='Health prober unavailable')
-    healthy, detail = await container.prober_service.check_application_health(session, app_obj)
-    return {'app_id': str(app_id), 'healthy': healthy, 'detail': detail, 'healthcheck_url': app_obj.healthcheck_url}
+    observation = await container.prober_service.observe(session, app_obj)
+    if observation is None and app_obj.healthcheck_url:
+        raise HTTPException(status_code=409, detail='版本或检查记录已更新，请重新核对最新状态')
+    await session.commit()
+    return {'app_id': str(app_id), 'healthcheck_url': app_obj.healthcheck_url,
+            **(observation or {'healthy': None, 'detail': '未配置健康检查地址，无法验证服务状态'})}
 
 
 @router.delete('/{app_id}', status_code=status.HTTP_204_NO_CONTENT)

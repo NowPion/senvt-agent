@@ -1,11 +1,12 @@
+from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
 from sqlalchemy import ForeignKey, JSON, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.assets.models import EnvironmentType
-from app.db import Record
+from app.db import Base, Record
 
 
 class DeployTargetType(StrEnum):
@@ -34,6 +35,24 @@ class Application(Record):
     active_version: Mapped[int] = mapped_column(default=0)
 
 
+class HealthCheck:
+    checked_at: Mapped[datetime]
+    healthy: Mapped[bool]
+    detail: Mapped[str]
+
+
+class ApplicationHealth(HealthCheck, Base):
+    """Latest observation. Never project a previous version's result onto a new release."""
+    __tablename__ = 'application_health'
+    app_id: Mapped[UUID] = mapped_column(ForeignKey('applications.id', ondelete='CASCADE'), primary_key=True)
+    version: Mapped[int]
+
+
+class ReleaseHealth(HealthCheck, Base):
+    __tablename__ = 'release_health'
+    release_id: Mapped[UUID] = mapped_column(ForeignKey('deployment_releases.id', ondelete='CASCADE'), primary_key=True)
+
+
 class DeploymentRelease(Record):
     __tablename__ = 'deployment_releases'
     __table_args__ = (UniqueConstraint('app_id', 'version'),)
@@ -48,3 +67,4 @@ class DeploymentRelease(Record):
     secret_change_flags: Mapped[dict] = mapped_column(JSON)
     operator: Mapped[str]
     note: Mapped[str]
+    health: Mapped[ReleaseHealth | None] = relationship(lazy='joined', cascade='all, delete-orphan')

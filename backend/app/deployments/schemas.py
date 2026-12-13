@@ -27,6 +27,8 @@ class ApplicationCreate(DTO):
         compose = self.target_type == DeployTargetType.DOCKER_COMPOSE
         if bool(self.host_id) != compose or bool(self.cluster_id) == compose:
             raise ValueError('Select exactly one matching deployment target')
+        if not compose and self.healthcheck_url and self.healthcheck_url.startswith('docker://'):
+            raise ValueError('docker:// 检查仅适用于已绑定主机的 Docker Compose 应用')
         return self
 
     @field_validator('healthcheck_url')
@@ -49,6 +51,7 @@ EnvKey = Annotated[str, Field(pattern=r'^[A-Za-z_][A-Za-z_0-9]*$')]
 
 
 class ReleaseCreate(DTO):
+    expected_active_version: int | None = Field(default=None, ge=0)
     artifact_content: str = Field(min_length=1, max_length=1048576)
     env_vars: dict[EnvKey, str] = Field(default_factory=dict)
     secret_vars: dict[EnvKey, str] = Field(default_factory=dict, repr=False)
@@ -60,6 +63,12 @@ class ReleaseCreate(DTO):
         if '[REDACTED]' in value:
             raise ValueError('Artifact contains [REDACTED] placeholder; supply real secrets via secret_vars')
         return value
+
+
+class ReleasePreview(DTO):
+    active_version: int
+    artifact_unified_diff: str
+    secret_change_flags: dict[str, str]
 
 
 class ReleaseDiffSummary(DTO):

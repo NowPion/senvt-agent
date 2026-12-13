@@ -5,11 +5,16 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assets.models import AssetHost
-from app.assets.service import AssetService, ssh_connection
-from app.deployments.models import Application
+from app.assets.service import AssetService
+from app.integrations.ssh import ssh_connection
+from app.db import utcnow
+from app.deployments.models import Application, ApplicationHealth
+from app.security.vault import scrub_sensitive_text
 from app.incidents.ingest import AlertmanagerWebhookPayload, IncidentIngestService, IngestOutcome
 from app.incidents.notifier import AlertNotifierService
 
@@ -32,10 +37,8 @@ async def default_probe(url: str) -> tuple[bool, str]:
             return False, f'TCP 探测失败: {exc}'
     try:
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
-            resp = await client.get(url)
-            if 200 <= resp.status_code < 400:
-                return True, f'HTTP {resp.status_code}'
-            return False, f'HTTP {resp.status_code}'
+            async with client.stream('GET', url) as resp:
+                return 200 <= resp.status_code < 400, f'HTTP {resp.status_code}'
     except Exception as exc:
         return False, f'HTTP 探测失败: {exc}'
 
@@ -87,15 +90,15 @@ class HealthProberService:
             running = len(tokens) >= 1 and tokens[0].lower() == 'true'
             health = tokens[1].lower() if len(tokens) >= 2 else 'none'
             state = tokens[2] if len(tokens) >= 3 else 'unknown'
-            if running and health != 'unhealthy':
+            if running and health in {'healthy', 'none'}:
                 return True, f'容器运行中 ({state}, health={health})'
             return False, f'容器异常 (running={running}, state={state}, health={health})'
         except Exception as exc:
             return False, f'SSH Docker 探测异常: {exc}'
 
-    async def check_application_health(self, session: AsyncSession, app_obj: Application) -> tuple[bool, str]:
+    async def check_application_health(self, session: AsyncSession, app_obj: Application) -> tuple[bool | None, str]:
         if not app_obj.healthcheck_url:
-            return True, '未配置健康检查地址'
+            return None, '未配置健康检查地址，无法验证服务状态'
         url = app_obj.healthcheck_url.strip()
         if url.startswith('docker://'):
             if app_obj.host_id is None:
@@ -104,15 +107,44 @@ class HealthProberService:
             return await self._probe_docker_container(session, app_obj.host_id, cname)
         return await self.probe_fn(url)
 
+    async def observe(self, session: AsyncSession, app_obj: Application) -> dict | None:
+        """Write the observation in the caller's transaction, without changing alert counters."""
+        started_at = utcnow()
+        try:
+            async with asyncio.timeout(25):
+                healthy, detail = await self.check_application_health(session, app_obj)
+        except TimeoutError:
+            healthy, detail = False, '健康检查超过 25 秒'
+        if healthy is None:
+            return None
+        # Only lock after network I/O. A release may have changed the target while the check ran.
+        active = await session.scalar(
+            select(Application.active_version).where(Application.id == app_obj.id).with_for_update(read=True)
+        )
+        if active != app_obj.active_version:
+            return None
+        result = {'healthy': healthy, 'detail': scrub_sensitive_text(detail)[:500], 'checked_at': started_at}
+        values = dict(result, version=app_obj.active_version)
+        stmt = insert(ApplicationHealth).values(app_id=app_obj.id, **values)
+        accepted = await session.scalar(stmt.on_conflict_do_update(
+            index_elements=[ApplicationHealth.app_id], set_=values,
+            where=(ApplicationHealth.version < app_obj.active_version) | (
+                (ApplicationHealth.version == app_obj.active_version) & (ApplicationHealth.checked_at < started_at)
+            ),
+        ).returning(ApplicationHealth.app_id))
+        return result if accepted is not None else None
+
     async def probe_application_once(
         self,
         session: AsyncSession,
         app_obj: Application,
     ) -> IngestOutcome | None:
-        if not app_obj.healthcheck_url:
+        observation = await self.observe(session, app_obj)
+        if observation is None:
             return None
-        ok, detail = await self.check_application_health(session, app_obj)
-        if ok:
+        await session.commit()
+        detail = observation['detail']
+        if observation['healthy']:
             self._consecutive_failures[app_obj.id] = 0
             return None
 

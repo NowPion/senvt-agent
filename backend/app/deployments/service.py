@@ -3,23 +3,30 @@ import hashlib
 import json
 from contextlib import nullcontext
 from datetime import timedelta
+from typing import TYPE_CHECKING
 from uuid import UUID
 
+import yaml
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.approvals.models import AuditLog
+from app.assets.models import AssetK8sCluster
 from app.assets.service import AssetService
 from app.db import required, utcnow
 from app.deployments.deployers import (
     DeploymentLockConflictError,
     DockerComposeSSHDeployer,
     K8sManifestDeployer,
+    scoped_manifests,
 )
-from app.deployments.models import Application, DeployTargetType, DeploymentRelease, ReleaseStatus
-from app.deployments.schemas import ApplicationCreate, ReleaseCreate, ReleaseDiffSummary
+from app.deployments.models import Application, DeployTargetType, DeploymentRelease, ReleaseHealth, ReleaseStatus
+from app.deployments.schemas import ApplicationCreate, ReleaseCreate, ReleaseDiffSummary, ReleasePreview
 from app.gateway.policy import RiskLevel
 from app.security.vault import scrub_sensitive_text
+
+if TYPE_CHECKING:
+    from app.incidents.prober import HealthProberService
 
 __all__ = ['DeploymentLockConflictError', 'DeploymentService']
 
@@ -48,6 +55,15 @@ def _mask_artifact(artifact_content: str, secret_vars: dict[str, str]) -> str:
     return masked
 
 
+def _change_summary(previous: DeploymentRelease | None, masked: str, hashes: dict[str, str], next_version: int):
+    before = previous.masked_artifact if previous else ''
+    diff = ''.join(difflib.unified_diff(
+        before.splitlines(keepends=True), masked.splitlines(keepends=True),
+        fromfile=f'v{previous.version}' if previous else 'none', tofile=f'v{next_version}',
+    ))
+    return diff, _compute_secret_flags(previous.secret_hashes if previous else {}, hashes)
+
+
 class DeploymentService:
     def __init__(
         self,
@@ -55,11 +71,13 @@ class DeploymentService:
         ssh_transport=None,
         k8s_applier=None,
         lock_mgr=None,
+        health_prober: 'HealthProberService | None' = None,
     ):
         self.assets = asset_service
         self.compose_deployer = DockerComposeSSHDeployer(asset_service, transport=ssh_transport)
         self.k8s_deployer = k8s_applier or K8sManifestDeployer(asset_service)
         self.lock_mgr = lock_mgr
+        self.health_prober = health_prober
 
     async def create_application(self, session: AsyncSession, data: ApplicationCreate) -> Application:
         app_obj = Application(**data.model_dump())
@@ -103,6 +121,32 @@ class DeploymentService:
             )
         ).one_or_none()
 
+    async def _target(self, session: AsyncSession, app_id: UUID, expected: int | None) -> Application:
+        app = await session.get(Application, app_id, populate_existing=True)
+        if app is None:
+            raise LookupError('应用不存在')
+        if expected is not None and expected != app.active_version:
+            raise DeploymentLockConflictError(f'当前版本已变更为 v{app.active_version}，请刷新后重新核对差异')
+        return app
+
+    async def preview_release(self, session: AsyncSession, app_id: UUID, data: ReleaseCreate) -> ReleasePreview:
+        app = await self._target(session, app_id, data.expected_active_version)
+        try:
+            if app.target_type == DeployTargetType.DOCKER_COMPOSE:
+                manifest = yaml.safe_load(data.artifact_content)
+                if not isinstance(manifest, dict) or not isinstance(manifest.get('services'), dict) or not manifest['services']:
+                    raise ValueError('Compose 清单需要至少一个 services 服务')
+            else:
+                cluster = await required(session, AssetK8sCluster, app.cluster_id)
+                scoped_manifests(data.artifact_content, app.namespace, cluster.allowed_namespaces)
+        except (yaml.YAMLError, KeyError, AttributeError, TypeError) as exc:
+            raise ValueError('请检查 YAML 语法、资源类型和目标命名空间') from exc
+        latest = await self._latest_release(session, app_id)
+        previous = await self._latest_succeeded_release(session, app_id)
+        diff, flags = _change_summary(previous, _mask_artifact(data.artifact_content, data.secret_vars),
+                                      _hash_secrets(data.secret_vars), (latest.version if latest else 0) + 1)
+        return ReleasePreview(active_version=app.active_version, artifact_unified_diff=diff, secret_change_flags=flags)
+
     async def deploy_release(
         self,
         session: AsyncSession,
@@ -116,25 +160,15 @@ class DeploymentService:
     ) -> DeploymentRelease:
         lock_ctx = self.lock_mgr.hold(app_id) if self.lock_mgr is not None else nullcontext()
         async with lock_ctx:
-            app_obj = await required(session, Application, app_id)
+            app_obj = await self._target(session, app_id, data.expected_active_version)
             latest_any = await self._latest_release(session, app_id)
             prev_ok = await self._latest_succeeded_release(session, app_id)
             next_version = (latest_any.version if latest_any else 0) + 1
 
             masked_artifact = _mask_artifact(data.artifact_content, data.secret_vars)
             masked_note = _mask_artifact(data.note, data.secret_vars)
-            prev_masked = prev_ok.masked_artifact if prev_ok else ''
-            unified_diff = ''.join(
-                difflib.unified_diff(
-                    prev_masked.splitlines(keepends=True),
-                    masked_artifact.splitlines(keepends=True),
-                    fromfile=f'v{prev_ok.version}' if prev_ok else 'none',
-                    tofile=f'v{next_version}',
-                )
-            )
             curr_hashes = _hash_secrets(data.secret_vars)
-            prev_hashes = prev_ok.secret_hashes if prev_ok else {}
-            secret_flags = _compute_secret_flags(prev_hashes, curr_hashes)
+            unified_diff, secret_flags = _change_summary(prev_ok, masked_artifact, curr_hashes, next_version)
             snapshot_blob = self.assets.vault.encrypt(
                 json.dumps(
                     {
@@ -209,8 +243,8 @@ class DeploymentService:
                 operator=operator,
                 note=masked_note,
             )
-            session.add(release)
             app_obj.active_version = next_version
+            session.add(release)
             if _record_manual_audit:
                 action_label = 'manual_rollback_release' if rollback_from_version else 'manual_deploy_release'
                 session.add(
@@ -224,9 +258,23 @@ class DeploymentService:
                         output=f'Published release v{next_version} for {app_obj.slug}',
                     )
                 )
+            # The change has been applied. Its immutable history must survive interrupted verification.
             await session.commit()
-            await session.refresh(release)
-            return release
+
+        if self.health_prober and app_obj.healthcheck_url:
+            await safe_log('部署指令执行完成，正在检查服务状态…')
+            observation = await self.health_prober.observe(session, app_obj)
+            if observation:
+                session.add(ReleaseHealth(release_id=release.id, **observation))
+                await session.commit()
+                label = '通过' if observation['healthy'] else '异常'
+                await safe_log(f'发布后检查{label}：{observation["detail"]}')
+            else:
+                await safe_log('检查期间版本或探测记录已更新，请在应用详情重新巡检')
+        else:
+            await safe_log('部署指令执行完成，未验证服务健康状态')
+        await session.refresh(release)
+        return release
 
     async def rollback_release(
         self,
@@ -235,6 +283,7 @@ class DeploymentService:
         target_version: int,
         operator: str,
         *,
+        expected_active_version: int | None = None,
         log_callback=None,
         _record_manual_audit: bool = True,
     ) -> DeploymentRelease:
@@ -251,6 +300,7 @@ class DeploymentService:
 
         payload = json.loads(self.assets.vault.decrypt(target.encrypted_snapshot))
         restored = ReleaseCreate(
+            expected_active_version=expected_active_version,
             artifact_content=payload['artifact_content'],
             env_vars=payload.get('env_vars', {}),
             secret_vars=payload.get('secret_vars', {}),
