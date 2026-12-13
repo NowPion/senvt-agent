@@ -1,0 +1,257 @@
+import asyncio
+from datetime import datetime, timedelta
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.engine import URL
+
+from app.db import utcnow
+from app.main import create_app
+from app.operations.inspections.schemas import StartInspection
+from app.operations.inspections.service import start_report
+from app.operations.schedules import backup
+from app.operations.schedules.models import Schedule, ScheduleRun
+from app.operations.schedules.rules import Rule, next_time
+from app.operations.schedules.service import run_once
+
+BASE = '/api/v1/schedules'
+INTERVAL = {'frequency': 'interval', 'minutes': 7, 'timezone': 'Asia/Shanghai'}
+
+
+@pytest.fixture
+async def plane(session_factory, master_key):
+    async def probe(_url):
+        return False, 'token=hidden-value'
+
+    return create_app(session_factory=session_factory, master_key=master_key, signing_key='local-test',
+                      webhook_token='local-test', probe_fn=probe)
+
+
+@pytest.fixture
+async def client(plane):
+    async with AsyncClient(transport=ASGITransport(app=plane), base_url='http://127.0.0.1') as http:
+        yield http
+
+
+def inspection(host, app=None):
+    return {'name': '晨间巡检', 'enabled': False, 'kind': 'inspection', 'rule': INTERVAL,
+            'inspection': {'host_ids': [str(host.id)], 'app_ids': [str(app.id)] if app else [],
+                           'thresholds': {'disk_pct': 78, 'memory_pct': 85, 'load_per_core': 2.4}}}
+
+
+@pytest.mark.parametrize('fields,after,expected', [
+    ({'frequency': 'daily', 'at': '02:30'}, '2026-03-08T06:30:00Z', '2026-03-09T06:30:00Z'),
+    ({'frequency': 'daily', 'at': '01:30'}, '2026-11-01T05:30:00Z', '2026-11-02T06:30:00Z'),
+    ({'frequency': 'weekly', 'at': '08:00', 'weekday': 0}, '2026-03-02T13:00:00Z', '2026-03-09T12:00:00Z'),
+    ({'frequency': 'interval', 'minutes': 7}, '2026-03-08T06:58:00Z', '2026-03-08T07:05:00Z'),
+])
+def test_calendar_avoids_dst_gaps_and_duplicate_times(fields, after, expected):
+    rule = Rule(timezone='America/New_York', **fields)
+    assert next_time(rule, datetime.fromisoformat(after)) == datetime.fromisoformat(expected)
+
+
+async def test_rejects_invalid_dates_targets_and_untyped_actions(client, sample_prod_host):
+    body = inspection(sample_prod_host)
+    for bad in [
+        {'kind': 'command'}, {'sql': 'arbitrary'}, {'inspection': {}}, {'retention': 3},
+        {'rule': {**INTERVAL, 'minutes': 0}}, {'rule': {**INTERVAL, 'timezone': '../bad'}},
+        {'rule': {'frequency': 'daily', 'at': '24:00', 'timezone': 'UTC'}},
+        {'inspection': {'host_ids': [str(sample_prod_host.id)], 'thresholds': {'disk_pct': 0}}},
+    ]:
+        assert (await client.post(BASE, json={**body, **bad})).status_code == 422
+    response = await client.post(BASE, json={**body, 'name': 'token=private-content'})
+    assert response.status_code == 422 and 'private-content' not in response.text
+    assert (await client.get(BASE)).json()['schedules'] == []
+
+
+async def test_manual_on_paused_uses_inventory_and_thresholds_then_keeps_history_after_delete(
+    client, plane, sample_prod_host, deployed_v1_v2_app,
+):
+    body = inspection(sample_prod_host, deployed_v1_v2_app)
+    task = (await client.post(BASE, json=body)).json()
+    url = f"{BASE}/{task['id']}"
+    assert task['next_run_at'] is None
+    assert (await client.post(f'{url}/run')).status_code == 202
+    assert (await client.post(f'{url}/run')).status_code == 409
+    assert (await client.delete(url)).status_code == 409
+    assert await run_once(plane.state.container, 'inspection')
+    page = (await client.get(BASE)).json()
+    run, = page['runs']
+    assert run['status'] == 'completed' and run['trigger'] == 'manual'
+    assert 'hidden-value' not in str(page)
+    assert page['schedules'][0]['next_run_at'] is None
+    report = (await client.get(f"/api/v1/inspections/{run['report_id']}")).json()
+    assert report['thresholds'] == body['inspection']['thresholds']
+    assert [(item['kind'], item['status']) for item in report['items']] == [('host', 'skipped'), ('app', 'critical')]
+    assert (await client.put(url, json={**body, 'name': '夜班巡检'})).json()['name'] == '夜班巡检'
+    assert (await client.patch(url, json={'enabled': True})).json()['next_run_at']
+    assert (await client.patch(url, json={'enabled': False})).json()['next_run_at'] is None
+    assert (await client.delete(url)).status_code == 204
+    page = (await client.get(BASE)).json()
+    assert page['schedules'] == [] and page['runs'][0]['name'] == '晨间巡检'
+
+
+async def test_timer_run_is_claimed_once_and_uses_edited_targets(client, plane, db_session, sample_prod_host):
+    body = {**inspection(sample_prod_host), 'enabled': True}
+    task = (await client.post(BASE, json=body)).json()
+    url = f"{BASE}/{task['id']}"
+    body['inspection']['thresholds']['disk_pct'] = 93
+    assert (await client.put(url, json=body)).json()['next_run_at'] == task['next_run_at']
+    scheduled = await db_session.get(Schedule, UUID(task['id']))
+    scheduled.next_run_at = utcnow() - timedelta(seconds=1)
+    await db_session.commit()
+    services = plane.state.container
+    claimed = await asyncio.gather(run_once(services, 'inspection'), run_once(services, 'inspection'))
+    assert sorted(claimed) == [False, True]
+    run, = (await client.get(BASE)).json()['runs']
+    assert run['status'] == 'completed' and run['trigger'] == 'timer'
+    report, = (await client.get('/api/v1/inspections')).json()
+    assert report['id'] == run['report_id'] and report['thresholds']['disk_pct'] == 93
+
+
+async def test_two_workers_coalesce_missed_ticks_and_record_busy(client, plane, db_session, sample_prod_host):
+    task = (await client.post(BASE, json={**inspection(sample_prod_host), 'enabled': True})).json()
+    scheduled = await db_session.get(Schedule, UUID(task['id']))
+    previous = utcnow() - timedelta(minutes=29)
+    scheduled.next_run_at = previous
+    await db_session.commit()
+    await start_report(db_session, StartInspection(host_ids=[sample_prod_host.id]))
+    services = plane.state.container
+    claimed = await asyncio.gather(run_once(services, 'inspection'), run_once(services, 'inspection'))
+    assert sorted(claimed) == [False, True]
+    page = (await client.get(BASE)).json()
+    run, = page['runs']
+    assert run['trigger'] == 'timer' and run['status'] == 'skipped' and '巡检' in run['message']
+    assert datetime.fromisoformat(page['schedules'][0]['next_run_at']) == previous + timedelta(minutes=35)
+
+
+async def test_restart_marks_abandoned_work_instead_of_replaying_it(client, plane, db_session, sample_prod_host):
+    task = (await client.post(BASE, json=inspection(sample_prod_host))).json()
+    run = (await client.post(f"{BASE}/{task['id']}/run")).json()
+    abandoned = await db_session.get(ScheduleRun, UUID(run['id']))
+    abandoned.status = 'running'
+    abandoned.started_at = utcnow() - timedelta(hours=1)
+    await db_session.commit()
+    assert not await run_once(plane.state.container, 'inspection')
+    result, = (await client.get(BASE)).json()['runs']
+    assert result['status'] == 'interrupted' and result['finished_at']
+    assert (await client.post(f"{BASE}/{task['id']}/run")).status_code == 202
+
+
+async def test_long_queued_result_is_retained_as_most_recent_completion(client, plane, db_session, sample_prod_host):
+    task = (await client.post(BASE, json=inspection(sample_prod_host))).json()
+    run = (await client.post(f"{BASE}/{task['id']}/run")).json()
+    queued = await db_session.get(ScheduleRun, UUID(run['id']))
+    now = utcnow()
+    queued.created_at = now - timedelta(hours=2)
+    for index in range(50):
+        completed = now - timedelta(minutes=50 - index)
+        db_session.add(ScheduleRun(schedule_id=queued.schedule_id, name=f'旧任务 {index}', kind='inspection',
+                                   timezone='UTC', trigger='timer', status='completed', message='巡检结束',
+                                   created_at=completed, started_at=completed, finished_at=completed))
+    await db_session.commit()
+    assert await run_once(plane.state.container, 'inspection')
+    results = (await client.get(BASE)).json()['runs']
+    assert len(results) == 50 and results[0]['id'] == run['id'] and results[0]['report_id']
+    assert results[-1]['name'] == '旧任务 1'
+
+
+async def test_backup_rejects_ambiguous_socket_target_before_writing(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    url = URL.create('postgresql+asyncpg', username='console', database='service')
+    with pytest.raises(backup.BackupError, match='主机'):
+        await backup.dump_database(url, uuid4(), 1)
+    assert not list(tmp_path.iterdir())
+
+
+async def test_backup_streams_private_archive_and_only_rotates_own_files(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(backup.shutil, 'which', lambda name: '/bin/docker' if name == 'docker' else None)
+    monkeypatch.setattr(backup.sys, 'platform', 'darwin')
+    url = URL.create('postgresql+asyncpg', username='console', password='test-only', host='127.0.0.1',
+                     port=5555, database='service')
+
+    class Process:
+        async def wait(self):
+            return 0
+
+    async def launch(*args, stdout, env, **kwargs):
+        assert 'postgres:16-alpine' in args and 'pg_dump' in args and '--format=custom' in args
+        assert 'test-only' not in str(args)
+        assert env['PGHOST'] == 'host.docker.internal' and env['PGPORT'] == '5555'
+        assert env['PGPASSWORD'] == url.password
+        stdout.write(b'PGDMParchive')
+        return Process()
+
+    monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
+    key = uuid4()
+    first = Path(await backup.dump_database(url, key, 1))
+    unrelated = first.parent / 'other.dump'
+    unrelated.write_bytes(b'keep')
+    other = Path(await backup.dump_database(url, uuid4(), 1))
+    restored = Path(await backup.dump_database(url.set(database='restored'), key, 1))
+    monkeypatch.setenv('PGPORT', '5555')
+    current = Path(await backup.dump_database(url._replace(port=None), key, 1))
+    assert restored.exists() and restored.parent != current.parent
+    assert current.read_bytes() == b'PGDMParchive' and current.stat().st_mode & 0o777 == 0o600
+    assert current.parent.stat().st_mode & 0o777 == 0o700
+    assert other.exists() and not first.exists() and unrelated.read_bytes() == b'keep'
+
+
+async def test_shutdown_stops_local_dump_and_releases_task(client, plane, tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(backup.shutil, 'which', lambda name: '/bin/pg_dump')
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    class Process:
+        returncode = None
+
+        def kill(self):
+            stopped.set()
+
+        async def wait(self):
+            started.set()
+            await stopped.wait()
+            return -9
+
+    async def launch(*args, stdout, **kwargs):
+        stdout.write(b'PGDMPpartial')
+        return Process()
+
+    monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
+    task = (await client.post(BASE, json={'name': '关闭测试', 'kind': 'backup', 'enabled': False,
+                                         'rule': INTERVAL, 'retention': 3})).json()
+    url = f"{BASE}/{task['id']}/run"
+    await client.post(url)
+    worker = asyncio.create_task(run_once(plane.state.container, 'backup'))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+    finally:
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+    run, = (await client.get(BASE)).json()['runs']
+    assert stopped.is_set() and run['status'] == 'interrupted'
+    assert not [entry for entry in tmp_path.rglob('*') if entry.is_file()]
+    assert (await client.post(url)).status_code == 202
+
+
+async def test_failed_dump_is_not_published_or_logged_with_credentials(client, plane, tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(backup.shutil, 'which', lambda name: '/bin/pg_dump')
+
+    async def launch(*args, stdout, **kwargs):
+        stdout.write(b'PGDMPpartial')
+        raise OSError('password=do-not-show')
+
+    monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
+    task = (await client.post(BASE, json={'name': '本机备份', 'kind': 'backup', 'enabled': False,
+                                         'rule': INTERVAL, 'retention': 3})).json()
+    await client.post(f"{BASE}/{task['id']}/run")
+    assert await run_once(plane.state.container, 'backup')
+    run, = (await client.get(BASE)).json()['runs']
+    assert run['status'] == 'failed' and run['backup_path'] is None
+    assert 'do-not-show' not in str(run) + caplog.text
+    assert not [entry for entry in tmp_path.rglob('*') if entry.is_file()]

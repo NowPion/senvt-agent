@@ -10,6 +10,8 @@ from sqlalchemy import select, text
 
 from app.db import Base
 from app.deployments.models import Application
+from app.operations.monitor.service import monitor_loop
+from app.operations.schedules.service import scheduler_loop
 from app.runtime.container import AppContainer
 
 logger = logging.getLogger(__name__)
@@ -63,6 +65,12 @@ class MonitoringLoop:
         await asyncio.gather(*active, return_exceptions=True)
 
 
+async def _stop_personal_tasks(tasks: list[asyncio.Task]) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, interval_seconds):
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -90,6 +98,10 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
                 runner = services.diagnosis_runner
                 runner.checkpointer = saver
                 runner.graph = runner._compile_graph()
+            if engine is not None:
+                # Both loops are idle until the owner opts in. Manual-only preview still runs saved tasks.
+                tasks = [asyncio.create_task(loop(services), name=loop.__name__) for loop in (scheduler_loop, monitor_loop)]
+                stack.push_async_callback(_stop_personal_tasks, tasks)
             if run_prober:
                 monitor = MonitoringLoop(services, interval_seconds)
                 stack.push_async_callback(monitor.stop, asyncio.create_task(monitor.run()))

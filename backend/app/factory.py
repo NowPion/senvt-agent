@@ -6,6 +6,7 @@ from redis.asyncio import from_url as redis_from_url
 from app.agents.backends import AgentBackends, build_default_backends
 from app.agents.graph import DiagnosisRunner
 from app.api import approvals as approvals_api
+from app.api import automation, databases, logs, monitor, schedules, terminal
 from app.api import apps as apps_api
 from app.api import assets as assets_api
 from app.api import copilot as copilot_api
@@ -172,4 +173,6 @@ def create_app(
     fastapi_app.include_router(approvals_api.router)
     fastapi_app.include_router(overview_api.router)
     fastapi_app.include_router(metrics_api.router)
+    for module in (terminal, logs, monitor, databases, schedules, automation):
+        fastapi_app.include_router(module.router)
     return fastapi_app
