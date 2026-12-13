@@ -102,15 +102,17 @@ onUnmounted(() => {
         </div>
       </div>
     </aside>
-    <main id="main" tabindex="-1" @focusin="moreOpen = false"><RouterView /></main>
+    <main id="main" tabindex="0" @focusin="moreOpen = false">
+      <div class="flow-root"><RouterView /></div>
+    </main>
   </div>
 </template>
 
 <style scoped>
-.workspace { display:grid; grid-template-columns:clamp(210px, 17vw, 254px) minmax(0, 1fr); min-height:100dvh }
+.workspace { display:grid; grid-template-columns:clamp(210px, 17vw, 254px) minmax(0, 1fr); grid-template-rows:minmax(0,1fr); height:100dvh }
 .skip { position:fixed; left:16px; top:-100px; z-index:100; padding:10px 16px; border-radius:12px; background:var(--surface) }
 .skip:focus { top:12px }
-.sidebar { position:sticky; top:0; display:flex; flex-direction:column; border-right:1px solid var(--line); background:var(--sidebar); height:100dvh; overflow:auto; padding:0 14px max(20px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left)) }
+.sidebar { display:flex; flex-direction:column; border-right:1px solid var(--line); background:var(--sidebar); overflow:auto; overscroll-behavior-y:contain; padding:0 14px max(20px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left)) }
 .brand, nav a, .connection, .more { display:flex; align-items:center; gap:12px }
 .brand { gap:10px; margin:32px 10px 6px; font-size:1.3rem; font-weight:730; letter-spacing:-.7px; min-height:44px }
 .brand svg { color:white; background:linear-gradient(160deg,#3da1ff,var(--blue) 72%); box-shadow:0 3px 8px #007aff24; border-radius:10px; flex:none }
@@ -138,7 +140,33 @@ nav a.selected { background:var(--selection); color:var(--accent); font-weight:6
 .offline { color:var(--danger) }
 .offline::before { background:var(--red) }
 .more, .short, .backdrop { display:none }
-main { width:100%; min-width:0; max-width:1600px; margin:0 auto; padding:clamp(24px,2.4vw,40px) max(clamp(20px,3vw,48px),env(safe-area-inset-right)) 48px; outline:none }
+main {
+  --top-inset:clamp(24px,2.4vw,40px);
+  width:100%; min-width:0; min-height:0; max-width:1600px; margin:0 auto;
+  padding:var(--top-inset) max(clamp(20px,3vw,48px),env(safe-area-inset-right)) 48px;
+  overflow:auto; overscroll-behavior-y:contain;
+}
+main:focus-visible { outline-offset:-3px }
+@media (min-width:1024px) and (min-height:600px) {
+  main { padding-top:0; scroll-padding-top:calc(var(--top-inset) + 9rem) }
+  main :deep(.page-head) {
+    position:sticky; top:0; z-index:2; background:var(--canvas);
+    padding-block:var(--top-inset) 16px; margin-bottom:8px;
+  }
+}
+@media (min-width:1024px) {
+  .brand { margin-top:15px }
+  .group-title { margin-top:15px }
+  .links { gap:2px }
+  nav a { min-height:43px }
+  .preferences { padding-top:14px }
+}
+@media (min-width:1024px) and (max-height:860px) {
+  .brand { margin-block:8px 0 }
+  .group-title { margin-block:10px 2px }
+  nav a { min-height:38px; padding-block:4px }
+  .preferences { gap:8px }
+}
 @media (max-width:1023px) {
   .workspace { grid-template-columns:calc(88px + env(safe-area-inset-left)) minmax(0,1fr) }
   .brand > span, .full, .group-title { display:none }
@@ -151,14 +179,14 @@ main { width:100%; min-width:0; max-width:1600px; margin:0 auto; padding:clamp(2
   .connection { flex-direction:column; font-size:.75rem; padding-inline:0; text-align:center }
 }
 @media (max-width:767px) {
-  .workspace { display:block }
-  .sidebar { position:static; flex-direction:row; align-items:center; justify-content:space-between; height:auto; overflow:visible; background:none; border:none; padding:calc(7px + env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) 0 max(18px,env(safe-area-inset-left)) }
+  .workspace { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr) }
+  .sidebar { flex-direction:row; align-items:center; justify-content:space-between; overflow:visible; background:none; border:none; padding:calc(7px + env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) 0 max(18px,env(safe-area-inset-left)) }
   .brand { margin:0; font-size:1.0625rem; gap:8px }
   .brand > span { display:inline }
   .brand svg { width:29px; height:29px; border-radius:8px }
   .preferences { flex-direction:row-reverse; align-items:center; padding:0; margin:0; gap:14px }
   .connection { flex-direction:row; padding:0; gap:7px }
-  main { padding:14px max(16px,env(safe-area-inset-right)) var(--dock-space) max(16px,env(safe-area-inset-left)) }
+  main { padding:14px max(16px,env(safe-area-inset-right)) var(--dock-space) max(16px,env(safe-area-inset-left)); scroll-padding-bottom:var(--dock-space) }
   nav, .secondary .links { border:1px solid var(--glass-edge); background:var(--glass); box-shadow:var(--floating-shadow); -webkit-backdrop-filter:blur(24px) saturate(155%); backdrop-filter:blur(24px) saturate(155%) }
   nav { position:fixed; z-index:35; inset:auto max(12px,env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left)); max-width:460px; margin:auto; display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); padding:5px; border-radius:38px }
   .primary, .primary .links { display:contents }
@@ -171,7 +199,7 @@ main { width:100%; min-width:0; max-width:1600px; margin:0 auto; padding:clamp(2
   .secondary a { flex-direction:row; gap:7px; justify-content:flex-start; font-size:.875rem; padding:9px 8px; color:var(--ink) }
   .secondary .short { display:none }
   .secondary .full { display:block }
-  .backdrop { display:block; position:fixed; inset:0; z-index:34; background:rgb(10 16 26 / .16) }
+  .backdrop { display:block; position:fixed; inset:0; z-index:34; background:rgb(10 16 26 / .16); touch-action:none }
 }
 @media (max-width:429px) {
   .brand-detail { display:none }

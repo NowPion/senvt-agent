@@ -17,10 +17,50 @@ export const routes: RouteRecordRaw[] = [
   { path: '/:unknown(.*)*', redirect: '/' },
 ];
 
+const history = createWebHistory();
+const scrollTops = new Map<number, number>();
+let position = Number(history.state.position);
+let cancelRestore: (() => void) | undefined;
+
+function restorePane(main: HTMLElement, top: number) {
+  main.scrollTop = top;
+  if (main.scrollTop >= top - 1) return;
+
+  // The loading state may be shorter than the saved offset. Wait for the routed content to grow.
+  const events = new AbortController();
+  const observer = new ResizeObserver(() => {
+    main.scrollTop = top;
+    if (main.scrollTop >= top - 1) stop();
+  });
+  function stop() {
+    observer.disconnect();
+    events.abort();
+    cancelRestore = undefined;
+  }
+  cancelRestore = stop;
+  for (const type of ['wheel', 'pointerdown', 'keydown']) {
+    main.addEventListener(type, stop, { passive: true, signal: events.signal });
+  }
+  observer.observe(main.firstElementChild!);
+}
+
 export const router = createRouter({
-  history: createWebHistory(), routes,
+  history, routes,
   scrollBehavior(to, from, saved) {
-    if (saved) return saved;
-    if (to.path !== from.path) return { top: 0 };
+    if (!saved && to.path === from.path) return;
+    const main = document.getElementById('main');
+    if (main) restorePane(main, saved ? scrollTops.get(position) ?? 0 : 0);
   },
+});
+
+// Vue Router saves window offsets. Capture the outgoing pane before RouterView replaces its content.
+router.afterEach((_to, _from, failure) => {
+  if (failure) return;
+  cancelRestore?.();
+  const next = Number(history.state.position);
+  if (next === position) return;
+  const top = document.getElementById('main')?.scrollTop;
+  if (top) scrollTops.set(position, top);
+  else scrollTops.delete(position);
+  position = next;
 });

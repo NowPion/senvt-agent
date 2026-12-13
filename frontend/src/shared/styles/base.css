@@ -64,6 +64,7 @@
   --segment-active: #535358;
 }
 @media (prefers-reduced-transparency: reduce) { :root { --glass:var(--surface) } }
+html, body { overflow:hidden; overscroll-behavior-y:none }
 html { background:var(--canvas); -webkit-text-size-adjust:100% }
 body { margin:0; color:var(--ink); font: .9375rem/1.5 var(--font-ui); -webkit-font-smoothing:antialiased; font-variant-numeric:tabular-nums }
 button:not(:disabled), summary, select { cursor:pointer }
@@ -92,7 +93,6 @@ a { text-decoration:none }
 .segmented-btn:hover { background:var(--fill) }
 .segmented-btn.is-active { background:var(--segment-active); box-shadow:var(--pressed-shadow); font-weight:640 }
 @media (max-width:767px) {
-  html { scroll-padding-bottom:var(--dock-space) }
   :root { --panel-radius:18px }
   .panel-head { padding:13px 16px; gap:10px }
   .page-head { margin-bottom:18px }
