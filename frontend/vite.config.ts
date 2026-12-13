@@ -2,6 +2,8 @@ import { defineConfig } from 'vitest/config';
 import vue from '@vitejs/plugin-vue';
 import tailwindcss from '@tailwindcss/vite';
 
+const apiOrigin = process.env.VITE_API_ORIGIN || 'http://127.0.0.1:8000';
+
 export default defineConfig({
   plugins: [vue(), tailwindcss()],
   server: {
@@ -9,11 +11,12 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8000',
+        target: apiOrigin,
         changeOrigin: true,
       },
+      '/metrics': { target: apiOrigin, changeOrigin: true },
       '/healthz': {
-        target: 'http://127.0.0.1:8000',
+        target: apiOrigin,
         changeOrigin: true,
       },
     },

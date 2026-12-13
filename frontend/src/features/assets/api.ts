@@ -1,0 +1,31 @@
+import { request, requestVoid } from '../../shared/api/http';
+import type { HostCapabilities, HostRead, RegistryRead, K8sClusterRead, DatasourceRead, AlertWebhookRead } from './types';
+
+export const assetsApi = {
+  listHosts: () => request<HostRead[]>('/api/v1/assets/hosts'),
+  createHost: (payload: Record<string, unknown>) =>
+    request<HostRead>('/api/v1/assets/hosts', { method: 'POST', body: JSON.stringify(payload) }),
+  probeHost: (hostId: string) =>
+    request<HostCapabilities>(`/api/v1/assets/hosts/${hostId}/probe`, { method: 'POST' }),
+  deleteHost: (hostId: string) => requestVoid(`/api/v1/assets/hosts/${hostId}`, { method: 'DELETE' }),
+  listRegistries: () => request<RegistryRead[]>('/api/v1/assets/registries'),
+  createRegistry: (payload: Record<string, unknown>) =>
+    request<RegistryRead>('/api/v1/assets/registries', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteRegistry: (registryId: string) => requestVoid(`/api/v1/assets/registries/${registryId}`, { method: 'DELETE' }),
+  listK8sClusters: () => request<K8sClusterRead[]>('/api/v1/assets/k8s-clusters'),
+  createK8sCluster: (payload: Record<string, unknown>) =>
+    request<K8sClusterRead>('/api/v1/assets/k8s-clusters', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteK8sCluster: (clusterId: string) => requestVoid(`/api/v1/assets/k8s-clusters/${clusterId}`, { method: 'DELETE' }),
+  listDatasources: () => request<DatasourceRead[]>('/api/v1/assets/datasources'),
+  createDatasource: (payload: Record<string, unknown>) =>
+    request<DatasourceRead>('/api/v1/assets/datasources', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteDatasource: (datasourceId: string) =>
+    requestVoid(`/api/v1/assets/datasources/${datasourceId}`, { method: 'DELETE' }),
+
+  listAlertWebhooks: () => request<AlertWebhookRead[]>('/api/v1/notifications/webhooks'),
+  createAlertWebhook: (payload: { name: string; provider: string; url: string; enabled?: boolean }) =>
+    request<AlertWebhookRead>('/api/v1/notifications/webhooks', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteAlertWebhook: (webhookId: string) => requestVoid(`/api/v1/notifications/webhooks/${webhookId}`, { method: 'DELETE' }),
+  testAlertWebhook: (webhookId: string) =>
+    request<{ ok: boolean; detail: string }>(`/api/v1/notifications/webhooks/${webhookId}/test`, { method: 'POST' }),
+};
