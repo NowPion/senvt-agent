@@ -8,7 +8,7 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 from sqlalchemy.ext.asyncio import AsyncSession
 import yaml
 
-from app.assets.kubernetes import inline_kubeconfig
+from app.integrations.kubernetes import inline_kubeconfig
 from app.assets.service import AssetService
 from app.config import Settings
 from app.gateway.policy import sanitize_and_wrap_tool_output

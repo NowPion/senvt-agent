@@ -5,8 +5,9 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.apps import ApplicationRead
-from app.api.deps import AppContainer, get_container, get_session
-from app.assets.host_ops import ContainerLogsResponse, HostCommandResponse, HostLiveSnapshot
+from app.api.deps import get_container, get_session
+from app.runtime.container import AppContainer
+from app.operations.hosts.models import ContainerLogsResponse, HostCommandResponse, HostLiveSnapshot
 
 router = APIRouter(prefix='/api/v1/hosts', tags=['host-ops'])
 

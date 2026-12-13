@@ -8,7 +8,8 @@ from langchain_core.tools import BaseTool, StructuredTool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assets.models import AssetHost
-from app.assets.service import AssetService, ssh_connection
+from app.assets.service import AssetService
+from app.integrations.ssh import ssh_connection
 from app.db import required
 from app.gateway.policy import PolicyEngine, RiskLevel, sanitize_and_wrap_tool_output
 

@@ -6,7 +6,8 @@ import pytest
 
 from app.approvals.models import AuditLog, TicketStatus
 from app.approvals.service import ApprovalService
-from app.assets.host_ops import HostOpsService, parse_containers, parse_live_metrics
+from app.operations.hosts.service import HostOpsService
+from app.operations.hosts.parsers import parse_containers, parse_live_metrics
 from app.assets.models import EnvironmentType
 from app.copilot.service import CopilotService
 from app.gateway.executor import ControlledExecutor

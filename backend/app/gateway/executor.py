@@ -15,9 +15,10 @@ from app.approvals.service import (
     OneTimeExecutionToken,
     StructuredActionPayload,
 )
-from app.assets.kubernetes import kube_api
+from app.integrations.kubernetes import kube_api
 from app.assets.models import AssetHost
-from app.assets.service import AssetService, ssh_connection
+from app.assets.service import AssetService
+from app.integrations.ssh import ssh_connection
 from app.db import required, utcnow
 from app.deployments.service import DeploymentService
 from app.gateway.policy import PolicyEngine, RemediationActionType, RiskLevel

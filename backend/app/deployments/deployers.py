@@ -10,9 +10,9 @@ import asyncssh
 import yaml
 from kubernetes_asyncio import client
 
-from app.assets.kubernetes import kube_api
+from app.integrations.kubernetes import kube_api
 from app.assets.models import AssetHost, AssetK8sCluster
-from app.assets.service import ssh_connection
+from app.integrations.ssh import ssh_connection
 from app.db import required
 
 
