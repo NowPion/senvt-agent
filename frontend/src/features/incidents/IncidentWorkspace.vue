@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useIncidentStore } from './store';
 import { useAppTarget, useTargets } from './useTargets';
 import IncidentQueue from './IncidentQueue.vue';
 import IncidentDetail from './IncidentDetail.vue';
 
-const props = defineProps<{ incidentId: string; appId: string; start?: boolean }>();
+const props = defineProps<{ incidentId: string; appId: string; initialHost: string; prompt: string; start?: boolean }>();
 const emit = defineEmits<{ select: [id: string] }>();
 const store = useIncidentStore();
 const { apps, hosts, clusters, errors, loading, load } = useTargets(true);
@@ -16,16 +16,22 @@ const submitError = ref('');
 const showForm = ref(false);
 let revision = 0;
 
-watch([() => props.incidentId, () => props.appId, () => props.start], ([incidentId, prefill, start]) => {
-  ++revision;
-  submitting.value = false;
-  submitError.value = query.value = '';
-  chooseApp(prefill);
-  showForm.value = !!prefill || !!start;
-  const id = incidentId || (!showForm.value && store.activeIncident?.id);
-  if (id) void store.selectIncident(id);
-  else store.clearSelection();
-}, { immediate: true });
+const missingHost = computed(() => !!hostId.value && !hosts.value.some(item => item.id === hostId.value));
+const invalidTarget = computed(() => (!!appId.value && !app.value) || missingHost.value);
+
+watch([() => props.incidentId, () => props.appId, () => props.start, () => props.initialHost, () => props.prompt],
+  ([incidentId, prefill, start, initialHost, prompt]) => {
+    ++revision;
+    submitting.value = false;
+    submitError.value = '';
+    query.value = start && !incidentId ? prompt.slice(0, 4000) : '';
+    chooseApp(prefill);
+    if (start && !incidentId && !prefill && initialHost) hostId.value = initialHost;
+    showForm.value = !!prefill || !!start;
+    const id = incidentId || (!showForm.value && store.activeIncident?.id);
+    if (id) void store.selectIncident(id);
+    else store.clearSelection();
+  }, { immediate: true });
 
 void store.loadIncidents();
 onBeforeUnmount(() => {
@@ -45,7 +51,7 @@ function onEnter(event: KeyboardEvent) {
 }
 
 async function investigate() {
-  if (!query.value.trim() || submitting.value || (appId.value && !app.value)) return;
+  if (!query.value.trim() || submitting.value || invalidTarget.value) return;
   const current = revision;
   submitting.value = true;
   submitError.value = '';
@@ -91,9 +97,10 @@ async function investigate() {
         </div>
         <p v-if="appId && !loading && !app" role="alert" class="text-[var(--danger)]">应用不可用，请重新选择或清除应用。</p>
         <p v-else-if="appId" class="muted text-sm">目标跟随应用绑定，清除应用后可单独指定主机或集群。</p>
+        <p v-else-if="missingHost && !loading" role="alert" class="text-[var(--danger)]">主机不可用，请重新选择或清除主机。</p>
         <div class="flex flex-wrap gap-2">
-          <el-input v-model="query" data-testid="investigation-input" class="flex-1 min-w-40" aria-label="故障描述" aria-describedby="investigation-hint" placeholder="描述故障现象" :disabled="submitting" @keydown.enter="onEnter" />
-          <el-button data-testid="investigate" type="primary" :loading="submitting" :disabled="!query.trim() || (!!appId && !app)" @click="investigate()">开始诊断</el-button>
+          <el-input v-model="query" :maxlength="4000" data-testid="investigation-input" class="flex-1 min-w-40" aria-label="故障描述" aria-describedby="investigation-hint" placeholder="描述故障现象" :disabled="submitting" @keydown.enter="onEnter" />
+          <el-button data-testid="investigate" type="primary" :loading="submitting" :disabled="!query.trim() || invalidTarget" @click="investigate()">开始诊断</el-button>
         </div>
         <p id="investigation-hint" class="muted text-sm">请说明发生时间和影响范围，例如“14:30 发布后，订单接口持续返回 502”。</p>
         <p v-if="submitError" role="alert" class="text-[var(--danger)]">诊断提交失败：{{ submitError }}</p>

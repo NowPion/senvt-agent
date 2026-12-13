@@ -77,6 +77,26 @@ describe('workbench selection and resumption', () => {
     } finally { wrapper.unmount(); }
   });
 
+  it('keeps inspection evidence editable and blocks submitting an unavailable host', async () => {
+    vi.mocked(api.listHosts).mockResolvedValue([{ id: 'h1', name: 'node', ip: '10.0.1.10', port: 22, env: 'prod',
+      host_key_fingerprint: 'test', capabilities: null, username: 'ops', auth_type: 'password', use_sudo: false, secret_masked: '******' }]);
+    const submit = vi.spyOn(api, 'investigateManually').mockRejectedValue(new Error('offline'));
+    const { wrapper, router } = await openPage('/workbench?mode=incidents&new=1&hostId=removed&prompt=disk');
+    try {
+      expect(wrapper.get('[data-testid="investigate"]').attributes('disabled')).toBeDefined();
+      await router.push('/workbench?mode=incidents&new=1&hostId=h1&prompt=disk%2092%25');
+      await flushPromises();
+      expect((wrapper.get(investigationInput).element as HTMLInputElement).value).toBe('disk 92%');
+      expect(submit).not.toHaveBeenCalled();
+      await wrapper.get(investigationInput).setValue('disk 92% since noon');
+      await wrapper.get('[data-testid="investigate"]').trigger('click');
+      await flushPromises();
+      expect(submit).toHaveBeenCalledWith({ query: 'disk 92% since noon', app_id: null, host_id: 'h1', cluster_id: null });
+      await router.push('/workbench?mode=incidents&new=1');
+      expect((wrapper.get(investigationInput).element as HTMLInputElement).value).toBe('');
+    } finally { wrapper.unmount(); }
+  });
+
   it('replaces both target fields when the manual investigation changes from host app to cluster app', async () => {
     const common = { env: 'dev' as const, registry_id: null, datasource_id: null, namespace: 'default', healthcheck_url: null, active_version: 1, created_at: timestamp };
     vi.mocked(api.listApps).mockResolvedValue([

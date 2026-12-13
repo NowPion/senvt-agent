@@ -4,6 +4,7 @@ import { deploymentsApi } from '../features/deployments/api';
 import { hostOpsApi } from '../features/host-ops/api';
 import { copilotApi } from '../features/copilot/api';
 import { incidentsApi } from '../features/incidents/api';
+import { inspectionsApi } from '../features/inspections/api';
 import { approvalsApi } from '../features/approvals/api';
 import { overviewApi } from '../features/overview/api';
 
@@ -14,6 +15,7 @@ export const api = {
   ...hostOpsApi,
   ...copilotApi,
   ...incidentsApi,
+  ...inspectionsApi,
   ...approvalsApi,
   ...overviewApi,
 };

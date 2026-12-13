@@ -36,6 +36,7 @@ function navigate(next: LocationQuery, replace = false) {
       </div>
     </header>
     <IncidentWorkspace v-if="mode === 'incidents'" :incident-id="param('incidentId')" :app-id="param('appId')" :start="param('new') === '1'"
+      :initial-host="param('hostId')" :prompt="param('prompt')"
       @select="(incidentId) => navigate({ mode: 'incidents', incidentId })" />
     <CopilotWorkspace v-else :session-id="param('sessionId')" :host-id="param('hostId')" :prompt="param('prompt')" :fresh="param('new') === '1'"
       @select="(sessionId, replace) => navigate(sessionId ? { mode: 'copilot', sessionId } : { mode: 'copilot', new: '1' }, replace)" />

@@ -12,6 +12,7 @@ from app.api import assets as assets_api
 from app.api import copilot as copilot_api
 from app.api import host_ops as host_ops_api
 from app.api import incidents as incidents_api
+from app.api import inspections as inspections_api
 from app.api import notifications as notifications_api
 from app.api import webhooks as webhooks_api
 from app.api import overview as overview_api
@@ -174,6 +175,7 @@ def create_app(
     fastapi_app.include_router(apps_api.router)
     fastapi_app.include_router(webhooks_api.router)
     fastapi_app.include_router(incidents_api.router)
+    fastapi_app.include_router(inspections_api.router)
     fastapi_app.include_router(approvals_api.router)
     fastapi_app.include_router(overview_api.router)
     fastapi_app.include_router(metrics_api.router)

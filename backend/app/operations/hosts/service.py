@@ -19,6 +19,7 @@ from app.gateway.policy import PolicyEngine, RemediationActionType, RiskLevel
 from app.security.vault import scrub_sensitive_text
 from app.operations.hosts.models import ContainerLogsResponse, HostCommandResponse, HostLiveSnapshot
 from app.operations.hosts.parsers import _validate_container_name, parse_containers, parse_live_metrics
+from app.operations.hosts.vitals import Vitals, parse_vitals
 
 CommandExecutorFn = Callable[[str], Awaitable[tuple[int, str]]]
 
@@ -54,6 +55,14 @@ class HostOpsService:
                 return (res.exit_status if res.exit_status is not None else 0), out
 
             return list(await asyncio.gather(*(_one(c) for c in commands)))
+
+    async def collect_vitals(self, session: AsyncSession, host: AssetHost) -> Vitals:
+        if not host.host_key_fingerprint:
+            raise ValueError('请先在基础设施完成主机连通探测')
+        commands = ['cat /proc/loadavg', 'getconf _NPROCESSORS_ONLN', 'cat /proc/meminfo', 'df -Pk /']
+        if (host.capabilities or {}).get('has_docker'):
+            commands.append("docker ps -a --format '{{.Names}}|{{.State}}|{{.Status}}'")
+        return parse_vitals(await self._run_batch(session, host.id, commands))
 
     async def get_live_snapshot(self, session: AsyncSession, host_id: UUID) -> HostLiveSnapshot:
         host = await required(session, AssetHost, host_id)
