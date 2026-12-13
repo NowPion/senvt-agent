@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import type { AppSummary, Overview } from './types';
 import { localTime } from '../../shared/time';
+import { releaseLabel } from './status';
 import AppIcon from '../../shared/AppIcon.vue';
 
 const props = defineProps<{ apps: AppSummary[]; releases: Overview['releases'] }>();
@@ -20,8 +21,7 @@ const changes = computed(() => {
         <RouterLink :to="{ name: 'apps', query: { appId: item.app_id } }">
           <div class="version"><strong>{{ item.name }}</strong><span>v{{ item.version }}</span></div>
           <div class="state" :class="{ warning: item.status === 'failed' || item.health?.healthy === false }">
-            <template v-if="item.rollback_from_version">回滚至 v{{ item.rollback_from_version }} · </template>
-            {{ item.status === 'failed' ? '部署失败' : item.health?.healthy === false ? '发布后检查异常' : item.health?.healthy ? '发布后检查通过' : '已下发，未验证' }}
+            {{ releaseLabel(item) }}
           </div>
           <p>{{ localTime(item.created_at) }} · {{ item.operator }}</p>
         </RouterLink>

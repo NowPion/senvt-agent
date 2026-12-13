@@ -6,6 +6,7 @@ import { localTime } from '../shared/time';
 import AppIcon from '../shared/AppIcon.vue';
 import ReleaseFeed from '../features/overview/ReleaseFeed.vue';
 import ServiceRoster from '../features/overview/ServiceRoster.vue';
+import HandoverDialog from '../features/overview/HandoverDialog.vue';
 
 const { data, loading, error, refreshedAt, refresh } = useOverview();
 const env = ref('');
@@ -52,7 +53,7 @@ function clearFilter() {
     </div>
     <template v-if="data">
       <div class="filters">
-        <el-input v-model="search" clearable aria-label="搜索应用或待办" placeholder="搜索应用或待办" type="search">
+        <el-input v-model="search" clearable aria-label="搜索应用、待办或负责人" placeholder="搜索应用、待办或负责人" type="search">
           <template #prefix><AppIcon name="search" /></template>
         </el-input>
         <label>
@@ -77,9 +78,12 @@ function clearFilter() {
       <div class="board">
         <div class="primary">
           <section class="panel">
-            <div class="panel-head">
+            <div class="panel-head queue-head">
               <h2>待办队列</h2>
-              <button v-if="search || filter || env" class="reset" @click="clearFilter">清除筛选</button>
+              <div class="queue-tools">
+                <button v-if="search || filter || env" class="reset" @click="clearFilter">清除筛选</button>
+                <HandoverDialog :data="data" :env="env" :stale="!!error" />
+              </div>
             </div>
             <div v-if="visible.length" class="tasks">
               <RouterLink v-for="item in visible" :key="item.kind + item.id" :to="item.to" class="task">
@@ -94,7 +98,7 @@ function clearFilter() {
               <template v-else><span class="done"><AppIcon name="check" /></span>当前没有待处理的故障、异常检查或审批。</template>
             </div>
           </section>
-          <ServiceRoster :apps="apps" :as-of="data.updated_at">
+          <ServiceRoster :apps="apps" :as-of="data.updated_at" :env="env">
             <div v-if="!data.apps.length && !search && !env" class="setup">
               <span class="layers"><AppIcon name="apps" /></span>
               <div>
@@ -125,7 +129,9 @@ function clearFilter() {
 </template>
 
 <style scoped>
-.head-tools, .filters, .coverage, .coverage a, .fetch-error, .setup, .helper { display:flex; align-items:center; gap:12px }
+.head-tools, .filters, .coverage, .coverage a, .fetch-error, .setup, .helper, .queue-tools { display:flex; align-items:center; gap:12px }
+.queue-head { padding-block:7px; gap:4px 10px }
+.queue-tools { margin-left:auto; flex-wrap:wrap }
 .page-head p span::before { content:'·'; margin-inline:6px }
 .reload.el-button, .start { height:42px; border:none; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; gap:6px }
 .reload.el-button { width:42px; background:var(--surface); color:var(--accent); box-shadow:var(--panel-shadow); padding:0; font-size:1.22rem }
