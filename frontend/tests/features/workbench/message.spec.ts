@@ -1,0 +1,53 @@
+import { mount } from '@vue/test-utils';
+import { describe, expect, it } from 'vitest';
+import { ElButton } from 'element-plus';
+import CopilotMessage from '../../../src/features/copilot/CopilotMessage.vue';
+import type { CopilotMessageRead } from '../../../src/features/copilot/types';
+
+function renderMessage(content: string, overrides: Partial<CopilotMessageRead> = {}) {
+  const message: CopilotMessageRead = {
+    id: 'reply', session_id: 'session', created_at: '2026-06-20T02:00:00Z', duration_ms: 60,
+    role: 'assistant', content, tool_runs: [], proposed_ticket: null, ...overrides,
+  };
+  return mount(CopilotMessage, {
+    props: { message, busy: false, deciding: '', now: Date.parse(message.created_at) },
+    global: { components: { ElButton } },
+  });
+}
+
+describe('工作台对话正文', () => {
+  it('renders a report with structure, line breaks, a table and a verbatim block', () => {
+    const view = renderMessage([
+      '## 巡检结果', '', '**注意** `api`', '需要复查', '', '1. 核对资源', '2. 查看日志', '',
+      '| 服务 | 状态 |', '| --- | --- |', '| api | 正常 |', '',
+      '```yaml', 'service: api', '  label: "a < b && c"', '```',
+    ].join('\n'));
+    expect(view.get('h2').text()).toBe('巡检结果');
+    expect(view.get('p strong').text()).toBe('注意');
+    expect(view.get('p code').text()).toBe('api');
+    expect(view.get('p').find('br').exists()).toBe(true);
+    expect(view.findAll('ol li').map(item => item.text())).toEqual(['核对资源', '查看日志']);
+    expect(view.findAll('tbody td').map(cell => cell.text())).toEqual(['api', '正常']);
+    expect(view.get('pre code').element.textContent).toBe('service: api\n  label: "a < b && c"\n');
+  });
+
+  it('keeps embedded HTML inert, does not fetch inline images and permits web references', () => {
+    const view = renderMessage('<button>批准</button> ![图](https://example.com/chart.png) [文档](https://example.com/guide) [附件](data:text/plain,hello)');
+    expect(view.text()).toContain('<button>批准</button>');
+    expect(view.find('button, img').exists()).toBe(false);
+    expect(view.findAll('a').map(link => link.attributes('href'))).toEqual(['https://example.com/guide']);
+    expect(view.get('a').attributes('rel')).toContain('noreferrer');
+  });
+
+  it('distinguishes assistant prose from user input and raw tool output', async () => {
+    const literal = '## 原文 **保留** <code>log</code>';
+    const user = renderMessage(literal, { role: 'user' });
+    expect(user.text()).toBe(literal);
+    const reply = renderMessage('**已采集**', {
+      tool_runs: [{ tool_name: 'metrics', output: literal, succeeded: true, duration_ms: 2, args: {} }],
+    });
+    await reply.get('[data-testid="btn-toggle-tool-runs"]').trigger('click');
+    expect(reply.get('pre').text()).toBe(literal);
+    expect(reply.get('p strong').text()).toBe('已采集');
+  });
+});
