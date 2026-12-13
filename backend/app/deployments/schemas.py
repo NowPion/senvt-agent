@@ -1,13 +1,49 @@
 from datetime import datetime
+import re
 from typing import Annotated
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AfterValidator, Field, field_validator, model_validator
 
 from app.assets.models import EnvironmentType
 from app.assets.schemas import DTO, Namespace
 from app.deployments.models import DeployTargetType, ReleaseStatus
+
+
+def _probe_url(value: str) -> str:
+    url = value.strip()
+    if url.startswith('docker://'):
+        name = url.removeprefix('docker://').strip()
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', name):
+            raise ValueError('容器名只能包含字母、数字、点、下划线及短横线')
+        return f'docker://{name}'
+    parts = urlsplit(url)
+    if (parts.scheme not in {'http', 'https', 'tcp'} or not parts.hostname or parts.username is not None
+            or parts.port == 0 or any(char.isspace() for char in url) or (parts.scheme == 'tcp' and not parts.port)):
+        raise ValueError('请输入有效的 HTTP、HTTPS 或 TCP 地址，TCP 必须包含端口，地址中不能带账号和密码')
+    return url
+
+
+ProbeURL = Annotated[str, AfterValidator(_probe_url)]
+
+
+def check_probe_target(target_type: DeployTargetType, url: str | None) -> None:
+    if target_type != DeployTargetType.DOCKER_COMPOSE and url and url.startswith('docker://'):
+        raise ValueError('docker:// 检查仅适用于已绑定主机的 Docker Compose 应用')
+
+
+class HealthcheckChange(DTO):
+    healthcheck_url: ProbeURL | None
+    expected_url: str | None
+    operator: str = Field(min_length=1, max_length=64, pattern=r'^[\w.@· -]+$')
+
+    @field_validator('operator')
+    @classmethod
+    def operator_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('请填写配置人')
+        return value.strip()
 
 
 class ApplicationCreate(DTO):
@@ -20,31 +56,15 @@ class ApplicationCreate(DTO):
     registry_id: UUID | None = None
     datasource_id: UUID | None = None
     namespace: Namespace = 'default'
-    healthcheck_url: str | None = None
+    healthcheck_url: ProbeURL | None = None
 
     @model_validator(mode='after')
     def target_matches(self):
         compose = self.target_type == DeployTargetType.DOCKER_COMPOSE
         if bool(self.host_id) != compose or bool(self.cluster_id) == compose:
             raise ValueError('Select exactly one matching deployment target')
-        if not compose and self.healthcheck_url and self.healthcheck_url.startswith('docker://'):
-            raise ValueError('docker:// 检查仅适用于已绑定主机的 Docker Compose 应用')
+        check_probe_target(self.target_type, self.healthcheck_url)
         return self
-
-    @field_validator('healthcheck_url')
-    @classmethod
-    def probe_url(cls, url):
-        if url is not None:
-            if url.startswith('docker://'):
-                import re
-                cname = url.removeprefix('docker://').strip()
-                if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', cname):
-                    raise ValueError('Invalid docker container healthcheck URL')
-                return f'docker://{cname}'
-            parts = urlsplit(url)
-            if parts.scheme not in {'http', 'https', 'tcp'} or not parts.hostname or parts.username or parts.password or (parts.scheme == 'tcp' and not parts.port):
-                raise ValueError('Invalid probe URL')
-        return url
 
 
 EnvKey = Annotated[str, Field(pattern=r'^[A-Za-z_][A-Za-z_0-9]*$')]

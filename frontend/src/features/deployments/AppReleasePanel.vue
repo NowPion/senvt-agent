@@ -5,24 +5,30 @@ import { ElMessage } from 'element-plus';
 import { api } from '../../app/api';
 import type { ApplicationRead, AppProbeResult } from '../applications/types';
 import type { ReleaseRead } from './types';
+import HealthHistory from '../applications/HealthHistory.vue';
+import ProbeSettings from '../applications/ProbeSettings.vue';
 import HealthResult from './HealthResult.vue';
 import ReleaseHistory from './ReleaseHistory.vue';
 import DeployDrawer from './DeployDrawer.vue';
 
 const props = defineProps<{ app: ApplicationRead; target: string; registry?: string }>();
-const emit = defineEmits<{ deleted: [id: string]; activated: [version: number]; busy: [value: boolean] }>();
+const emit = defineEmits<{
+  deleted: [id: string]; activated: [version: number]; busy: [value: boolean]; configured: [app: ApplicationRead];
+}>();
 const releases = shallowRef<ReleaseRead[]>([]);
 const loading = ref(true);
 const historyError = ref('');
 const probe = shallowRef<AppProbeResult>();
 const probeError = ref('');
 const probing = ref(false);
+const probeRevision = ref(0);
+const configuring = ref(false);
 const drawerOpen = ref(false);
 const action = shallowRef<ReleaseRead | 'delete'>();
 const confirmation = ref('');
 const operationError = ref('');
 const busy = ref(false);
-const canChange = computed(() => !busy.value && !probing.value && !loading.value && !historyError.value);
+const canChange = computed(() => !busy.value && !probing.value && !configuring.value && !loading.value && !historyError.value);
 let disposed = false;
 
 // The parent keys this panel by application. Never apply work from its previous instance.
@@ -57,7 +63,9 @@ async function probeNow() {
   probeError.value = '';
   try {
     const result = await api.probeAppNow(props.app.id);
-    if (!disposed) probe.value = result;
+    if (disposed || result.app_id !== props.app.id) return;
+    probe.value = result;
+    if (result.healthy !== null) probeRevision.value++;
   } catch (reason) {
     probeError.value = reason instanceof Error ? reason.message : '巡检请求失败';
   } finally {
@@ -69,6 +77,16 @@ function activate(version: number) {
   emit('activated', version);
   probe.value = undefined;
   probeError.value = '';
+}
+
+function configured(current: ApplicationRead) {
+  if (disposed || current.id !== props.app.id) return;
+  configuring.value = false;
+  probe.value = undefined;
+  probeError.value = '';
+  emit('configured', current);
+  probeRevision.value++;
+  ElMessage.success(current.healthcheck_url ? '已保存探针，可立即巡检' : '已停用探针');
 }
 
 async function openDrawer() {
@@ -143,16 +161,27 @@ onMounted(loadHistory);
             <p v-else-if="probeError" class="text-[var(--danger)]" role="alert">巡检失败，状态未知 · {{ probeError }}</p>
             <HealthResult v-else-if="probe" role="status" label="本次巡检" :check="probe" />
           </div>
-          <el-button :loading="probing" :disabled="!app.healthcheck_url || busy || loading" @click="probeNow">立即巡检</el-button>
+          <div class="flex items-center flex-wrap gap-2">
+            <el-button v-if="!configuring" :disabled="busy || probing || loading" @click="configuring = true">配置探针</el-button>
+            <el-button :loading="probing" :disabled="!app.healthcheck_url || busy || loading || configuring" @click="probeNow">立即巡检</el-button>
+          </div>
         </div>
+        <ProbeSettings v-if="configuring" :app="app" @busy="setBusy" @saved="configured" @cancel="configuring = false" />
         <div class="action-row flex flex-wrap items-center gap-x-4 gap-y-2 pt-3">
           <router-link :to="{ path: '/workbench', query: { mode: 'incidents', appId: app.id } }">发起排查</router-link>
           <router-link v-if="app.host_id" :to="{ path: '/hosts', query: { hostId: app.host_id } }">查看主机</router-link>
-          <el-button class="ml-auto" text type="danger" :disabled="busy || probing || loading" @click="action = 'delete'">删除应用</el-button>
+          <router-link v-if="app.host_id && app.target_type === 'docker_compose' && app.healthcheck_url?.startsWith('docker://')"
+            :to="{ path: '/logs', query: { appId: app.id } }">实时日志</router-link>
+          <router-link v-else-if="app.host_id" :to="{ path: '/logs', query: { hostId: app.host_id } }">主机日志</router-link>
+          <router-link v-if="app.host_id" :to="{ path: '/monitor', query: { hostId: app.host_id } }">资源趋势</router-link>
+          <el-button class="ml-auto" text type="danger" :disabled="busy || probing || loading || configuring" @click="action = 'delete'">删除应用</el-button>
         </div>
         <el-alert v-if="operationError" type="error" :title="operationError" @close="operationError = ''" />
       </div>
     </section>
+    <HealthHistory
+      :disabled="!app.healthcheck_url" :app-id="app.id" :active-version="app.active_version" :refresh-key="probeRevision"
+    />
     <section class="panel">
       <div class="panel-head">
         <h2>发布历史</h2>
@@ -177,7 +206,7 @@ onMounted(loadHistory);
       <div class="space-y-3 leading-6">
         <strong>{{ app.name }} · {{ app.env.toUpperCase() }} · {{ target }}</strong>
         <template v-if="action === 'delete'">
-          <p>应用和全部版本记录将永久删除，已部署的服务仍会运行。请输入应用标识 <b class="mono">{{ app.slug }}</b> 确认。</p>
+          <p>应用、探针样本和全部版本记录将永久删除。已部署的服务仍会运行，历史批量巡检报告保留。请输入应用标识 <b class="mono">{{ app.slug }}</b> 确认。</p>
           <el-input v-model="confirmation" aria-label="确认应用标识" :disabled="busy" />
         </template>
         <template v-else>

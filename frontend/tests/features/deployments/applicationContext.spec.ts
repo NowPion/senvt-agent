@@ -24,13 +24,16 @@ const release: ReleaseRead = {
 
 async function openPage(appId: string) {
   vi.spyOn(api, 'listApps').mockResolvedValue([first, second]);
+  vi.spyOn(api, 'getAppHealthHistory').mockImplementation(async (id) => ({
+    app_id: id, window_start: '2026-12-01T00:00:00Z', window_end: '2026-12-02T00:00:00Z', has_more: false, samples: [],
+  }));
   vi.spyOn(api, 'listHosts').mockResolvedValue([]);
   vi.spyOn(api, 'listK8sClusters').mockResolvedValue([]);
   vi.spyOn(api, 'listRegistries').mockResolvedValue([]);
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/apps', component: AppsDeployPage }, { path: '/workbench', component: { template: '<div />' } },
-      { path: '/hosts', component: { template: '<div />' } }],
+      ...['/hosts', '/logs', '/monitor'].map(path => ({ path, component: {} }))],
   });
   await router.push({ path: '/apps', query: { appId } });
   const wrapper = mount({ template: '<router-view />' }, { global: { plugins: [router, ElementPlus] } });
@@ -55,6 +58,57 @@ describe('application release context', () => {
       expect(wrapper.text()).toContain('支付通道更新');
       expect(wrapper.text()).not.toContain('订单服务更新');
       expect(wrapper.get('a[href*="mode=incidents"]').attributes('href')).toContain('appId=payments');
+      expect(wrapper.get('a[href="/logs?hostId=host-1"]').text()).toBe('主机日志');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('preserves the typed address on conflict and enables checks after saving an unmonitored app', async () => {
+    vi.spyOn(api, 'listReleases').mockResolvedValue([]);
+    const address = 'docker://order-api';
+    vi.spyOn(api, 'configureHealthcheck').mockRejectedValueOnce(new Error('配置已更新'))
+      .mockResolvedValue({ ...first, healthcheck_url: address });
+    const { wrapper } = await openPage('store');
+    try {
+      const button = (name: string) => wrapper.findAll('button').find(item => item.text() === name)!;
+      await button('配置探针').trigger('click');
+      const addressInput = wrapper.get('input[aria-label="健康检查地址"]');
+      await addressInput.setValue(address);
+      await wrapper.get('input[aria-label="配置人"]').setValue('小林');
+      expect(button('保存配置').attributes('disabled')).toBeUndefined();
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+      expect(wrapper.text()).toContain('配置已更新');
+      expect((addressInput.element as HTMLInputElement).value).toBe(address);
+      expect(button('立即巡检').attributes('disabled')).toBeDefined();
+      expect(button('保存配置').attributes('disabled')).toBeUndefined();
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+      expect(wrapper.text()).toContain(address);
+      expect(wrapper.get('a[href="/logs?appId=store"]').text()).toBe('实时日志');
+      expect(button('立即巡检').attributes('disabled')).toBeUndefined();
+      expect(wrapper.text()).toContain('暂无巡检记录');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('refreshes probe samples after a manual check while keeping the release result intact', async () => {
+    vi.spyOn(api, 'listReleases').mockResolvedValue([release]);
+    vi.spyOn(api, 'probeAppNow').mockResolvedValue({
+      app_id: 'payments', healthcheck_url: second.healthcheck_url, healthy: true, detail: 'HTTP 200',
+    });
+    const { wrapper } = await openPage('payments');
+    try {
+      expect(wrapper.text()).toContain('暂无巡检记录');
+      vi.mocked(api.getAppHealthHistory).mockResolvedValue({
+        app_id: 'payments', window_start: '2026-12-01T00:00:00Z', window_end: '2026-12-02T00:00:00Z', has_more: false,
+        samples: [{ checked_at: '2026-12-01T03:00:00Z', version: 1, elapsed_ms: 37, healthy: true, detail: 'HTTP 200' }],
+      });
+      await wrapper.findAll('button').find((button) => button.text().includes('立即巡检'))!.trigger('click');
+      await flushPromises();
+      expect(wrapper.text()).toContain('37 ms');
+      expect(wrapper.text()).toContain('100%');
+      expect(wrapper.text()).toContain('探针超时');
     } finally {
       wrapper.unmount();
     }

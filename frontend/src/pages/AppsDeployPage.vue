@@ -94,6 +94,11 @@ function onActivated(version: number) {
   if (selected.value) selected.value.active_version = version;
 }
 
+function onConfigured(app: ApplicationRead) {
+  const index = apps.value.findIndex(item => item.id === app.id);
+  if (index !== -1) apps.value[index] = app;
+}
+
 function onDeleted(id: string) {
   apps.value = apps.value.filter((app) => app.id !== id);
   void router.replace({ query: { ...route.query, appId: undefined } });
@@ -166,7 +171,7 @@ onMounted(refresh);
         <AppReleasePanel
           v-if="selected && filtered.includes(selected)" :key="selected.id" :app="selected" :target="targetLabel(selected)"
           :registry="registries.find((r) => r.id === selected?.registry_id)?.name"
-          @deleted="onDeleted" @busy="mutating = $event" @activated="onActivated"
+          @deleted="onDeleted" @busy="mutating = $event" @activated="onActivated" @configured="onConfigured"
         />
         <div v-else class="panel empty-state">
           <p v-if="!selected">未找到链接指定的应用，请从列表中选择其他应用。</p>

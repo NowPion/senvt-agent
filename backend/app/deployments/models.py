@@ -48,6 +48,22 @@ class ApplicationHealth(HealthCheck, Base):
     version: Mapped[int]
 
 
+class ApplicationProbeState(Base):
+    __tablename__ = 'application_probe_state'
+    app_id: Mapped[UUID] = mapped_column(ForeignKey('applications.id', ondelete='CASCADE'), primary_key=True)
+    changed_at: Mapped[datetime | None]
+    consecutive_failures: Mapped[int] = mapped_column(default=0)
+
+
+class ApplicationHealthSample(HealthCheck, Base):
+    """The primary key supports backward scans per application across releases."""
+    __tablename__ = 'application_health_samples'
+    app_id: Mapped[UUID] = mapped_column(ForeignKey('applications.id', ondelete='CASCADE'), primary_key=True)
+    checked_at: Mapped[datetime] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    elapsed_ms: Mapped[int]
+
+
 class ReleaseHealth(HealthCheck, Base):
     __tablename__ = 'release_health'
     release_id: Mapped[UUID] = mapped_column(ForeignKey('deployment_releases.id', ondelete='CASCADE'), primary_key=True)

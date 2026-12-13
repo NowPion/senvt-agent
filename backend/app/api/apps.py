@@ -1,18 +1,28 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_container, get_session
 from app.runtime.container import AppContainer
 from app.assets.models import EnvironmentType
-from app.deployments.models import DeployTargetType, ReleaseStatus
-from app.deployments.schemas import ApplicationCreate, ReleaseCreate, ReleaseDiffSummary, ReleasePreview
+from app.approvals.models import AuditLog
+from app.gateway.policy import RiskLevel
+from app.security.vault import scrub_sensitive_text
+from app.db import utcnow
+from app.deployments.models import (
+    Application, ApplicationHealth, ApplicationHealthSample, ApplicationProbeState, DeploymentRelease,
+    DeployTargetType, ReleaseStatus,
+)
+from app.deployments.schemas import (
+    ApplicationCreate, HealthcheckChange, ReleaseCreate, ReleaseDiffSummary, ReleasePreview, check_probe_target,
+)
 from app.deployments.service import DeploymentLockConflictError
 
 router = APIRouter(prefix='/api/v1/apps', tags=['apps'])
@@ -40,6 +50,20 @@ class HealthRead(BaseModel):
     healthy: bool
     detail: str
     checked_at: datetime
+
+
+class HealthSampleRead(HealthRead):
+    version: int
+    elapsed_ms: int
+
+
+class HealthHistoryRead(BaseModel):
+    app_id: UUID
+    settings_changed_at: datetime | None
+    window_start: datetime
+    window_end: datetime
+    has_more: bool
+    samples: list[HealthSampleRead]
 
 
 class ReleaseRead(BaseModel):
@@ -201,14 +225,72 @@ async def rollback_release(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.put('/{app_id}/healthcheck', response_model=ApplicationRead)
+async def configure_healthcheck(
+    app_id: UUID, body: HealthcheckChange, session: AsyncSession = Depends(get_session),
+):
+    app = await session.get(Application, app_id, with_for_update=True)
+    if app is None:
+        raise HTTPException(status_code=404, detail='应用不存在')
+    if app.healthcheck_url != body.expected_url:
+        raise HTTPException(status_code=409, detail='探针配置已更新，请刷新应用并核对当前地址')
+    url = body.healthcheck_url
+    try:
+        check_probe_target(app.target_type, url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if app.healthcheck_url == url:
+        return app
+    app.healthcheck_url = url
+    state = await session.get(ApplicationProbeState, app_id)
+    if state is None:
+        state = ApplicationProbeState(app_id=app_id)
+        session.add(state)
+    state.changed_at = utcnow()
+    state.consecutive_failures = 0
+    await session.execute(delete(ApplicationHealth).where(ApplicationHealth.app_id == app_id))
+    session.add(AuditLog(
+        actor=scrub_sensitive_text(body.operator), risk_level=RiskLevel.L1_LOW_RISK, action_type='configure_healthcheck',
+        target_summary=f'{app.slug} ({app_id})', command_summary='更新应用探针' if url else '停用应用探针',
+        succeeded=True, output='等待新地址首次检查' if url else '已停用自动检查，历史记录保留',
+    ))
+    await session.commit()
+    return app
+
+
+@router.get('/{app_id}/health-history', response_model=HealthHistoryRead)
+async def get_health_history(
+    app_id: UUID,
+    lookback_hours: int = Query(24, ge=1, le=168),
+    limit: int = Query(60, ge=1, le=240),
+    session: AsyncSession = Depends(get_session),
+):
+    """Newest first. has_more refers to additional retained samples within the requested window."""
+    config = (await session.execute(select(Application.id, ApplicationProbeState.changed_at)
+              .outerjoin(ApplicationProbeState, ApplicationProbeState.app_id == Application.id)
+              .where(Application.id == app_id))).one_or_none()
+    if config is None:
+        raise HTTPException(status_code=404, detail='Application does not exist')
+    end = utcnow()
+    start = end - timedelta(hours=lookback_hours)
+    sample = ApplicationHealthSample
+    rows = list(await session.scalars(
+        select(sample).where(sample.app_id == app_id, sample.checked_at.between(start, end))
+        .order_by(sample.checked_at.desc(), sample.version.desc()).limit(limit + 1)
+    ))
+    has_more = len(rows) > limit
+    if has_more:
+        rows.pop()
+    return {'app_id': app_id, 'settings_changed_at': config.changed_at, 'window_start': start,
+            'window_end': end, 'has_more': has_more, 'samples': rows}
+
+
 @router.post('/{app_id}/probe-now')
 async def probe_app_now(
     app_id: UUID,
     session: AsyncSession = Depends(get_session),
     container: AppContainer = Depends(get_container),
 ):
-    from app.deployments.models import Application
-
     app_obj = await session.get(Application, app_id)
     if app_obj is None:
         raise HTTPException(status_code=404, detail='Application does not exist')
@@ -227,8 +309,6 @@ async def delete_app(
     app_id: UUID,
     session: AsyncSession = Depends(get_session),
 ):
-    from sqlalchemy import delete, update
-    from app.deployments.models import Application, DeploymentRelease
     from app.incidents.models import Incident
 
     app_obj = await session.get(Application, app_id)

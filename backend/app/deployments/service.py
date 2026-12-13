@@ -261,7 +261,12 @@ class DeploymentService:
             # The change has been applied. Its immutable history must survive interrupted verification.
             await session.commit()
 
-        if self.health_prober and app_obj.healthcheck_url:
+        if self.health_prober:
+            # The operator may change the probe while the deployment is applying remotely.
+            await session.refresh(app_obj, attribute_names=['active_version', 'healthcheck_url', 'host_id'])
+        if self.health_prober and app_obj.active_version != next_version:
+            await safe_log('已有更新的发布，跳过此版本的健康检查')
+        elif self.health_prober and app_obj.healthcheck_url:
             await safe_log('部署指令执行完成，正在检查服务状态…')
             observation = await self.health_prober.observe(session, app_obj)
             if observation:

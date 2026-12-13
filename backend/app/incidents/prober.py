@@ -1,11 +1,13 @@
 import asyncio
 from collections.abc import Awaitable, Callable
+import re
 import shlex
+from time import monotonic_ns
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,13 +15,16 @@ from app.assets.models import AssetHost
 from app.assets.service import AssetService
 from app.integrations.ssh import ssh_connection
 from app.db import utcnow
-from app.deployments.models import Application, ApplicationHealth
+from app.deployments.models import Application, ApplicationHealth, ApplicationHealthSample, ApplicationProbeState
 from app.security.vault import scrub_sensitive_text
 from app.incidents.ingest import AlertmanagerWebhookPayload, IncidentIngestService, IngestOutcome
 from app.incidents.notifier import AlertNotifierService
 
 ProbeFn = Callable[[str], Awaitable[tuple[bool, str]]]
 DockerProbeFn = Callable[[AsyncSession, UUID, str], Awaitable[tuple[bool, str]]]
+
+MAX_HEALTH_SAMPLES = 1440
+_PROBE_URL = re.compile(r'(?i)(?:https?|tcp)://\S+')
 
 
 async def default_probe(url: str) -> tuple[bool, str]:
@@ -61,7 +66,6 @@ class HealthProberService:
         self.asset_service = asset_service
         self.notifier = notifier
         self.docker_probe_fn = docker_probe_fn
-        self._consecutive_failures: dict[UUID, int] = {}
 
     async def _probe_docker_container(
         self,
@@ -97,9 +101,9 @@ class HealthProberService:
             return False, f'SSH Docker 探测异常: {exc}'
 
     async def check_application_health(self, session: AsyncSession, app_obj: Application) -> tuple[bool | None, str]:
-        if not app_obj.healthcheck_url:
+        url = (app_obj.healthcheck_url or '').strip()
+        if not url:
             return None, '未配置健康检查地址，无法验证服务状态'
-        url = app_obj.healthcheck_url.strip()
         if url.startswith('docker://'):
             if app_obj.host_id is None:
                 return False, 'Docker 探测缺少绑定的宿主机 host_id'
@@ -109,7 +113,9 @@ class HealthProberService:
 
     async def observe(self, session: AsyncSession, app_obj: Application) -> dict | None:
         """Write the observation in the caller's transaction, without changing alert counters."""
+        version, url, host_id = app_obj.active_version, app_obj.healthcheck_url, app_obj.host_id
         started_at = utcnow()
+        start_ns = monotonic_ns()
         try:
             async with asyncio.timeout(25):
                 healthy, detail = await self.check_application_health(session, app_obj)
@@ -117,22 +123,50 @@ class HealthProberService:
             healthy, detail = False, '健康检查超过 25 秒'
         if healthy is None:
             return None
+        elapsed_ms = (monotonic_ns() - start_ns) // 1_000_000
         # Only lock after network I/O. A release may have changed the target while the check ran.
         active = await session.scalar(
-            select(Application.active_version).where(Application.id == app_obj.id).with_for_update(read=True)
+            select(Application.active_version).where(
+                Application.id == app_obj.id, Application.healthcheck_url == url, Application.host_id == host_id,
+            ).with_for_update(read=True)
         )
-        if active != app_obj.active_version:
+        if active != version:
             return None
-        result = {'healthy': healthy, 'detail': scrub_sensitive_text(detail)[:500], 'checked_at': started_at}
-        values = dict(result, version=app_obj.active_version)
+        # A probe can be disabled and restored to the very same URL while a request is in flight.
+        changed_at = await session.scalar(select(ApplicationProbeState.changed_at).where(
+            ApplicationProbeState.app_id == app_obj.id,
+        ))
+        if changed_at and changed_at > started_at:
+            return None
+        # Errors can include signed URLs or redirect targets with arbitrary query keys.
+        if url and any(c in url for c in '?#@'):
+            detail = detail.replace(url.strip(), '[REDACTED]')
+        detail = _PROBE_URL.sub(lambda m: '[REDACTED]' if any(c in m[0] for c in '?#@') else m[0], detail)
+        detail = scrub_sensitive_text(detail)
+        result = {'healthy': healthy, 'detail': detail[:500], 'checked_at': started_at}
+        values = dict(result, version=version)
         stmt = insert(ApplicationHealth).values(app_id=app_obj.id, **values)
         accepted = await session.scalar(stmt.on_conflict_do_update(
             index_elements=[ApplicationHealth.app_id], set_=values,
-            where=(ApplicationHealth.version < app_obj.active_version) | (
-                (ApplicationHealth.version == app_obj.active_version) & (ApplicationHealth.checked_at < started_at)
+            where=(ApplicationHealth.version < version) | (
+                (ApplicationHealth.version == version) & (ApplicationHealth.checked_at < started_at)
             ),
         ).returning(ApplicationHealth.app_id))
-        return result if accepted is not None else None
+        if accepted is None:
+            return None
+
+        # The latest-row upsert serializes accepted writers for this app until the caller commits.
+        sample = ApplicationHealthSample
+        await session.execute(insert(sample).values(
+            app_id=accepted, version=version, checked_at=started_at, elapsed_ms=elapsed_ms,
+            healthy=healthy, detail=_PROBE_URL.sub('[REDACTED]', detail)[:500],
+        ))
+        expired = (select(sample.checked_at, sample.version).where(sample.app_id == accepted)
+                   .order_by(sample.checked_at.desc(), sample.version.desc()).offset(MAX_HEALTH_SAMPLES))
+        await session.execute(delete(sample).where(
+            sample.app_id == accepted, tuple_(sample.checked_at, sample.version).in_(expired),
+        ).execution_options(synchronize_session=False))
+        return result
 
     async def probe_application_once(
         self,
@@ -142,16 +176,20 @@ class HealthProberService:
         observation = await self.observe(session, app_obj)
         if observation is None:
             return None
-        await session.commit()
+        # Only scheduled observations affect alert streaks. The same app row lock guards configuration edits.
+        state = ApplicationProbeState
+        failed = not observation['healthy']
+        count = await session.scalar(insert(state).values(
+            app_id=app_obj.id, consecutive_failures=int(failed),
+        ).on_conflict_do_update(
+            index_elements=[state.app_id],
+            set_={'consecutive_failures': state.consecutive_failures + 1 if failed else 0},
+        ).returning(state.consecutive_failures))
+        if not failed or count < self.failure_threshold:
+            await session.commit()
+            return None
+        # The firing alert is committed by ingestion. Keep the target locked until that write.
         detail = observation['detail']
-        if observation['healthy']:
-            self._consecutive_failures[app_obj.id] = 0
-            return None
-
-        count = self._consecutive_failures.get(app_obj.id, 0) + 1
-        self._consecutive_failures[app_obj.id] = count
-        if count < self.failure_threshold:
-            return None
 
         summary = f'服务 {app_obj.name} 健康巡检连续失败（{detail}）'
         payload = AlertmanagerWebhookPayload.model_validate({
@@ -176,7 +214,7 @@ class HealthProberService:
             await self.notifier.notify_all(
                 session,
                 title=f'服务异常告警：{app_obj.name}',
-                body=f'探测目标：`{app_obj.healthcheck_url}`\n异常详情：{detail}\n已自动触发多 Agent 故障排查。',
+                body=f'应用：`{app_obj.slug}`\n异常详情：{detail}\n已自动触发多 Agent 故障排查。',
                 severity='critical',
             )
         return outcomes[0] if outcomes else None

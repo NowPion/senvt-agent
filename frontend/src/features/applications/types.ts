@@ -18,6 +18,23 @@ export interface ApplicationRead {
   created_at: string;
 }
 
+export interface AppHealthSample {
+  checked_at: string;
+  version: number;
+  elapsed_ms: number;
+  healthy: boolean;
+  detail: string;
+}
+
+export interface AppHealthHistory {
+  app_id: string;
+  settings_changed_at?: string | null;
+  window_start: string;
+  window_end: string;
+  has_more: boolean;
+  samples: AppHealthSample[];
+}
+
 export interface AppProbeResult {
   app_id: string;
   healthy: boolean | null;
