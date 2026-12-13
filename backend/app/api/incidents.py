@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from datetime import datetime
 import json
 from typing import Any
@@ -5,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_container, get_session
@@ -14,7 +15,8 @@ from app.approvals.models import TicketStatus
 from app.approvals.queue import TicketSource
 from app.assets.models import EnvironmentType
 from app.gateway.policy import RemediationActionType
-from app.incidents.models import IncidentState, TERMINAL_STATES
+from app.incidents.duty import DutyConflict, InvalidDutyChange, duty_history, duty_summaries, record_duty
+from app.incidents.models import DutyAction, Incident, IncidentState, TERMINAL_STATES
 from app.incidents.recovery import RecoveryConflict, review_recovery
 
 router = APIRouter(prefix='/api/v1/incidents', tags=['incidents'])
@@ -52,7 +54,7 @@ class TicketSummaryRead(BaseModel):
     created_at: datetime
 
 
-class IncidentListItem(BaseModel):
+class IncidentFields(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     title: str
@@ -67,12 +69,47 @@ class IncidentListItem(BaseModel):
     resolved_at: datetime | None
 
 
+class IncidentListItem(IncidentFields):
+    owner: str | None = None
+    latest_note: str | None = None
+    duty_revision: int = 0
+
+
+class DutyEventRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    revision: int
+    action: DutyAction
+    actor: str
+    owner: str | None
+    note: str | None
+    created_at: datetime
+
+
+class DutyRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
+    action: DutyAction
+    actor: str
+    expected_revision: int = Field(ge=0, strict=True)
+    to_owner: str | None = None
+    note: str | None = None
+
+    @model_validator(mode='wrap')
+    @classmethod
+    def validate_without_echoing_notes(cls, data, handler):
+        try:
+            return handler(data)
+        except ValidationError as exc:
+            # A missing field normally makes FastAPI echo the entire unredacted request.
+            raise HTTPException(status_code=422, detail='请检查值班操作、署名及记录版本。') from exc
+
+
 class IncidentDetailRead(IncidentListItem):
     user_query: str | None
     rca: dict[str, Any] | None
     traces: list[TraceRead]
     pending_ticket: TicketSummaryRead | None
     tickets: list[TicketSummaryRead]
+    duty_history: list[DutyEventRead]
 
 
 class ManualInvestigateRequest(BaseModel):
@@ -84,12 +121,24 @@ class ManualInvestigateRequest(BaseModel):
     creator: str = 'operator'
 
 
+async def incident_list_items(session: AsyncSession, incidents: Iterable[Incident]) -> list[IncidentListItem]:
+    items = [IncidentListItem.model_validate(incident) for incident in incidents]
+    if items:
+        summaries = await duty_summaries(session, [item.id for item in items])
+        for item in items:
+            if summary := summaries.get(item.id):
+                item.owner = summary.owner
+                item.latest_note = summary.note
+                item.duty_revision = summary.revision
+    return items
+
+
 @router.get('', response_model=list[IncidentListItem])
 async def list_incidents(
     session: AsyncSession = Depends(get_session),
     container: AppContainer = Depends(get_container),
 ):
-    return await container.ingest_service.list_incidents(session)
+    return await incident_list_items(session, await container.ingest_service.list_incidents(session))
 
 
 @router.post('/investigate', response_model=IncidentListItem, status_code=status.HTTP_202_ACCEPTED)
@@ -124,24 +173,32 @@ async def get_incident_detail(
     traces = await container.ingest_service.list_traces(session, incident_id)
     tickets = await container.approval_service.list_for_incident(session, incident_id)
     pending = next((t for t in reversed(tickets) if t.status == TicketStatus.PENDING), None)
+    history = await duty_history(session, incident_id)
     return IncidentDetailRead(
-        id=inc.id,
-        title=inc.title,
-        source=inc.source,
-        state=inc.state,
-        env=inc.env,
-        app_id=inc.app_id,
-        host_id=inc.host_id,
-        cluster_id=inc.cluster_id,
-        alert_count=inc.alert_count,
-        created_at=inc.created_at,
-        resolved_at=inc.resolved_at,
+        **IncidentFields.model_validate(inc).model_dump(),
+        owner=history[0].owner if history else None,
+        latest_note=next((event.note for event in history if event.note), None),
+        duty_revision=history[0].revision if history else 0,
+        duty_history=[DutyEventRead.model_validate(event) for event in history],
         user_query=inc.user_query,
         rca=inc.rca_report,
         traces=[TraceRead.model_validate(t) for t in traces],
         pending_ticket=TicketSummaryRead.model_validate(pending) if pending else None,
         tickets=[TicketSummaryRead.model_validate(t) for t in tickets],
     )
+
+
+@router.post('/{incident_id}/duty', response_model=DutyEventRead)
+async def update_duty(incident_id: UUID, body: DutyRequest, session: AsyncSession = Depends(get_session)):
+    """Record a human update. The supplied name is attribution only, never authorization."""
+    try:
+        return await record_duty(session, incident_id, **body.model_dump())
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DutyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except InvalidDutyChange as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 class ResolutionNote(BaseModel):
@@ -151,7 +208,8 @@ class ResolutionNote(BaseModel):
 
 async def _review(session: AsyncSession, container: AppContainer, incident_id: UUID, note: str | None):
     try:
-        return await review_recovery(session, incident_id, container.prober_service, note=note)
+        incident = await review_recovery(session, incident_id, container.prober_service, note=note)
+        return (await incident_list_items(session, [incident]))[0]
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RecoveryConflict as exc:

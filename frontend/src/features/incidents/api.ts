@@ -1,7 +1,10 @@
 import { request } from '../../shared/api/http';
-import type { RCAReport, TraceRead, IncidentListItem, IncidentDetailRead } from './types';
+import type { DutyChange, DutyEvent, RCAReport, TraceRead, IncidentListItem, IncidentDetailRead } from './types';
 
 export const incidentsApi = {
+  updateIncidentDuty: (id: string, change: DutyChange) => request<DutyEvent>(`/api/v1/incidents/${id}/duty`, {
+    method: 'POST', body: JSON.stringify(change),
+  }),
   recheckIncident: (id: string) => request<IncidentListItem>(`/api/v1/incidents/${id}/recheck`, { method: 'POST' }),
   closeIncident: (id: string, note: string) => request<IncidentListItem>(`/api/v1/incidents/${id}/close`, {
     method: 'POST', body: JSON.stringify({ note }),

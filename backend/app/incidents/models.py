@@ -2,7 +2,7 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
-from sqlalchemy import ForeignKey, JSON
+from sqlalchemy import ForeignKey, JSON, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.assets.models import EnvironmentType
@@ -39,6 +39,25 @@ class Incident(Record):
     user_query: Mapped[str | None] = mapped_column(default=None)
     rca_report: Mapped[dict | None] = mapped_column(JSON, default=None)
     resolved_at: Mapped[datetime | None] = mapped_column(default=None)
+
+
+class DutyAction(StrEnum):
+    CLAIM = 'claim'
+    NOTE = 'note'
+    TRANSFER = 'transfer'
+    RELEASE = 'release'
+
+
+class IncidentDutyEvent(Record):
+    __tablename__ = 'incident_duty_events'
+    __table_args__ = (UniqueConstraint('incident_id', 'revision'),)
+
+    incident_id: Mapped[UUID] = mapped_column(ForeignKey('incidents.id'))
+    revision: Mapped[int]
+    action: Mapped[DutyAction]
+    actor: Mapped[str]
+    owner: Mapped[str | None]
+    note: Mapped[str | None]
 
 
 class AgentRunTrace(Record):

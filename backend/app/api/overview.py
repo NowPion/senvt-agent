@@ -9,7 +9,7 @@ from sqlalchemy.orm import load_only
 
 from app.api.apps import HealthRead
 from app.api.deps import get_container, get_session
-from app.api.incidents import IncidentListItem
+from app.api.incidents import IncidentFields, IncidentListItem, incident_list_items
 from app.approvals.models import ApprovalTicket, TicketStatus
 from app.approvals.queue import TicketSource, decision_queue
 from app.assets.models import AssetHost, AssetK8sCluster, EnvironmentType
@@ -81,7 +81,7 @@ async def overview(
     )
     incidents = await session.scalars(
         select(Incident).where(Incident.state != IncidentState.RESOLVED)
-        .options(load_only(*(getattr(Incident, name) for name in IncidentListItem.model_fields)))
+        .options(load_only(*(getattr(Incident, name) for name in IncidentFields.model_fields)))
         .order_by(Incident.created_at.desc())
     )
     tickets = await session.execute(
@@ -107,7 +107,7 @@ async def overview(
         apps=[AppSummary(id=app.id, name=app.name, slug=app.slug, env=app.env, target_type=app.target_type,
                          active_version=app.active_version, monitored=bool(app.healthcheck_url),
                          health=HealthRead.model_validate(check) if check else None) for app, check in apps],
-        incidents=[IncidentListItem.model_validate(incident) for incident in incidents],
+        incidents=await incident_list_items(session, incidents),
         tickets=[QueuedApproval.model_validate(ticket).model_copy(update={'source': source})
                  for ticket, source, _ in tickets],
         releases=[RecentRelease.model_validate(release) for release in releases],

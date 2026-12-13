@@ -1,11 +1,26 @@
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { reactive, ref } from 'vue';
 import { api } from '../../app/api';
+import { ApiError } from '../../shared/api/http';
 import { subscribeIncidentStream } from './api';
-import type { IncidentDetailRead, IncidentListItem, IncidentState } from './types';
+import type { DutyAction, DutyChange, IncidentDetailRead, IncidentListItem, IncidentState } from './types';
 
 const paused: Record<string, boolean> = { AwaitingApproval: true, Resolved: true, Escalated: true };
 interface Decision { ticket_id: string; status: string; incident_state: string }
+
+function syncDuty(item: IncidentListItem, source: IncidentListItem) {
+  if ((source.duty_revision ?? 0) <= (item.duty_revision ?? 0)) return;
+  item.owner = source.owner;
+  item.latest_note = source.latest_note;
+  item.duty_revision = source.duty_revision;
+}
+
+function createDraft(owner?: string | null) {
+  return reactive({
+    owner, action: (owner ? 'note' : 'claim') as DutyAction, actor: '', recipient: '', note: '',
+    saving: false, error: '', saved: '',
+  });
+}
 
 export const useIncidentStore = defineStore('incidents', () => {
   const incidents = ref<IncidentListItem[]>([]);
@@ -17,11 +32,26 @@ export const useIncidentStore = defineStore('incidents', () => {
   const actionError = ref('');
   const selectedId = ref('');
   let listVersion = 0;
+  let dutyChanges = 0;
   let selection = 0;
   let closeStream: (() => void) | undefined;
   let resumeTimer: number | undefined;
   let decision: Decision | undefined;
   const deciding = ref('');
+  const drafts = new Map<string, ReturnType<typeof createDraft>>();
+
+  function dutyDraft(incident: IncidentListItem) {
+    const existing = drafts.get(incident.id);
+    if (existing) return existing;
+    const draft = createDraft(incident.owner);
+    drafts.set(incident.id, draft);
+    return draft;
+  }
+
+  function discardEmptyDraft(id: string) {
+    const draft = drafts.get(id);
+    if (draft && !draft.saving && !draft.note && !draft.recipient && !draft.error) drafts.delete(id);
+  }
 
   function stopStream() {
     ++selection;
@@ -40,11 +70,26 @@ export const useIncidentStore = defineStore('incidents', () => {
 
   async function loadIncidents() {
     const version = ++listVersion;
+    const dutyVersion = dutyChanges;
     loading.value = true;
     listError.value = '';
     try {
       const items = await api.listIncidents();
-      if (version === listVersion) incidents.value = items;
+      if (version !== listVersion) return;
+      // A refresh may have started before a local duty write completed.
+      if (dutyVersion !== dutyChanges && incidents.value.length) {
+        const known = new Map(incidents.value.map(item => [item.id, item]));
+        for (const item of items) {
+          const previous = known.get(item.id);
+          if (previous) syncDuty(item, previous);
+        }
+      }
+      incidents.value = items;
+      const active = activeIncident.value;
+      if (active && active.id === selectedId.value && !loadingDetail.value) {
+        const queued = items.find(item => item.id === active.id);
+        if (queued && (queued.duty_revision ?? 0) > (active.duty_revision ?? 0)) void selectIncident(active.id);
+      }
     } catch (err) {
       if (version === listVersion) listError.value = err instanceof Error ? err.message : String(err);
     } finally {
@@ -79,8 +124,24 @@ export const useIncidentStore = defineStore('incidents', () => {
     loadingDetail.value = true;
     errorMessage.value = '';
     try {
-      const detail = await api.getIncident(id);
+      let detail = await api.getIncident(id);
       if (version !== selection) return;
+      const latest = incidents.value.find(item => item.id === id);
+      if ((latest?.duty_revision ?? 0) > (detail.duty_revision ?? 0)) {
+        // A handoff committed between the concurrent detail and list reads. Fetch its history, too.
+        detail = await api.getIncident(id);
+        if (version !== selection) return;
+      }
+      const active = activeIncident.value;
+      if (active?.id === id && (active.duty_revision ?? 0) > (detail.duty_revision ?? 0)) {
+        syncDuty(detail, active);
+        detail.duty_history = active.duty_history;
+      }
+      const queued = incidents.value.find(item => item.id === id);
+      if (queued && (detail.duty_revision ?? 0) > (queued.duty_revision ?? 0)) {
+        syncDuty(queued, detail);
+        ++dutyChanges;
+      }
       const resuming = resumingDetail(detail);
       activeIncident.value = resuming ?? detail;
       if (resuming) {
@@ -120,6 +181,32 @@ export const useIncidentStore = defineStore('incidents', () => {
       if (version === selection) errorMessage.value = err instanceof Error ? err.message : String(err);
     } finally {
       if (version === selection) loadingDetail.value = false;
+    }
+  }
+
+  async function saveDuty(id: string, change: DutyChange) {
+    try {
+      const event = await api.updateIncidentDuty(id, change);
+      const active = activeIncident.value;
+      const queued = incidents.value.find(item => item.id === id);
+      if (active?.id === id && event.revision > (active.duty_revision ?? 0)) {
+        active.owner = event.owner;
+        active.latest_note = event.note ?? active.latest_note;
+        active.duty_revision = event.revision;
+        (active.duty_history ??= []).unshift(event);
+      }
+      if (queued && event.revision > (queued.duty_revision ?? 0)) {
+        queued.owner = event.owner;
+        queued.latest_note = event.note ?? queued.latest_note;
+        queued.duty_revision = event.revision;
+        ++dutyChanges;
+      }
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && selectedId.value === id) {
+        void loadIncidents();
+        await selectIncident(id);
+      }
+      throw error;
     }
   }
 
@@ -166,6 +253,6 @@ export const useIncidentStore = defineStore('incidents', () => {
   return {
     incidents, activeIncident, selectedId, loading, loadingDetail, deciding, listError, errorMessage, actionError,
     loadIncidents, selectIncident, clearSelection, stopStream, triggerManualInvestigation,
-    approveTicket, rejectTicket, escalateTicket,
+    approveTicket, rejectTicket, escalateTicket, saveDuty, dutyDraft, discardEmptyDraft,
   };
 });

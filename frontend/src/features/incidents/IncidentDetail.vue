@@ -3,6 +3,7 @@ import { computed } from 'vue';
 import type { IncidentDetailRead } from './types';
 import { localTime, stateNames, ticketNames, toolLabel } from './labels';
 import IncidentApproval from './IncidentApproval.vue';
+import IncidentDuty from './IncidentDuty.vue';
 import RecoveryActions from './RecoveryActions.vue';
 import RecentReleases from './RecentReleases.vue';
 import EvidenceTimeline from './EvidenceTimeline.vue';
@@ -27,6 +28,8 @@ const history = computed(() => props.incident.tickets.filter((ticket) => ticket.
       <div class="space-y-3 p-4">
         <div class="muted flex flex-wrap gap-x-4 gap-y-1 text-sm">
           <strong>{{ incident.env.toUpperCase() }}</strong>
+          <span v-if="incident.owner">负责人 {{ incident.owner }}</span>
+          <span v-else-if="incident.state !== 'Resolved'" class="text-[var(--warning)]">待认领</span>
           <span>{{ incident.source.startsWith('manual') ? '手动排障' : incident.source }} · {{ incident.alert_count }} 条告警</span>
           <time>开始于 {{ localTime(incident.created_at) }}</time>
           <a v-if="incident.host_id" :href="`/hosts?hostId=${encodeURIComponent(incident.host_id)}`">主机 {{ hostName || incident.host_id }}</a>
@@ -68,6 +71,7 @@ const history = computed(() => props.incident.tickets.filter((ticket) => ticket.
       </div>
     </article>
     <IncidentApproval v-if="incident.pending_ticket && incident.state === 'AwaitingApproval'" :key="incident.pending_ticket.id" :ticket="incident.pending_ticket" />
+    <IncidentDuty :key="incident.id" :incident="incident" />
     <section v-if="history.length" class="panel">
       <div class="panel-head"><h2>审批记录</h2><a href="/approvals">查看审批与审计</a></div>
       <div v-for="ticket in history" :key="ticket.id" class="space-y-1 border-b border-[var(--line)] p-4 text-sm last:border-b-0">

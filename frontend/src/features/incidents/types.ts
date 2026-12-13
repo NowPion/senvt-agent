@@ -31,6 +31,25 @@ export interface TraceRead {
   created_at: string;
 }
 
+export type DutyAction = 'claim' | 'note' | 'transfer' | 'release';
+
+export interface DutyChange {
+  action: DutyAction;
+  actor: string;
+  expected_revision: number;
+  to_owner?: string;
+  note?: string;
+}
+
+export interface DutyEvent {
+  revision: number;
+  action: DutyAction;
+  actor: string;
+  owner: string | null;
+  note: string | null;
+  created_at: string;
+}
+
 export interface IncidentListItem {
   id: string;
   title: string;
@@ -43,9 +62,13 @@ export interface IncidentListItem {
   alert_count: number;
   created_at: string;
   resolved_at: string | null;
+  owner?: string | null;
+  latest_note?: string | null;
+  duty_revision?: number;
 }
 
 export interface IncidentDetailRead extends IncidentListItem {
+  duty_history?: DutyEvent[];
   user_query: string | null;
   rca: RCAReport | null;
   traces: TraceRead[];
