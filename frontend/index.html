@@ -2,7 +2,18 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f2f2f7" />
+    <script>
+      // Set the browser's preferred canvas before loading Vue and its styles.
+      try {
+        const saved = localStorage.getItem('senvt.theme');
+        if (saved === 'light' || saved === 'dark') document.documentElement.style.colorScheme = saved;
+      } catch (error) {
+        if (!(error instanceof DOMException)) throw error;
+      }
+    </script>
     <title>senvt-agent — 智能运维控制台</title>
   </head>
   <body>
