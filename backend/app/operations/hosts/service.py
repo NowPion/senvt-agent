@@ -80,9 +80,9 @@ class HostOpsService:
         commands = [
             'hostname',
             'uname -sr',
-            'uptime',
-            'free -m',
-            'df -h /',
+            'LC_ALL=C uptime',
+            'LC_ALL=C free -m',
+            'LC_ALL=C df -Ph /',
             'getconf _NPROCESSORS_ONLN',
             f"docker ps -a --format '{ps_fmt}'",
             f"docker stats --no-stream --format '{stats_fmt}'",

@@ -55,16 +55,13 @@ def parse_live_metrics(
 
     disk_size = disk_used = disk_avail = '-'
     disk_pct = 0.0
-    df_lines = [l.strip() for l in df_out.splitlines() if l.strip()]
-    if len(df_lines) >= 2:
-        cols = df_lines[-1].split()
-        if len(cols) >= 5:
-            disk_size, disk_used, disk_avail = cols[1], cols[2], cols[3]
-            pct_str = cols[4].rstrip('%')
-            try:
-                disk_pct = float(pct_str)
-            except ValueError:
-                disk_pct = 0.0
+    # Read from the mount point backwards: some df versions wrap long device names.
+    rows = df_out.strip().splitlines()
+    if len(rows) >= 2:
+        fields = rows[-1].split()
+        if len(fields) >= 5 and fields[-1] == '/' and re.fullmatch(r'[0-9]+%', fields[-2]):
+            disk_size, disk_used, disk_avail = fields[-5:-2]
+            disk_pct = float(fields[-2][:-1])
 
     return HostLiveMetrics(
         hostname=hostname,

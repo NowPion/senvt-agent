@@ -21,6 +21,19 @@ from app.incidents.prober import HealthProberService
 from app.main import create_app
 
 
+@pytest.mark.parametrize('row,expected', [
+    ('/dev/mapper/example-root 100G 73G 27G 73% /', ('100G', '73G', '27G', 73.0)),
+    ('/dev/mapper/example-root\n    100G 73G 27G 73% /', ('100G', '73G', '27G', 73.0)),
+    ('/dev/vda1 100G 0G 100G 0% /', ('100G', '0G', '100G', 0.0)),
+    ('/dev/vda1 100G 0G 100G - /', ('-', '-', '-', 0.0)),
+    ('', ('-', '-', '-', 0.0)),
+])
+def test_root_capacity_distinguishes_wrapped_device_and_missing_data(row, expected):
+    df = 'Filesystem Size Used Avail Use% Mounted on\n' + row
+    metrics = parse_live_metrics('', '', '', df, '1')
+    assert (metrics.disk_size, metrics.disk_used, metrics.disk_avail, metrics.disk_used_pct) == expected
+
+
 def test_parse_live_metrics_and_containers():
     metrics = parse_live_metrics(
         'demo-node\nLinux 5.15.0-191-generic\n',
@@ -69,11 +82,11 @@ async def test_host_ops_live_action_quick_command_and_reverse_import(
             return 0, 'prod-01'
         if cmd == 'uname -sr':
             return 0, 'Linux 6.1'
-        if cmd == 'uptime':
+        if cmd == 'LC_ALL=C uptime':
             return 0, 'up 3 days, 1 user, load average: 0.20, 0.15, 0.10'
-        if cmd == 'free -m':
+        if cmd == 'LC_ALL=C free -m':
             return 0, 'Mem: 4096 1024 2048 0 1024 3072'
-        if cmd == 'df -h /':
+        if cmd == 'LC_ALL=C df -Ph /':
             return 0, 'Filesystem Size Used Avail Use% Mounted on\n/dev/vda1 50G 10G 40G 20% /'
         if cmd == 'getconf _NPROCESSORS_ONLN':
             return 0, '4'
@@ -90,6 +103,8 @@ async def test_host_ops_live_action_quick_command_and_reverse_import(
     ops = HostOpsService(asset_service, deployment_service, executor_factory=lambda _hid: fake_exec)
     snap = await ops.get_live_snapshot(db_session, sample_prod_host.id)
     assert snap.metrics.cpu_cores == 4
+    assert snap.metrics.disk_used_pct == 20.0
+    assert snap.metrics.load_1m == 0.20 and snap.metrics.mem_total_mb == 4096
     assert len(snap.containers) == 1
     assert snap.containers[0].name == 'caddy'
 
