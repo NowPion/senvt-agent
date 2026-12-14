@@ -13,6 +13,8 @@ const loading = ref(true);
 const error = ref('');
 const search = ref('');
 const environment = ref<EnvironmentType | ''>('');
+const kind = ref<'all' | 'hosts' | 'apps'>('all');
+const filtering = computed(() => Boolean(search.value || environment.value || kind.value !== 'all'));
 const thresholds = reactive<InspectionThresholds>({ disk_pct: 85, memory_pct: 90, load_per_core: 1.5 });
 const selected = ref(new Set<string>());
 interface Target {
@@ -35,18 +37,14 @@ const groups = computed(() => {
     { icon: 'apps', title: '应用', targets: filtered(apps.value) },
   ] as const;
 });
+const visibleGroups = computed(() => groups.value.filter(group => kind.value === 'all' || group.icon === kind.value));
+const visible = computed(() => visibleGroups.value.flatMap(group => group.targets));
+const total = computed(() => groups.value.reduce((sum, group) => sum + group.targets.length, 0));
 const selectedHosts = computed(() => hosts.value.filter((target) => selected.value.has(target.key)));
 const selectedApps = computed(() => apps.value.filter((target) => selected.value.has(target.key)));
 const chosen = computed(() => [...selectedHosts.value, ...selectedApps.value]);
 const skipped = computed(() => chosen.value.filter((target) => target.skipReason).length);
-const hidden = computed(() => {
-  if (!selected.value.size || (!search.value && !environment.value)) return 0;
-  let count = selected.value.size;
-  for (const group of groups.value) {
-    for (const target of group.targets) if (selected.value.has(target.key)) count--;
-  }
-  return count;
-});
+const hidden = computed(() => selected.value.size - visible.value.filter(target => selected.value.has(target.key)).length);
 const validThresholds = computed(() => thresholds.disk_pct >= 1 && thresholds.disk_pct <= 100
   && thresholds.memory_pct >= 1 && thresholds.memory_pct <= 100
   && thresholds.load_per_core >= 0.1 && thresholds.load_per_core <= 100);
@@ -55,6 +53,7 @@ const ready = computed(() => !props.blocked && !props.busy && !loading.value && 
 
 watch(() => route.query.env, (env) => {
   environment.value = env === 'prod' || env === 'staging' || env === 'dev' ? env : '';
+  kind.value = 'all';
   search.value = '';
   selected.value.clear();
 }, { immediate: true });
@@ -91,11 +90,9 @@ async function load() {
 }
 
 function selectFiltered(include: boolean) {
-  for (const group of groups.value) {
-    for (const target of group.targets) {
-      if (include) selected.value.add(target.key);
-      else selected.value.delete(target.key);
-    }
+  for (const target of visible.value) {
+    if (include) selected.value.add(target.key);
+    else selected.value.delete(target.key);
   }
 }
 
@@ -111,7 +108,7 @@ onMounted(load);
 </script>
 
 <template>
-  <section class="panel" aria-label="新建巡检">
+  <section class="panel picker" aria-label="新建巡检">
     <div class="panel-head">
       <h2>选择巡检目标</h2>
       <span class="muted text-sm">每批最多 100 个</span>
@@ -132,48 +129,60 @@ onMounted(load);
           <el-option label="开发" value="dev" />
         </el-select>
       </div>
-      <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <el-button type="primary" link :disabled="busy || !groups.some(g => g.targets.length)" @click="selectFiltered(true)">全选筛选结果</el-button>
-        <el-button type="primary" link :disabled="busy || selected.size === hidden" @click="selectFiltered(false)">取消筛选结果</el-button>
-        <el-button v-if="search || environment" link :disabled="busy" @click="search = ''; environment = ''">清空筛选</el-button>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="segmented" role="group" aria-label="巡检目标类型">
+          <button class="segmented-btn" :class="{ 'is-active': kind === 'all' }" :aria-pressed="kind === 'all'" @click="kind = 'all'">全部 {{ total }}</button>
+          <button v-for="group in groups" :key="group.icon" class="segmented-btn" :class="{ 'is-active': kind === group.icon }"
+                  :aria-pressed="kind === group.icon" @click="kind = group.icon">{{ group.title }} {{ group.targets.length }}</button>
+        </div>
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <el-button type="primary" link :disabled="busy || !visible.length" @click="selectFiltered(true)">全选筛选结果</el-button>
+          <el-button type="primary" link :disabled="busy || selected.size === hidden" @click="selectFiltered(false)">取消筛选结果</el-button>
+          <el-button v-if="filtering" link :disabled="busy" @click="search = ''; environment = ''; kind = 'all'">清空筛选</el-button>
+        </div>
       </div>
-      <div class="targets">
-        <section v-for="group in groups" :key="group.icon" class="min-w-0">
-          <h3 class="flex items-center gap-2 pb-2 text-sm font-semibold">
-            <AppIcon :name="group.icon" />{{ group.title }}<span class="muted">{{ group.targets.length }}</span>
-          </h3>
-          <div v-if="group.targets.length" class="target-list">
-            <label v-for="target in group.targets" :key="target.key" class="target" :class="{ chosen: selected.has(target.key) }">
-              <input v-model="selected" type="checkbox" :value="target.key" :disabled="busy" />
-              <span class="min-w-0 grow">
-                <span class="flex flex-wrap items-baseline justify-between gap-x-2">
-                  <strong>{{ target.name }}</strong><span class="muted text-xs">{{ target.env.toUpperCase() }}</span>
-                </span>
-                <span class="flex flex-wrap gap-x-2 text-[13px]">
-                  <span class="muted mono">{{ target.detail }}</span>
-                  <span v-if="target.skipReason" class="text-[var(--warning)]">{{ target.skipReason }}</span>
-                </span>
+      <div v-if="visible.length" :key="kind" class="target-list">
+        <template v-for="group in visibleGroups" :key="group.icon">
+          <label v-for="target in group.targets" :key="target.key" class="target" :class="{ chosen: selected.has(target.key) }">
+            <input v-model="selected" type="checkbox" :value="target.key" :disabled="busy" />
+            <span class="min-w-0 grow">
+              <span class="flex flex-wrap items-center gap-x-2">
+                <AppIcon :name="group.icon" class="muted" /><span class="sr-only">{{ group.title }}</span>
+                <strong>{{ target.name }}</strong><span class="env muted ml-auto text-xs">{{ target.env.toUpperCase() }}</span>
               </span>
-            </label>
-          </div>
-          <p v-else class="muted py-3 text-sm">
-            暂无匹配的{{ group.title }}
-            <router-link :to="group.icon === 'hosts' ? '/assets' : '/apps'" class="text-[var(--accent)]">管理{{ group.title }}</router-link>
-          </p>
-        </section>
+              <span class="flex flex-wrap gap-x-2 text-[13px]">
+                <span class="muted mono">{{ target.detail }}</span>
+                <span v-if="target.skipReason" class="text-[var(--warning)]">{{ target.skipReason }}</span>
+              </span>
+            </span>
+          </label>
+        </template>
+      </div>
+      <div v-else-if="!error" class="no-targets muted text-sm" role="status">
+        <span v-if="search || environment">没有匹配的巡检目标，请调整筛选条件。</span>
+        <template v-else>
+          <span>暂无可选{{ kind === 'all' ? '目标' : kind === 'hosts' ? '主机' : '应用' }}</span>
+          <router-link v-for="group in visibleGroups" :key="group.icon" :to="group.icon === 'hosts' ? '/assets' : '/apps'"
+                       class="text-[var(--accent)]">管理{{ group.title }}</router-link>
+        </template>
       </div>
       <p class="muted text-[13px]">主机指纹未验证或应用未配置健康检查时，只记录为已跳过，不会连接。</p>
-      <details class="thresholds">
-        <summary class="text-sm font-semibold">告警阈值 <span class="muted font-normal">磁盘 {{ thresholds.disk_pct }}% · 内存 {{ thresholds.memory_pct }}% · 每核负载 {{ thresholds.load_per_core }}</span></summary>
-        <p class="muted mt-1 text-[13px]">仅用于本次报告，任一指标达到阈值时标为警告。磁盘按根分区计算，内存按总量减去可用量计算。</p>
-        <div class="threshold-grid">
-          <label>磁盘使用率 (%)<input v-model.number="thresholds.disk_pct" aria-label="磁盘使用率阈值" type="number" min="1" max="100" step="any" :disabled="busy" /></label>
-          <label>内存使用率 (%)<input v-model.number="thresholds.memory_pct" aria-label="内存使用率阈值" type="number" min="1" max="100" step="any" :disabled="busy" /></label>
-          <label>1 分钟每核负载<input v-model.number="thresholds.load_per_core" aria-label="每核负载阈值" type="number" min="0.1" max="100" step="any" :disabled="busy" /></label>
-        </div>
-      </details>
-      <p v-if="!validThresholds" role="alert" class="text-sm text-[var(--danger)]">使用率需为 1 到 100，每核负载需为 0.1 到 100。</p>
-      <div class="flex flex-wrap items-center justify-between gap-3">
+    </div>
+  </section>
+  <details class="panel thresholds" open>
+    <summary class="panel-head">
+      <h2>告警阈值</h2><AppIcon name="down" class="muted" />
+    </summary>
+    <div class="threshold-grid">
+      <label>磁盘使用率 (%)<input v-model.number="thresholds.disk_pct" type="number" aria-label="磁盘使用率阈值" min="1" max="100" step="any" required :disabled="busy" /></label>
+      <label>内存使用率 (%)<input v-model.number="thresholds.memory_pct" type="number" aria-label="内存使用率阈值" min="1" max="100" step="any" required :disabled="busy" /></label>
+      <label>每核负载 (1 分钟)<input v-model.number="thresholds.load_per_core" type="number" aria-label="每核负载阈值" min="0.1" max="100" step="any" required :disabled="busy" /></label>
+      <p class="muted text-[13px]">仅用于本次巡检。磁盘按根分区计算，内存按总量减去可用量计算。</p>
+    </div>
+  </details>
+  <footer class="panel selection-bar">
+    <p v-if="!validThresholds" role="alert" class="text-sm text-[var(--danger)]">请检查告警阈值，使用率需为 1 到 100，每核负载需为 0.1 到 100。</p>
+    <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="min-w-0 text-sm">
           <p role="status" aria-atomic="true">
             <strong>已选 {{ selectedHosts.length }} 台主机、{{ selectedApps.length }} 个应用</strong>
@@ -197,24 +206,37 @@ onMounted(load);
             <AppIcon name="check" />开始巡检{{ selected.size ? `（${selected.size}）` : '' }}
           </el-button>
         </div>
-      </div>
     </div>
-  </section>
+  </footer>
 </template>
 
 <style scoped>
-.targets, .threshold-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr)); gap:16px }
-.target-list, .chosen-list { max-height:min(36vh,22rem); overflow:auto; overscroll-behavior:contain; padding:2px }
-.target, .chosen-list li { overflow-wrap:anywhere; padding:10px; font-size:.875rem }
-.target { display:flex; align-items:center; gap:12px; cursor:pointer; border-radius:var(--control-radius) }
+.picker { grid-area:targets }
+.target-list, .chosen-list { max-height:clamp(16rem,38dvh,26rem); overflow:auto; overscroll-behavior:contain; padding:2px }
+.target-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap:10px }
+.target, .chosen-list li { overflow-wrap:anywhere; padding:10px 12px; font-size:.875rem }
+.target { display:flex; align-items:center; gap:12px; cursor:pointer; border-radius:var(--control-radius); border:1px solid var(--line); min-width:0 }
 .target:hover { background:var(--soft) }
-.target.chosen { background:var(--selection) }
-.target + .target { margin-top:3px }
+.target.chosen { background:var(--selection); border-color:var(--accent) }
 .target input { flex:none; width:18px; height:18px; accent-color:var(--primary-fill); cursor:pointer }
 .target:focus-within { outline:2px solid var(--accent); outline-offset:-2px }
-.thresholds { border-block:1px solid var(--line); padding-block:10px }
-.threshold-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr)); padding-block:10px 4px; font-size:.8125rem }
-.threshold-grid input { display:block; width:100%; margin-top:6px; min-height:var(--el-component-size); padding:6px 12px; background:var(--soft); border:1px solid var(--line); border-radius:var(--control-radius); font-size:1rem }
+.env { background:var(--fill); padding:1px 6px; border-radius:6px }
+.no-targets { display:flex; align-items:center; justify-content:center; flex-wrap:wrap; gap:12px; padding:20px 0 }
+.thresholds { grid-area:thresholds }
+.thresholds summary { list-style:none }
+.thresholds summary::-webkit-details-marker { display:none }
+.thresholds:not([open]) summary { border:0 }
+.thresholds:not([open]) .app-icon { transform:rotate(-90deg) }
+.threshold-grid { display:grid; gap:10px; padding:14px 18px; font-size:.875rem }
+.threshold-grid label { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.threshold-grid input { width:5.5rem; min-height:var(--el-component-size); padding:6px 10px; background:var(--soft); border:1px solid var(--line); border-radius:var(--control-radius); font-size:1rem; text-align:right }
 .threshold-grid input:invalid { border-color:var(--danger) }
-@media (max-width:639px) { .target-list { max-height:12rem } .thresholds { padding-block:2px } }
+.selection-bar { grid-area:actions; padding:14px 20px }
+@media (max-width:767px) {
+  .segmented { width:100% }
+  .segmented-btn { padding-inline:6px }
+  .target-list, .chosen-list { max-height:21rem }
+  .selection-bar { padding:12px 16px }
+  .threshold-grid { padding:12px 16px }
+}
 </style>

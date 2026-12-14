@@ -83,6 +83,55 @@ afterEach(() => {
 });
 
 describe('巡检中心', () => {
+  it('filters target types without dropping choices or including hidden rows in bulk selection', async () => {
+    await openPage();
+    const types = wrapper.get('[aria-label="巡检目标类型"]');
+    const filter = (name: string) => types.findAll('button').find(item => item.text().includes(name))!;
+    expect(filter('全部').attributes('aria-pressed')).toBe('true');
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(4);
+    await filter('主机').trigger('click');
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(2);
+    await button('全选筛选结果').trigger('click');
+    await filter('应用').trigger('click');
+    expect(wrapper.text()).toContain('筛选外 2');
+    expect(button('取消筛选结果').element.disabled).toBe(true);
+    await wrapper.get('input[aria-label="搜索巡检目标"]').setValue('订单');
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(1);
+    await button('全选筛选结果').trigger('click');
+    expect(wrapper.text()).toContain('已选 2 台主机、1 个应用');
+    await button('取消筛选结果').trigger('click');
+    await button('清空筛选').trigger('click');
+    expect(filter('全部').attributes('aria-pressed')).toBe('true');
+    expect(wrapper.findAll('input[type="checkbox"]:checked')).toHaveLength(2);
+    expect(api.startInspection).not.toHaveBeenCalled();
+  });
+
+  it('uses the entire list for one available type and distinguishes missing inventory from an empty search', async () => {
+    vi.mocked(api.listApps).mockResolvedValue([]);
+    await openPage();
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(2);
+    expect(wrapper.text()).not.toContain('暂无匹配的应用');
+    const types = wrapper.get('[aria-label="巡检目标类型"]');
+    await types.findAll('button').find(item => item.text().includes('应用'))!.trigger('click');
+    expect(wrapper.get('a[href="/apps"]').text()).toContain('管理应用');
+    expect(button('全选筛选结果').element.disabled).toBe(true);
+    await button('清空筛选').trigger('click');
+    await wrapper.get('input[aria-label="搜索巡检目标"]').setValue('no-such-host');
+    expect(wrapper.text()).toContain('没有匹配的巡检目标');
+    expect(wrapper.find('a[href="/apps"]').exists()).toBe(false);
+    expect(api.startInspection).not.toHaveBeenCalled();
+  });
+
+  it('can expand report width and restore history without requesting another report', async () => {
+    await openPage('/inspections?runId=batch-1');
+    await button('收起历史').trigger('click');
+    expect(button('展开历史').attributes('aria-expanded')).toBe('false');
+    await button('展开历史').trigger('click');
+    expect(button('收起历史').attributes('aria-expanded')).toBe('true');
+    expect(api.getInspection).toHaveBeenCalledTimes(1);
+    expect(api.startInspection).not.toHaveBeenCalled();
+  });
+
   it('selects only filtered IDs, keeps hidden selections visible and never probes on navigation or filtering', async () => {
     const router = await openPage('/inspections?env=prod');
     expect(wrapper.text()).not.toContain('旧应用');

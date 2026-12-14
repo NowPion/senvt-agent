@@ -17,6 +17,7 @@ const history = shallowRef<InspectionSummary[]>([]);
 const historyLoading = ref(false);
 const historyError = ref('');
 const historyPanel = ref<HTMLElement>();
+const historyCollapsed = ref(false);
 const pageTitle = ref<HTMLElement>();
 const report = shallowRef<InspectionReport>();
 const reportError = ref('');
@@ -158,33 +159,33 @@ onBeforeUnmount(() => {
       </div>
       <div class="flex flex-wrap">
         <el-button class="history-shortcut" @click="historyPanel?.focus()"><AppIcon name="history" />历史报告</el-button>
+        <el-button v-if="runId" class="history-toggle" aria-controls="inspection-history" :aria-expanded="!historyCollapsed"
+                   @click="historyCollapsed = !historyCollapsed"><AppIcon name="history" />{{ historyCollapsed ? '展开历史' : '收起历史' }}</el-button>
         <el-button v-if="runId" :disabled="starting" @click="openReport()"><AppIcon name="plus" />新建巡检</el-button>
       </div>
     </header>
-    <div class="inspection-layout">
-      <div class="min-w-0 space-y-4">
-        <div v-if="startError" role="alert" class="panel feedback">
-          {{ startError }}
-          <el-button v-if="conflict" :loading="historyLoading" @click="openLatest">查看最新报告</el-button>
+    <div v-if="startError" role="alert" class="panel feedback">
+      {{ startError }}
+      <el-button v-if="conflict" :loading="historyLoading" @click="openLatest">查看最新报告</el-button>
+    </div>
+    <div v-else-if="activeRun && activeRun.id !== runId" class="panel feedback" role="status">
+      已有巡检正在进行，已处理 {{ activeRun.completed }}/{{ activeRun.total }}。完成后可发起下一批。
+      <el-button @click="openReport(activeRun.id)">查看进度</el-button>
+    </div>
+    <p v-if="starting" role="status" class="muted text-sm">正在提交巡检…</p>
+    <div class="inspection-layout" :class="{ 'setup-layout': !runId, 'report-wide': runId && historyCollapsed }">
+      <InspectionSetup v-if="!runId" :busy="starting" :blocked="!!activeRun" @start="start" />
+      <div v-else class="min-w-0 space-y-4">
+        <div v-if="reportError" class="panel feedback" role="alert">
+          {{ report ? '更新失败，当前显示上次结果' : '报告加载失败' }} · {{ reportError }}
+          <el-button @click="refresh++">重新加载报告</el-button>
         </div>
-        <div v-else-if="activeRun && activeRun.id !== runId" class="panel feedback" role="status">
-          已有巡检正在进行，已处理 {{ activeRun.completed }}/{{ activeRun.total }}。完成后可发起下一批。
-          <el-button @click="openReport(activeRun.id)">查看进度</el-button>
-        </div>
-        <p v-if="starting" role="status" class="muted text-sm">正在提交巡检…</p>
-        <InspectionSetup v-if="!runId" :busy="starting" :blocked="!!activeRun" @start="start" />
-        <template v-else>
-          <div v-if="reportError" class="panel feedback" role="alert">
-            {{ report ? '更新失败，当前显示上次结果' : '报告加载失败' }} · {{ reportError }}
-            <el-button @click="refresh++">重新加载报告</el-button>
-          </div>
-          <InspectionReportPanel
-            v-if="report" :key="report.id" :report="report" :busy="starting" :blocked="!!activeRun" @start="start"
-          />
-          <div v-else-if="!reportError" role="status" class="panel empty-state">正在加载巡检报告…</div>
-        </template>
+        <InspectionReportPanel
+          v-if="report" :key="report.id" :report="report" :busy="starting" :blocked="!!activeRun" @start="start"
+        />
+        <div v-else-if="!reportError" role="status" class="panel empty-state">正在加载巡检报告…</div>
       </div>
-      <section ref="historyPanel" tabindex="-1" class="panel history" aria-label="历史报告">
+      <section id="inspection-history" ref="historyPanel" tabindex="-1" class="panel history" aria-label="历史报告">
         <div class="panel-head">
           <h2>历史报告</h2>
           <el-button :loading="historyLoading" :disabled="starting" @click="loadHistory"><AppIcon name="refresh" />刷新</el-button>
@@ -214,13 +215,24 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.inspection-layout { display:grid; align-items:start; gap:16px; grid-template-columns:minmax(0,1fr) minmax(270px,26%) }
+.inspection-layout { display:grid; align-items:start; gap:16px; grid-template-columns:minmax(0,1fr) minmax(284px,28%) }
+.setup-layout { grid-template-areas:'targets history' 'targets thresholds' 'actions actions'; grid-template-rows:auto 1fr auto }
+.setup-layout .history { grid-area:history }
+.history .empty-state { padding:18px 16px }
 .feedback { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding:14px 18px; color:var(--warning); font-size:.875rem; overflow-wrap:anywhere }
 .history-list { max-height:min(65vh,46rem); overflow:auto; padding:8px }
 .history-row { display:block; width:100%; padding:12px; border-radius:var(--control-radius); font-size:.875rem; text-align:left }
 .history-row:hover { background:var(--soft) }
 .history-row[aria-current] { background:var(--selection); color:var(--accent) }
 .history-row:focus-visible { outline-offset:-3px }
-@media (min-width:1100px) { .history-shortcut { display:none } }
-@media (max-width:1099px) { .inspection-layout { grid-template-columns:minmax(0,1fr) } }
+@media (min-width:1100px) {
+  .history-shortcut, .report-wide .history { display:none }
+  .report-wide { grid-template-columns:minmax(0,1fr) }
+  .setup-layout .history-list { max-height:min(24dvh,13rem) }
+}
+@media (max-width:1099px) {
+  .history-toggle { display:none }
+  .inspection-layout { grid-template-columns:minmax(0,1fr) }
+  .setup-layout { grid-template-areas:'targets' 'thresholds' 'actions' 'history'; grid-template-rows:auto }
+}
 </style>
