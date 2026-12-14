@@ -43,6 +43,99 @@ afterEach(() => {
 });
 
 describe('实时日志', () => {
+  it('reserves the reading area from start through filtering and stop until retained rows are cleared', async () => {
+    const { page, click, stream, discover, line } = await open('/logs?hostId=host-a');
+    try {
+      const output = page.get('[aria-label="日志内容"]');
+      expect(page.attributes('data-view')).toBe('compact');
+      expect(output.text()).toContain('开始接收');
+      expect(stream).not.toHaveBeenCalled();
+      expect(discover).not.toHaveBeenCalled();
+
+      await click('开始接收');
+      expect(output.text()).toContain('正在等待日志');
+      expect(page.attributes('data-view')).toBe('active');
+      line('retained');
+      await click('暂停显示');
+      expect(output.text()).toContain('retained');
+      expect(page.attributes('data-view')).toBe('active');
+      await page.get('input[aria-label="搜索日志"]').setValue('missing');
+      await click('停止');
+      await flushPromises();
+      expect(output.text()).toContain('没有匹配的日志');
+      expect(page.attributes('data-view')).toBe('active');
+      await click('清空');
+      expect(page.attributes('data-view')).toBe('compact');
+    } finally { page.unmount(); }
+  });
+
+  it('can enlarge a preview without connecting and resets it when navigating to another source', async () => {
+    const { page, click, stream, discover, router } = await open('/logs?hostId=host-a');
+    try {
+      expect(page.find('button[aria-expanded="false"]').exists()).toBe(true);
+      await click('扩展查看');
+      expect(page.attributes('data-view')).toBe('expanded');
+      await router.push('/logs?appId=app-a');
+      await flushPromises();
+      expect(page.attributes('data-view')).toBe('compact');
+      expect(discover).not.toHaveBeenCalled();
+      expect(stream).not.toHaveBeenCalled();
+    } finally { page.unmount(); }
+  });
+
+  it('expands in place and exits by Escape or button without resetting the filter or reconnecting', async () => {
+    const { page, click, stream, line } = await open('/logs?hostId=host-a');
+    try {
+      await click('开始接收');
+      const output = page.get('[aria-label="日志内容"]');
+      const toggle = page.find('button[aria-expanded]');
+      expect(toggle.exists()).toBe(true);
+      expect(toggle.attributes('aria-controls')).toBe(output.attributes('id'));
+      expect(toggle.attributes('aria-expanded')).toBe('false');
+      await click('扩展查看');
+      expect(page.attributes('data-view')).toBe('expanded');
+      expect(toggle.attributes('aria-expanded')).toBe('true');
+      line('first');
+      line('second');
+      await click('暂停显示');
+      await page.get('input[aria-label="搜索日志"]').setValue('second');
+      expect(page.attributes('data-view')).toBe('expanded');
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await flushPromises();
+      expect(toggle.attributes('aria-expanded')).toBe('false');
+      expect(page.attributes('data-view')).toBe('active');
+      await click('扩展查看');
+      await click('退出扩展');
+      expect(page.attributes('data-view')).toBe('active');
+      expect(page.get('[aria-label="日志内容"]').element).toBe(output.element);
+      expect(output.text()).toContain('second');
+      expect(output.text()).not.toContain('first');
+      expect(stream).toHaveBeenCalledTimes(1);
+      expect(stream.mock.calls[0][1].aborted).toBe(false);
+    } finally { page.unmount(); }
+  });
+
+  it('keeps the newest line in view after resizing only when follow is enabled', async () => {
+    const { page, click, line } = await open('/logs?hostId=host-a');
+    try {
+      await click('开始接收');
+      line('latest');
+      await click('暂停显示');
+      const output = page.get('[aria-label="日志内容"]').element;
+      // Simulate the scroll range that the DOM test environment cannot lay out.
+      Object.defineProperty(output, 'scrollHeight', { value: 1200 });
+      await click('扩展查看');
+      output.scrollTop = 500;
+      await click('退出扩展');
+      expect(output.scrollTop).toBe(1200);
+      await page.get('input[type="checkbox"]').setValue(false);
+      output.scrollTop = 200;
+      await click('扩展查看');
+      await click('退出扩展');
+      expect(output.scrollTop).toBe(200);
+    } finally { page.unmount(); }
+  });
+
   it('prefills the incident interval without connecting, then filters history using the original target', async () => {
     const query = vi.spyOn(api, 'logHistory').mockResolvedValue({ lines: [
       { time: '2025-03-01T10:05:00Z', level: 'error', text: '故障现场' },

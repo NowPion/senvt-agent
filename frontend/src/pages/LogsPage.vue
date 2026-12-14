@@ -19,6 +19,23 @@ const follow = ref(true);
 const viewport = ref<HTMLElement>();
 const { running, paused, received, rows, filtered, statuses, failure, keyword, sourceFilter, level,
   start, history, stop, reset, togglePause, clear, download } = useLogStream();
+const expanded = ref(false);
+const results = ref<HTMLElement>();
+const view = computed(() => {
+  if (expanded.value) return 'expanded';
+  return running.value || rows.value.length ? 'active' : 'compact';
+});
+function exitOnEscape(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+  event.preventDefault();
+  expanded.value = false;
+}
+watch(expanded, (open, _, onCleanup) => {
+  if (!open) return;
+  results.value?.scrollIntoView?.({ block: 'end' });
+  window.addEventListener('keydown', exitOnEscape);
+  onCleanup(() => window.removeEventListener('keydown', exitOnEscape));
+}, { flush: 'post' });
 const historical = ref(false);
 const from = ref('');
 const to = ref('');
@@ -57,6 +74,7 @@ async function load() {
 }
 
 watch(() => route.fullPath, () => {
+  expanded.value = false;
   reset();
   selected.value = [];
   keyword.value = level.value = '';
@@ -67,7 +85,7 @@ watch(() => route.fullPath, () => {
   to.value = localInput(typeof query.to === 'string' ? Math.min(now, Date.parse(query.to)) : now);
 }, { flush: 'sync', immediate: true });
 watch([from, to, selected], () => { if (historical.value && !running.value) reset(); });
-watch([filtered, follow], () => {
+watch([filtered, follow, expanded], () => {
   if (follow.value && viewport.value) viewport.value.scrollTop = viewport.value.scrollHeight;
 }, { flush: 'post' });
 onMounted(load);
@@ -75,7 +93,7 @@ onBeforeUnmount(() => { mounted = false; });
 </script>
 
 <template>
-  <div class="log-center space-y-4">
+  <div class="log-center space-y-4" :data-view="view">
     <header class="page-head">
       <div>
         <h1>实时日志中心</h1>
@@ -131,13 +149,17 @@ onBeforeUnmount(() => { mounted = false; });
       </div>
     </section>
 
-    <section v-if="statuses.length || hosts.some(item => item.host_key_fingerprint)" class="panel text-sm">
+    <section v-if="statuses.length || hosts.some(item => item.host_key_fingerprint)" ref="results" class="panel log-results text-sm">
       <header class="panel-head">
         <h2>{{ historical ? '历史查询结果' : paused ? '已暂停显示' : running ? '实时接收' : statuses.length ? '本次日志' : '日志预览' }}</h2>
         <div class="flex flex-wrap items-center gap-2">
           <el-checkbox v-model="follow">跟随最新</el-checkbox>
           <el-button :disabled="!received && !running" @click="clear">清空</el-button>
           <el-button :disabled="!filtered.length" @click="download">下载筛选结果</el-button>
+          <el-button aria-controls="log-viewport" :aria-expanded="expanded" :aria-keyshortcuts="expanded ? 'Escape' : undefined"
+            :title="expanded ? '退出扩展（Esc）' : '扩展查看'" @click="expanded = !expanded">
+            {{ expanded ? '退出扩展' : '扩展查看' }}
+          </el-button>
         </div>
       </header>
       <ul v-if="statuses.length" class="px-4 pt-3 space-y-1" aria-live="polite" aria-label="来源状态">
@@ -170,10 +192,11 @@ onBeforeUnmount(() => { mounted = false; });
           </select>
         </label>
       </div>
-      <div ref="viewport" class="viewport mono" tabindex="0" role="region" aria-label="日志内容">
-        <p v-if="!filtered.length" class="empty-state">
+      <div id="log-viewport" ref="viewport" class="viewport mono" tabindex="0" role="region" aria-label="日志内容">
+        <p v-if="!filtered.length" class="log-hint muted">
           {{ rows.length ? '没有匹配的日志，请调整筛选条件。' : paused ? '已暂停显示，恢复后查看新日志。'
-            : running ? '正在等待日志…' : statuses.length ? '当前没有保留的日志。' : historical ? '请选定来源和时间后查询。' : '添加来源后，点击「开始接收」。' }}
+            : running ? '正在等待日志…' : statuses.length ? '当前没有保留的日志。' : historical ? '请选定来源和时间后查询。'
+            : selected.length ? '来源已选好，点击「开始接收」。' : '添加来源后，点击「开始接收」。' }}
         </p>
         <div v-for="row in filtered" :key="row.id" v-memo="[row]" class="record" :data-level="row.level">
           <time class="muted" :datetime="row.time" :title="row.time">{{ row.clock }}</time>
@@ -200,7 +223,22 @@ onBeforeUnmount(() => { mounted = false; });
 }
 .log-center :deep(.grow-field select), .log-center :deep(.grow-field input), .level-field select { width:100% }
 .log-center :deep(.notice) { color:var(--danger) }
-.viewport { height:clamp(300px, 48vh, 760px); background:var(--soft); overflow:auto; overscroll-behavior:contain; padding-block:8px; font-size:.8125rem }
+.log-center, .log-results { display:flex; flex-direction:column; min-width:0 }
+.log-center[data-view=active] { min-height:calc(100vh - 6rem); min-height:calc(100dvh - 6rem) }
+.log-results { scroll-margin-block-end:1rem }
+.log-center[data-view=active] .log-results { flex:1 0 auto }
+.log-results .panel-head { flex-wrap:wrap; gap:8px }
+.log-results footer { font-variant-numeric:tabular-nums }
+.viewport { background:var(--soft); overflow:auto; overscroll-behavior:contain; padding-block:8px; font-size:.8125rem }
+.viewport:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
+.log-hint { padding:10px 16px; text-align:center; line-height:1.6 }
+/* 固定滚动区的初始高度，让剩余空间由页面布局分配，不随行数变化。 */
+.log-center:not([data-view=compact]) .viewport { flex:1 0 auto; height:clamp(12rem, 28vh, 20rem); scrollbar-gutter:stable }
+.log-center[data-view=expanded] .log-results { min-height:calc(100dvh - 2rem) }
+@media (min-width:1024px) and (min-height:600px) {
+  /* Leave the sticky page heading and the log footer in view. */
+  .log-center[data-view=expanded] .log-results { min-height:calc(100dvh - var(--top-inset) - 8rem) }
+}
 .record { display:grid; grid-template-columns: 15ch 3ch 5ch minmax(0, 1fr); gap:0 12px; align-items:baseline; padding:3px 16px; line-height:1.6 }
 .record:hover { background-color:var(--fill) }
 .record strong { font-weight:600; color:var(--muted) }
@@ -210,6 +248,7 @@ onBeforeUnmount(() => { mounted = false; });
 .source { color:var(--accent) }
 .message { white-space:pre-wrap; overflow-wrap:anywhere }
 @media (max-width:767px) {
+  .log-center[data-view=expanded] .log-results { min-height:calc(100dvh - var(--dock-space) - 5rem) }
   .record { grid-template-columns:15ch 3ch 1fr; padding-block:6px; border-bottom:1px solid var(--line) }
   .message { grid-column:1 / -1 }
   .level-field { flex:1 1 130px }
