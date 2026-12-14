@@ -187,6 +187,126 @@ async def test_copilot_finishes_with_paired_results_at_tool_limit(
     assert reply.proposed_ticket is None
 
 
+@pytest.fixture
+def run_copilot_turn(db_session, asset_service, deployment_service, sample_prod_host):
+    from types import SimpleNamespace
+
+    async def run(*batches, budget=2):
+        requests = []
+        commands = []
+
+        class ScriptedModel:
+            def bind_tools(self, _tools):
+                return SimpleNamespace(ainvoke=self.request_tools)
+
+            async def request_tools(self, messages):
+                requests.append(list(messages))
+                if len(requests) <= len(batches):
+                    return batches[len(requests) - 1]
+                return AIMessage(content='已汇总')
+
+            async def ainvoke(self, messages):
+                requests.append(list(messages))
+                return AIMessage(content='已汇总')
+
+        async def fake_ssh(command):
+            commands.append(command)
+            return 'ok'
+
+        approvals = ApprovalService(signing_key='test')
+        service = CopilotService(
+            settings=None, asset_service=asset_service, deployment_service=deployment_service,
+            approval_service=approvals, executor=None, max_tool_calls=budget,
+            host_toolset=HostReadonlyToolset(asset_service, runner_factory=lambda _: fake_ssh),
+            llm_factory=ScriptedModel,
+        )
+        chat = await service.create_session(db_session, host_id=sample_prod_host.id)
+        reply = await service.send_message(db_session, chat.id, '检查容器')
+        tickets = await approvals.list_for_incident(db_session, chat.id)
+        return reply, requests, commands, tickets
+
+    return run
+
+
+@pytest.mark.parametrize('valid_count,prelude', [(0, ''), (0, '准备采集'), (1, ''), (3, '准备采集')])
+async def test_copilot_pairs_invalid_tool_calls_without_replaying_arguments(run_copilot_turn, valid_count, prelude):
+    from langchain_core.messages import ToolMessage
+
+    def raw_call(call_id, name, arguments):
+        return {'type': 'function', 'id': call_id, 'function': {'name': name, 'arguments': arguments}}
+
+    invalid = '{"value":"private-marker",'
+    valid_ids = [f'read-{i}' for i in range(valid_count)]
+    batch = AIMessage(content=prelude, additional_kwargs={'tool_calls': [
+        raw_call('bad-read', 'docker_ps_inspect', invalid),
+        *(raw_call(call_id, 'docker_ps_inspect', '{}') for call_id in valid_ids),
+        raw_call('bad-ticket', 'propose_remediation_action', invalid),
+    ]})
+    assert len(batch.invalid_tool_calls) == 2
+    reply, requests, commands, tickets = await run_copilot_turn(batch)
+    assert reply.content == '已汇总' and len(requests) == 2
+    history = requests[1]
+    requested = [c['id'] for m in history if isinstance(m, AIMessage) for c in m.tool_calls + m.invalid_tool_calls]
+    results = [m for m in history if isinstance(m, ToolMessage)]
+    assert requested == [*valid_ids, 'bad-read', 'bad-ticket']
+    assert [m.tool_call_id for m in results] == requested
+    assert all(m.status == 'error' and '未执行' in m.content for m in results[-2:])
+    assert all('private-marker' not in m.model_dump_json() for m in history)
+    assert 'private-marker' not in reply.model_dump_json()
+    assert len(commands) == len(reply.tool_runs) == min(valid_count, 2)
+    assert all(item.succeeded for item in reply.tool_runs)
+    assert not tickets
+
+
+def _proposal(call_id):
+    return {'id': call_id, 'name': 'propose_remediation_action', 'args': {
+        'action_type': 'docker_restart_container', 'container_name': 'demo', 'display_command': 'docker restart demo',
+    }}
+
+
+async def test_copilot_mixed_batch_does_not_duplicate_approval(run_copilot_turn):
+    from langchain_core.messages import ToolMessage
+
+    batch = AIMessage(content='', tool_calls=[_proposal('first'), _proposal('retry')], invalid_tool_calls=[
+        {'id': 'bad', 'name': 'propose_remediation_action', 'args': '{', 'error': 'private-marker'},
+    ])
+    reply, requests, commands, tickets = await run_copilot_turn(batch)
+    assert len(tickets) == 1 and tickets[0].id == reply.proposed_ticket.id
+    assert not commands and len(reply.tool_runs) == 1
+    assert [(m.tool_call_id, m.status) for m in requests[1] if isinstance(m, ToolMessage)] == [
+        ('first', 'success'), ('retry', 'error'), ('bad', 'error'),
+    ]
+    assert all('private-marker' not in m.model_dump_json() for m in requests[1])
+
+
+async def test_copilot_does_not_retry_invalid_only_batch_with_tools(run_copilot_turn):
+    batch = AIMessage(content='', invalid_tool_calls=[
+        {'id': 'bad', 'name': 'docker_ps_inspect', 'args': '{', 'error': None},
+    ])
+    reply, requests, commands, tickets = await run_copilot_turn(batch, batch, batch)
+    assert reply.content == '已汇总' and len(requests) == 2
+    assert [m.tool_call_id for m in requests[1] if m.type == 'tool'] == ['bad']
+    assert not commands and not tickets and not reply.tool_runs
+
+
+async def test_copilot_rejects_reused_id_across_batches(run_copilot_turn):
+    first = AIMessage(content='', tool_calls=[{'id': 'read', 'name': 'docker_ps_inspect', 'args': {}}])
+    replay = AIMessage(content='', tool_calls=[_proposal('read')])
+    reply, requests, commands, tickets = await run_copilot_turn(first, replay)
+    assert len(requests) == 2 and len(commands) == 1 and not tickets
+    assert len(reply.tool_runs) == 1 and '未执行' in reply.content
+
+
+@pytest.mark.parametrize('call_id', [None, '  ', 'first'])
+async def test_copilot_rejects_unpairable_batch_before_creating_ticket(run_copilot_turn, call_id):
+    batch = AIMessage(content='private-marker', tool_calls=[_proposal('first')], invalid_tool_calls=[
+        {'id': call_id, 'name': 'docker_ps_inspect', 'args': '{', 'error': None},
+    ])
+    reply, requests, commands, tickets = await run_copilot_turn(batch)
+    assert len(requests) == 1 and not tickets and not commands
+    assert not reply.tool_runs and '未执行' in reply.content and 'private-marker' not in reply.content
+
+
 @pytest.mark.asyncio
 async def test_copilot_multi_turn_tool_calls_and_inline_custom_command_approval(
     db_session,

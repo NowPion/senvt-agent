@@ -40,6 +40,10 @@ COPILOT_SYSTEM_PROMPT = f"""你是 senvt-agent 极速智能运维助手（Ops Co
 {UNTRUSTED_DATA_RULE}"""
 
 
+def _tool_error(call_id: str, reason: str) -> ToolMessage:
+    return ToolMessage(tool_call_id=call_id, status='error', content=sanitize_and_wrap_tool_output(reason))
+
+
 class ToolRunItem(BaseModel):
     tool_name: str
     args: dict[str, Any] = Field(default_factory=dict)
@@ -372,27 +376,40 @@ class CopilotService:
             tool_map = {t.name: t for t in tools}
             bound = llm.bind_tools(tools) if tools else llm
             calls_used = 0
+            seen_ids: set[str] = set()
             last_text = ''
 
             while calls_used < self.max_tool_calls:
                 ai_msg = await bound.ainvoke(messages)
-                messages.append(ai_msg)
                 raw_calls = getattr(ai_msg, 'tool_calls', None) or []
-                if not raw_calls:
+                invalid_calls = getattr(ai_msg, 'invalid_tool_calls', None) or []
+                if not raw_calls and not invalid_calls:
                     last_text = ai_msg.text.strip()
                     break
 
+                # Validate the entire batch before any side effects, including ticket creation.
+                ids = [call.get('id') for call in (*raw_calls, *invalid_calls)]
+                if any(not cid or not cid.strip() for cid in ids) or len(set(ids)) != len(ids) or seen_ids.intersection(ids):
+                    last_text = '工具调用 ID 缺失或重复，本批次未执行。请重新发起请求。'
+                    break
+                seen_ids.update(ids)
+
+                if invalid_calls:
+                    # LangChain also serializes invalid calls. Rebuild without raw args, parser errors or provider metadata.
+                    ai_msg = AIMessage(content='', tool_calls=raw_calls, invalid_tool_calls=[
+                        {'id': call['id'], 'name': call.get('name') or 'invalid_tool', 'args': '{}', 'error': None}
+                        for call in invalid_calls
+                    ])
+                messages.append(ai_msg)
                 for call in raw_calls:
                     if calls_used >= self.max_tool_calls:
-                        messages.append(
-                            ToolMessage(
-                                tool_call_id=call['id'],
-                                content=sanitize_and_wrap_tool_output('[已达到单轮最大工具调用次数上限]'),
-                            )
-                        )
+                        messages.append(_tool_error(call['id'], '已达到单轮最大工具调用次数上限，本次未执行。'))
                         continue
                     calls_used += 1
                     tname = call['name']
+                    if tname == 'propose_remediation_action' and created_ticket_ids:
+                        messages.append(_tool_error(call['id'], '本轮已生成审批工单，本次未执行。'))
+                        continue
                     targs = call.get('args') or {}
                     tobj = tool_map.get(tname)
                     t_start = time.perf_counter()
@@ -418,6 +435,12 @@ class CopilotService:
                         )
                     )
                     messages.append(ToolMessage(tool_call_id=call['id'], content=out))
+
+                for call in invalid_calls:
+                    messages.append(_tool_error(call['id'], '工具参数不是有效的 JSON，本次未执行。'))
+                if not raw_calls:
+                    # No budget was consumed. Only request a final answer, without tools.
+                    break
 
             if not last_text:
                 final_msg = await llm.ainvoke([
