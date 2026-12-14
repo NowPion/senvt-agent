@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 import re
 import shlex
 from contextlib import asynccontextmanager
@@ -99,44 +100,44 @@ class DockerComposeSSHDeployer:
                 registry = await self.assets.get_decrypted_registry_auth(session, app.registry_id)
                 docker = f'docker --config {config}'
             compose_up = f'{docker} compose --env-file {current}/.env -p {app.slug} -f {current}/docker-compose.yml up -d --remove-orphans'
-            switched = False
+            switching = False
             try:
                 if app.registry_id:
                     await emit(f'Authenticating against private registry {registry.url}...')
                     await transport.run(f'umask 077 && mkdir {config}')
                     await transport.run(f'{docker} login --username {shlex.quote(registry.username)} --password-stdin {shlex.quote(registry.url)}', registry.password + '\n')
                 await emit(f'Switching atomic symlink {current} -> {target}...')
+                # A cancelled rename may already have taken effect on the host.
+                switching = True
                 await transport.switch(target, current)
-                switched = True
                 await emit(f'Running docker compose up -d for {app.slug}...')
                 out = await transport.run(compose_up)
                 if out:
                     await emit(str(out))
-            except Exception as deploy_error:
-                if switched and prev_version:
-                    old_target = f'{root}/releases/v{prev_version}'
+            except (Exception, asyncio.CancelledError) as deploy_error:
+                if not switching:
+                    raise
+                recovery = '没有可恢复的上一版本，请人工核实运行状态'
+                if prev_version:
                     try:
-                        await emit(f'Compose up failed; restoring symlink {current} -> v{prev_version}...')
-                        await transport.switch(old_target, current)
-                        await emit(f'Restarting previous Compose release v{prev_version}...')
-                        await transport.run(compose_up)
-                        await emit(f'已重新下发 v{prev_version}，请核对服务状态。')
+                        # Keep compensation inside the mutation lease, including a 120s compose up.
+                        async with asyncio.timeout(135):
+                            await transport.switch(f'{root}/releases/v{prev_version}', current)
+                            await transport.run(compose_up)
+                        recovery = f'已重新下发 v{prev_version}，请核对服务状态'
                     except Exception as restore_error:
-                        raise RuntimeError(
-                            f'Compose 部署失败：{deploy_error}。重新下发 v{prev_version} 失败，请人工核实运行状态（{type(restore_error).__name__}）'
-                        ) from deploy_error
-                    else:
-                        raise RuntimeError(
-                            f'Compose 部署失败：{deploy_error}。已重新下发 v{prev_version}，请核对服务状态'
-                        ) from deploy_error
-                elif switched:
-                    raise RuntimeError(
-                        f'Compose 部署失败：{deploy_error}。没有可恢复的上一版本，请人工核实运行状态'
-                    ) from deploy_error
-                raise
+                        recovery = f'重新下发 v{prev_version} 失败，请人工核实运行状态（{type(restore_error).__name__}）'
+                if isinstance(deploy_error, asyncio.CancelledError):
+                    logging.getLogger(__name__).warning('Compose 部署中断，%s', recovery)
+                    raise
+                raise RuntimeError(f'Compose 部署失败：{deploy_error}。{recovery}') from deploy_error
             finally:
                 if app.registry_id:
-                    await transport.run(f'rm -f {config}/config.json && rmdir {config}')
+                    try:
+                        async with asyncio.timeout(15):
+                            await transport.run(f'rm -f {config}/config.json && rmdir {config}')
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning('清理 Compose 临时配置失败 error=%s', type(exc).__name__)
 
 
 _ROLLOUT_POLL_INTERVAL = 2

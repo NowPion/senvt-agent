@@ -377,6 +377,47 @@ async def test_compose_partial_failure_restores_link_and_restarts_previous_relea
     assert events[-4:] == ['switch:v2', 'compose:v2', 'switch:v1', 'compose:v1']
 
 
+@pytest.mark.parametrize('external_cancel,restore_fails', [(False, False), (True, False), (True, True)])
+async def test_compose_timeout_or_cancel_restores_previous_release(
+    deployed_v1_v2_app, deployment_service, db_session, fake_ssh_transport, fake_lock_mgr, monkeypatch,
+    external_cancel, restore_fails, caplog,
+):
+    from app.deployments import service
+
+    events = []
+    running = asyncio.Event()
+
+    async def run(command, stdin=None):
+        assert str(deployed_v1_v2_app.id) in fake_lock_mgr.locked
+        version = fake_ssh_transport.current_symlink.rsplit('/', 1)[-1]
+        events.append(version)
+        if version == 'v3':
+            running.set()
+            await asyncio.Event().wait()
+        if restore_fails:
+            raise OSError('private transport details')
+
+    monkeypatch.setattr(fake_ssh_transport, 'run', run)
+    if not external_cancel:
+        monkeypatch.setattr(service, 'APPLY_TIMEOUT', 0.05)
+    release = asyncio.create_task(deployment_service.deploy_release(
+        db_session, deployed_v1_v2_app.id, ReleaseCreate(artifact_content='services: {api: {image: app:v3}}'), operator='ops',
+    ))
+    await asyncio.wait_for(running.wait(), timeout=3)
+    if external_cancel:
+        release.cancel()
+    with pytest.raises(asyncio.CancelledError if external_cancel else service.DeploymentFailed):
+        await asyncio.wait_for(release, timeout=3)
+    assert events == ['v3', 'v2']
+    assert fake_ssh_transport.current_symlink.endswith('/v2')
+    assert not fake_lock_mgr.locked and deployed_v1_v2_app.active_version == 2
+    if restore_fails:
+        assert '重新下发 v2 失败' in caplog.text and 'private transport details' not in caplog.text
+    if not external_cancel:
+        latest = (await deployment_service.list_releases(db_session, deployed_v1_v2_app.id))[0]
+        assert latest.version == 3 and latest.status == service.ReleaseStatus.FAILED
+
+
 @pytest.mark.asyncio
 async def test_spoofed_approved_prefix_operator_cannot_bypass_manual_audit_log(db_session, deployed_v1_v2_app, deployment_service):
     from sqlalchemy import select
