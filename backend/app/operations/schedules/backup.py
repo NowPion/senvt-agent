@@ -211,6 +211,10 @@ async def _verify_archive(path: Path) -> tuple[bool, str]:
     return True, '隔离还原及表数据读取核验通过'
 
 
+def _private_opener(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
+
+
 def _copy_replica(source: Path, directory: str | None) -> bool | None:
     target = directory or os.getenv('SENVT_BACKUP_REPLICA_DIR')
     if not target:
@@ -225,7 +229,7 @@ def _copy_replica(source: Path, directory: str | None) -> bool | None:
     owned = False
     try:
         with source.open('rb') as input_stream, open(
-            temporary, 'xb', opener=lambda path, flags: os.open(path, flags, 0o600),
+            temporary, 'xb', opener=_private_opener,
         ) as output_stream:
             owned = True
             shutil.copyfileobj(input_stream, output_stream)
@@ -252,6 +256,38 @@ def _digest(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _archive_stamp(path: Path) -> bytes:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError('Expected a regular backup archive')
+    return f'{info.st_size}:{info.st_mtime_ns}'.encode('ascii')
+
+
+def _rotate_verified(destination: Path, stamp: bytes, retention: int) -> None:
+    # The run history is capped at 50 entries; a schedule may retain up to 90 archives.
+    # Only a completed restore and any required replica check earn a local marker.
+    if _archive_stamp(destination) != stamp:
+        raise OSError('Archive changed during verification')
+    with open(destination.with_suffix('.verified'), 'xb', opener=_private_opener) as stream:
+        stream.write(stamp)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+    older = []
+    for path in destination.parent.iterdir():
+        if path == destination or not _ARCHIVE.fullmatch(path.name) or path.is_symlink() or not path.is_file():
+            continue
+        marker = path.with_suffix('.verified')
+        if marker.is_symlink() or not marker.is_file():
+            continue
+        with marker.open('rb') as stream:
+            if stream.read(64) == _archive_stamp(path):
+                older.append(path)
+    for expired in sorted(older, reverse=True)[retention - 1:]:
+        expired.unlink()
+        expired.with_suffix('.verified').unlink(missing_ok=True)
 
 
 async def dump_database(url: URL, schedule_id: UUID, retention: int,
@@ -298,6 +334,7 @@ async def _dump_database(url: URL, schedule_id: UUID, retention: int,
         temporary.unlink(missing_ok=True)
 
     try:
+        stamp = _archive_stamp(destination)
         verified, details = await _verify_archive(destination)
     except (OSError, BackupError, TimeoutError):
         verified, details = False, '隔离还原演练失败，请检查 Docker 状态和归档文件'
@@ -308,12 +345,9 @@ async def _dump_database(url: URL, schedule_id: UUID, retention: int,
             details = '隔离还原通过，但异地副本复制或 SHA-256 校验失败'
     if verified and replica_verified is not False:
         try:
-            older = sorted((path for path in directory.iterdir() if path != destination and
-                            _ARCHIVE.fullmatch(path.name) and not path.is_symlink() and path.is_file()), reverse=True)
-            for expired in older[retention - 1:]:
-                expired.unlink()
-        except OSError:
-            logger.warning('备份已通过验证，清理旧文件失败')
-            details = '归档与还原校验通过，但旧备份清理失败'
+            _rotate_verified(destination, stamp, retention)
+        except OSError as exc:
+            logger.warning('备份验证标记或轮换失败 error=%s', type(exc).__name__)
+            details = '记录备份验证结果或轮换旧文件失败，请核对本地归档'
             verified = False
     return BackupResult(str(destination), True, verified, replica_verified, details)
