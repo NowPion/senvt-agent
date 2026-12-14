@@ -82,30 +82,32 @@ onUnmounted(() => {
         <span>senvt<span class="brand-detail">-agent</span></span>
       </RouterLink>
       <div v-if="moreOpen" class="backdrop" aria-hidden="true" @click="closeMore" />
-      <nav aria-label="主导航">
-        <div v-for="(section, index) in sections" :key="section.title" :class="index ? 'secondary' : 'primary'">
-          <button v-if="index" ref="moreButton" class="more" type="button" :class="{ selected: inMore || moreOpen }"
-            :aria-expanded="moreOpen" aria-controls="more-pages" @click="moreOpen = !moreOpen">
-            <AppIcon name="more" />更多
-          </button>
-          <div class="links" :id="index ? 'more-pages' : undefined" :class="{ open: moreOpen }">
-            <div class="group-title">{{ section.title }}</div>
-            <template v-for="item in section.links" :key="item.name">
-              <div v-if="item.name === 'inspections'" class="group-title">资源与审计</div>
-              <RouterLink :to="item.to" :aria-label="item.label" :aria-current-value="current === item.name ? 'page' : 'false'"
-                :class="{ selected: current === item.name }" @click="moreOpen = false">
-                <span class="symbol" :class="`symbol-${item.name}`"><AppIcon :name="item.name" /></span>
-                <span class="full">{{ item.label }}</span><span class="short">{{ item.short }}</span>
-              </RouterLink>
-            </template>
+      <div class="sidebar-scroll">
+        <nav aria-label="主导航">
+          <div v-for="(section, index) in sections" :key="section.title" :class="index ? 'secondary' : 'primary'">
+            <button v-if="index" ref="moreButton" class="more" type="button" :class="{ selected: inMore || moreOpen }"
+              :aria-expanded="moreOpen" aria-controls="more-pages" @click="moreOpen = !moreOpen">
+              <AppIcon name="more" />更多
+            </button>
+            <div class="links" :id="index ? 'more-pages' : undefined" :class="{ open: moreOpen }">
+              <div class="group-title">{{ section.title }}</div>
+              <template v-for="item in section.links" :key="item.name">
+                <div v-if="item.name === 'inspections'" class="group-title">资源与审计</div>
+                <RouterLink :to="item.to" :aria-label="item.label" :aria-current-value="current === item.name ? 'page' : 'false'"
+                  :class="{ selected: current === item.name }" @click="moreOpen = false">
+                  <span class="symbol" :class="`symbol-${item.name}`"><AppIcon :name="item.name" /></span>
+                  <span class="full">{{ item.label }}</span><span class="short">{{ item.short }}</span>
+                </RouterLink>
+              </template>
+            </div>
           </div>
+        </nav>
+        <div class="preferences">
+          <ThemePicker />
+          <RouterLink class="connection" :class="connection" to="/system" title="查看系统状态">
+            <span role="status" aria-atomic="true">{{ connectionText[connection] }}</span>
+          </RouterLink>
         </div>
-      </nav>
-      <div class="preferences">
-        <ThemePicker />
-        <RouterLink class="connection" :class="connection" to="/system" title="查看系统状态">
-          <span role="status" aria-atomic="true">{{ connectionText[connection] }}</span>
-        </RouterLink>
       </div>
     </aside>
     <main id="main" tabindex="0" @focusin="moreOpen = false">
@@ -118,9 +120,10 @@ onUnmounted(() => {
 .workspace { display:grid; grid-template-columns:clamp(210px, 17vw, 254px) minmax(0, 1fr); grid-template-rows:minmax(0,1fr); height:100dvh }
 .skip { position:fixed; left:16px; top:-100px; z-index:100; padding:10px 16px; border-radius:12px; background:var(--surface) }
 .skip:focus { top:12px }
-.sidebar { display:flex; flex-direction:column; border-right:1px solid var(--line); background:var(--sidebar); overflow:auto; overscroll-behavior-y:contain; padding:0 14px max(20px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left)) }
+.sidebar { display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--line); background:var(--sidebar) }
+.sidebar-scroll { display:flex; flex-direction:column; flex:1; min-height:0; overflow:auto; overscroll-behavior-y:contain; padding-bottom:max(20px,env(safe-area-inset-bottom)) }
 .brand, nav a, .connection, .more { display:flex; align-items:center; gap:12px }
-.brand { gap:10px; margin:32px 10px 6px; font-size:1.3rem; font-weight:730; letter-spacing:-.7px; min-height:44px }
+.brand { flex:none; gap:10px; margin:32px 10px 6px; font-size:1.3rem; font-weight:730; letter-spacing:-.7px; min-height:44px }
 .brand .brand-logo { width:36px; height:36px; box-shadow:0 3px 8px #007aff24; border-radius:10px; flex:none; display:block }
 .brand-detail { font-weight:510 }
 .group-title { margin:30px 14px 6px; color:var(--muted); font-size:.8125rem; font-weight:550 }
@@ -164,6 +167,7 @@ main:focus-visible { outline-offset:-3px }
   }
 }
 @media (min-width:1024px) {
+  .brand, .sidebar-scroll { padding-inline:max(14px,env(safe-area-inset-left)) 14px }
   .brand { margin-top:15px }
   .group-title { margin-top:15px }
   .links { gap:2px }
@@ -180,8 +184,8 @@ main:focus-visible { outline-offset:-3px }
   .workspace { grid-template-columns:calc(88px + env(safe-area-inset-left)) minmax(0,1fr) }
   .brand > span, .full, .group-title { display:none }
   .short { display:block }
-  .sidebar { padding-inline:calc(8px + env(safe-area-inset-left)) 8px }
-  .brand { margin:18px auto 22px }
+  .sidebar-scroll { padding-inline:calc(8px + env(safe-area-inset-left)) 8px }
+  .brand { margin:18px auto 22px; padding-left:env(safe-area-inset-left) }
   nav a, .more { justify-content:center; flex-direction:column; gap:3px; font-size:.75rem; padding:7px 3px; color:var(--muted); border-radius:16px }
   .symbol { color:inherit; background:none; width:1em; height:1em; font-size:1.375rem }
   .secondary { margin-top:12px; padding-top:12px; border-top:1px solid var(--line) }
@@ -190,7 +194,8 @@ main:focus-visible { outline-offset:-3px }
 @media (max-width:767px) {
   .workspace { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr) }
   .sidebar { flex-direction:row; align-items:center; justify-content:space-between; overflow:visible; background:none; border:none; padding:calc(7px + env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) 0 max(18px,env(safe-area-inset-left)) }
-  .brand { margin:0; font-size:1.0625rem; gap:8px }
+  .sidebar-scroll { display:contents }
+  .brand { margin:0; padding:0; font-size:1.0625rem; gap:8px }
   .brand > span { display:inline }
   .brand .brand-logo { width:29px; height:29px; border-radius:8px }
   .preferences { flex-direction:row-reverse; align-items:center; padding:0; margin:0; gap:14px }
