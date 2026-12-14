@@ -222,6 +222,54 @@ async def test_trace_broker_closes_pubsub_on_every_exit(failure):
     sub.aclose.assert_awaited_once_with()
 
 
+@pytest.mark.parametrize('primary,cleanup', [
+    ('cancel', ('unsubscribe',)),
+    ('cancel', ('aclose',)),
+    ('cancel', ('unsubscribe', 'aclose')),
+    ('body', ('unsubscribe',)),
+    ('body', ('aclose',)),
+    ('body', ('unsubscribe', 'aclose')),
+    ('subscribe', ('aclose',)),
+    (None, ('aclose',)),
+    (None, ('unsubscribe', 'aclose')),
+])
+async def test_trace_broker_preserves_first_failure_during_cleanup(primary, cleanup, caplog):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    from uuid import uuid4
+    from app.runtime.events import TraceEventBroker
+
+    sub = AsyncMock()
+    broker = TraceEventBroker(Mock(pubsub=Mock(return_value=sub)))
+    original = RuntimeError('stream failed')
+    if primary == 'subscribe':
+        sub.subscribe.side_effect = original
+    for step in cleanup:
+        getattr(sub, step).side_effect = ConnectionError(f'{step} private-marker')
+
+    async def consume():
+        async with broker.stream(uuid4()):
+            if primary == 'body':
+                raise original
+            if primary == 'cancel':
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+
+    task = asyncio.create_task(consume())
+    if primary == 'cancel':
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+    else:
+        expected = original if primary else getattr(sub, cleanup[0]).side_effect
+        with pytest.raises(type(expected)) as caught:
+            await task
+        assert caught.value is expected
+    assert sub.unsubscribe.await_count == int(primary != 'subscribe')
+    sub.aclose.assert_awaited_once_with()
+    assert 'private-marker' not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_streaming_deploy_endpoint_and_redis_trace_broker_and_prober_immediate_tick(
     session_factory,

@@ -1,10 +1,23 @@
 import asyncio
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import json
 from typing import Any
 from uuid import UUID
+
+
+@asynccontextmanager
+async def _cleanup_on_exit(cleanup: Callable[..., Awaitable[Any]], *args: Any) -> AsyncIterator[None]:
+    """Surface cleanup errors only when there is no earlier failure or cancellation."""
+    try:
+        yield
+    except BaseException:
+        with suppress(Exception):
+            await cleanup(*args)
+        raise
+    else:
+        await cleanup(*args)
 
 
 class TraceEventBroker:
@@ -41,14 +54,10 @@ class TraceEventBroker:
                     raw = raw.decode('utf-8')
                 return json.loads(raw)
 
-            try:
+            async with _cleanup_on_exit(pubsub.aclose):
                 await pubsub.subscribe(ch)
-                try:
+                async with _cleanup_on_exit(pubsub.unsubscribe, ch):
                     yield _next_redis
-                finally:
-                    await pubsub.unsubscribe(ch)
-            finally:
-                await pubsub.aclose()
             return
 
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
