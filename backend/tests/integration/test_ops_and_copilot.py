@@ -138,6 +138,52 @@ async def test_host_ops_live_action_quick_command_and_reverse_import(
     assert snap2.containers[0].managed_app_id == imported.id
 
 
+@pytest.mark.parametrize('batch,prelude', [(1, ''), (1, '准备采集'), (4, '准备采集')])
+async def test_copilot_finishes_with_paired_results_at_tool_limit(
+    db_session, asset_service, deployment_service, sample_prod_host, batch, prelude,
+):
+    from langchain_core.messages import ToolMessage
+
+    class ScriptedModel:
+        calls = 0
+        summaries = 0
+
+        def bind_tools(self, tools):
+            from types import SimpleNamespace
+            return SimpleNamespace(ainvoke=self.request_tools)
+
+        async def request_tools(self, messages):
+            self.calls += 1
+            return AIMessage(content=prelude, tool_calls=[
+                {'id': f'call-{self.calls}-{i}', 'name': 'docker_ps_inspect', 'args': {}}
+                for i in range(batch)
+            ])
+
+        async def ainvoke(self, messages):
+            self.summaries += 1
+            requested = [call['id'] for m in messages if isinstance(m, AIMessage) for call in m.tool_calls]
+            results = [m.tool_call_id for m in messages if isinstance(m, ToolMessage)]
+            assert results == requested
+            return AIMessage(content='已完成汇总')
+
+    async def fake_ssh(_cmd):
+        return 'ok'
+
+    model = ScriptedModel()
+    service = CopilotService(
+        settings=None, asset_service=asset_service, deployment_service=deployment_service,
+        approval_service=ApprovalService(signing_key='test'), executor=None,
+        host_toolset=HostReadonlyToolset(asset_service, runner_factory=lambda _: fake_ssh),
+        llm_factory=lambda: model,
+    )
+    chat = await service.create_session(db_session, host_id=sample_prod_host.id)
+    reply = await service.send_message(db_session, chat.id, '检查容器')
+    assert reply.content == '已完成汇总' and model.summaries == 1
+    assert len(reply.tool_runs) == 6 and all(item.succeeded for item in reply.tool_runs)
+    assert model.calls == (6 if batch == 1 else 2)
+    assert reply.proposed_ticket is None
+
+
 @pytest.mark.asyncio
 async def test_copilot_multi_turn_tool_calls_and_inline_custom_command_approval(
     db_session,

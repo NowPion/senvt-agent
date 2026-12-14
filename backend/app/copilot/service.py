@@ -374,19 +374,15 @@ class CopilotService:
             calls_used = 0
             last_text = ''
 
-            while calls_used <= self.max_tool_calls:
+            while calls_used < self.max_tool_calls:
                 ai_msg = await bound.ainvoke(messages)
                 messages.append(ai_msg)
-                raw_content = getattr(ai_msg, 'content', '')
-                if isinstance(raw_content, list):
-                    raw_content = ''.join(str(p.get('text', p) if isinstance(p, dict) else p) for p in raw_content)
-                if str(raw_content).strip():
-                    last_text = str(raw_content).strip()
-
                 raw_calls = getattr(ai_msg, 'tool_calls', None) or []
                 if not raw_calls:
-                    break
-                if calls_used >= self.max_tool_calls:
+                    raw_content = getattr(ai_msg, 'content', '')
+                    if isinstance(raw_content, list):
+                        raw_content = ''.join(str(p.get('text', p) if isinstance(p, dict) else p) for p in raw_content)
+                    last_text = str(raw_content or '').strip()
                     break
 
                 for call in raw_calls:
