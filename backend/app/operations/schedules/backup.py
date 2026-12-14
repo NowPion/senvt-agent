@@ -30,14 +30,22 @@ class BackupError(Exception):
     """Messages here are written verbatim to the local operator's schedule history."""
 
 
+def _private_directory(path: Path, *, create: bool = False) -> bool:
+    if os.name == 'nt':
+        from app.operations.schedules.windows_backup import private_directory
+        return private_directory(path, create=create)
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+
 def _directory(database_id: str, schedule_id: UUID) -> Path:
     directory = Path.home()
     for part in ('.senvt-agent', 'backups', database_id, schedule_id.hex):
         directory /= part
-        directory.mkdir(mode=0o700, exist_ok=True)
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise BackupError('备份目录必须归当前用户所有，且仅限本人访问（0700）')
+        if not _private_directory(directory, create=True):
+            raise BackupError('请检查备份目录的所有者和私有访问权限')
     return directory
 
 
@@ -144,8 +152,10 @@ async def _verify_archive(path: Path) -> tuple[bool, str]:
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         try:
             listed = await asyncio.wait_for(process.wait(), timeout=60)
-        except TimeoutError:
+        except (TimeoutError, asyncio.CancelledError) as exc:
             await _stop(process, None, '')
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             return False, '归档目录校验超时'
     else:
         listed = await _docker(['run', '--rm', '--network', 'none', '--log-driver=none', '-i',
@@ -191,10 +201,7 @@ def _copy_replica(source: Path, directory: str | None) -> bool | None:
     if not target:
         return None
     replica = Path(target)
-    if not replica.is_absolute() or not replica.is_dir() or replica.is_symlink():
-        return False
-    info = replica.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if not replica.is_absolute() or not replica.is_dir() or not _private_directory(replica):
         return False
     destination = replica / source.name
     temporary = destination.with_suffix('.partial')
@@ -222,8 +229,18 @@ def _digest(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(block)
     return digest.hexdigest()
+
+
 async def dump_database(url: URL, schedule_id: UUID, retention: int,
                         replica_directory: str | None = None) -> BackupResult:
+    if os.name == 'nt' and isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop):
+        from app.operations.schedules.windows_backup import with_subprocesses
+        return await with_subprocesses(lambda: _dump_database(url, schedule_id, retention, replica_directory))
+    return await _dump_database(url, schedule_id, retention, replica_directory)
+
+
+async def _dump_database(url: URL, schedule_id: UUID, retention: int,
+                         replica_directory: str | None) -> BackupResult:
     token = uuid4().hex
     name = f'senvt-backup-{token}'
     command, env, docker = _command(url, name)

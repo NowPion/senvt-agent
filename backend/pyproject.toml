@@ -17,6 +17,7 @@ dependencies = [
     "langgraph-checkpoint-postgres",
     "psycopg[binary,pool]",
     "pydantic-settings",
+    "pywin32; sys_platform == 'win32'",
     "pyyaml",
     "redis>=5",
     "sqlalchemy[asyncio]>=2.0",

@@ -1,4 +1,6 @@
 import asyncio
+import os
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -229,6 +231,7 @@ async def test_long_queued_result_is_retained_as_most_recent_completion(client, 
 
 async def test_backup_rejects_ambiguous_socket_target_before_writing(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
     url = URL.create('postgresql+asyncpg', username='console', database='service')
     with pytest.raises(backup.BackupError, match='主机'):
         await backup.dump_database(url, uuid4(), 1)
@@ -237,6 +240,7 @@ async def test_backup_rejects_ambiguous_socket_target_before_writing(tmp_path, m
 
 async def test_backup_streams_private_archive_and_only_rotates_own_files(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
     monkeypatch.setattr(backup.shutil, 'which', lambda name: '/bin/docker' if name == 'docker' else None)
     monkeypatch.setattr(backup.sys, 'platform', 'darwin')
     url = URL.create('postgresql+asyncpg', username='console', password='test-only', host='127.0.0.1',
@@ -265,13 +269,15 @@ async def test_backup_streams_private_archive_and_only_rotates_own_files(tmp_pat
     monkeypatch.setenv('PGPORT', '5555')
     current = Path((await backup.dump_database(url._replace(port=None), key, 1)).path)
     assert restored.exists() and restored.parent != current.parent
-    assert current.read_bytes() == b'PGDMParchive' and current.stat().st_mode & 0o777 == 0o600
-    assert current.parent.stat().st_mode & 0o777 == 0o700
+    assert current.read_bytes() == b'PGDMParchive'
+    assert_private(current)
+    assert_private(current.parent)
     assert other.exists() and not first.exists() and unrelated.read_bytes() == b'keep'
 
 
 async def test_unverified_archive_never_rotates_last_verified_backup(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
     monkeypatch.setattr(backup.shutil, 'which', lambda name: '/usr/bin/pg_dump' if name == 'pg_dump' else None)
     payloads = iter((b'PGDMPvalid-old', b'PGDMPbroken-new'))
 
@@ -297,6 +303,114 @@ async def test_unverified_archive_never_rotates_last_verified_backup(tmp_path, m
     assert Path(valid.path).exists()
 
 
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows ACLs and directory junctions')
+def test_backup_rejects_shared_windows_directory_and_junction(tmp_path):
+    import _winapi
+    import win32security as security
+    import ntsecuritycon
+
+    source = tmp_path / 'archive.dump'
+    source.write_bytes(b'PGDMP')
+    shared = tmp_path / 'public'
+    shared.mkdir()
+    acl = security.ACL()
+    acl.AddAccessAllowedAce(security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS,
+                            security.CreateWellKnownSid(security.WinWorldSid))
+    security.SetNamedSecurityInfo(str(shared), security.SE_FILE_OBJECT, security.DACL_SECURITY_INFORMATION,
+                                  None, None, acl, None)
+    assert backup._copy_replica(source, str(shared)) is False
+    assert not list(shared.iterdir())
+    private = tmp_path / 'private'
+    private.mkdir()
+    junction = tmp_path / 'link'
+    _winapi.CreateJunction(str(private), str(junction))
+    assert backup._copy_replica(source, str(junction)) is False
+    assert not list(private.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows selector cannot spawn child processes')
+def test_windows_selector_backup_supports_subprocess_and_waits_for_cleanup(monkeypatch, tmp_path):
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
+    monkeypatch.setattr(backup.shutil, 'which', lambda _: sys.executable)
+    url = URL.create('postgresql', host='db.test', database='example')
+    original_launch = asyncio.create_subprocess_exec
+    cleaned = []
+
+    async def exercise():
+        caller = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        async def launch(*args, **kwargs):
+            child = await original_launch(sys.executable, '-I', '-B', '-c', 'import time; time.sleep(20)', **kwargs)
+            caller.call_soon_threadsafe(started.set)
+            cleaned.append(child)
+            return child
+
+        monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
+        worker = asyncio.create_task(backup.dump_database(url, uuid4(), 1))
+        ready = asyncio.create_task(started.wait())
+        try:
+            done, _ = await asyncio.wait((worker, ready), timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            if worker in done:
+                await worker
+            assert ready in done
+        finally:
+            ready.cancel()
+            worker.cancel()
+            await asyncio.gather(worker, ready, return_exceptions=True)
+        assert worker.cancelled()
+        assert len(cleaned) == 1 and cleaned[0].returncode is not None
+        assert not list(tmp_path.rglob('*.partial'))
+
+    asyncio.run(exercise(), loop_factory=asyncio.SelectorEventLoop)
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows backup event loop bridge')
+async def test_windows_backup_preserves_cancellation_if_cleanup_fails(caplog):
+    from concurrent.futures import Future
+    from app.operations.schedules.windows_backup import with_subprocesses
+
+    caller = asyncio.get_running_loop()
+    started, cleaning = asyncio.Event(), asyncio.Event()
+    release = Future()
+
+    async def operation():
+        caller.call_soon_threadsafe(started.set)
+        try:
+            await asyncio.Future()
+        finally:
+            caller.call_soon_threadsafe(cleaning.set)
+            await asyncio.wrap_future(release)
+            raise OSError('cleanup details')
+
+    worker = asyncio.create_task(with_subprocesses(operation))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        worker.cancel()
+        await asyncio.wait_for(cleaning.wait(), 5)
+        worker.cancel()
+        await asyncio.sleep(0)
+        assert not worker.done()
+    finally:
+        release.set_result(None)
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+    assert 'OSError' in caplog.text and 'cleanup details' not in caplog.text
+
+
+async def test_cancel_local_restore_list_reaps_process(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(backup.shutil, 'which', lambda _: 'pg_restore')
+    process = SimpleNamespace(returncode=None, kill=Mock(), wait=AsyncMock(side_effect=[asyncio.CancelledError(), -1]))
+    monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
+    with pytest.raises(asyncio.CancelledError):
+        await backup._verify_archive(tmp_path / 'file.dump')
+    process.kill.assert_called_once_with()
+    assert process.wait.await_count == 2
+
+
 async def test_corrupt_archive_stops_before_isolated_container(tmp_path, monkeypatch):
     archive = tmp_path / 'broken.dump'
     archive.write_bytes(b'PGDMPbroken')
@@ -318,21 +432,43 @@ async def test_corrupt_archive_stops_before_isolated_container(tmp_path, monkeyp
     assert launched and '--list' in launched[0]
 
 
-def test_replica_copy_is_verified_and_does_not_overwrite_existing_backup(tmp_path):
+def assert_private(path):
+    if os.name != 'nt':
+        assert path.stat().st_mode & 0o777 == (0o700 if path.is_dir() else 0o600)
+        return
+    import win32api
+    import win32con
+    import win32security as security
+
+    token = security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        user = security.GetTokenInformation(token, security.TokenUser)[0]
+    finally:
+        token.Close()
+    descriptor = security.GetNamedSecurityInfo(str(path), security.SE_FILE_OBJECT,
+                                                security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION)
+    assert descriptor.GetSecurityDescriptorOwner() == user
+    acl = descriptor.GetSecurityDescriptorDacl()
+    assert acl.GetAceCount() > 0
+    assert all(acl.GetAce(i)[-1] == user for i in range(acl.GetAceCount()))
+
+
+def test_replica_copy_is_verified_and_does_not_overwrite_existing_backup(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
     source = tmp_path / 'backup.dump'
-    replica = tmp_path / 'offsite'
-    replica.mkdir(mode=0o700)
-    replica.chmod(0o700)
+    replica = backup._directory('offsite', uuid4())
     source.write_bytes(b'PGDMParchive-content')
     assert backup._copy_replica(source, str(replica))
     copied = replica / source.name
     assert copied.read_bytes() == source.read_bytes()
-    assert copied.stat().st_mode & 0o777 == 0o600
+    assert_private(copied)
     assert not backup._copy_replica(source, str(replica))
 
 
 async def test_shutdown_stops_local_dump_and_releases_task(client, plane, tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
     monkeypatch.setattr(backup.shutil, 'which', lambda name: '/bin/pg_dump')
     started, stopped = asyncio.Event(), asyncio.Event()
 
@@ -371,6 +507,7 @@ async def test_shutdown_stops_local_dump_and_releases_task(client, plane, tmp_pa
 
 async def test_failed_dump_is_not_published_or_logged_with_credentials(client, plane, tmp_path, monkeypatch, caplog):
     monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
     monkeypatch.setattr(backup.shutil, 'which', lambda name: '/bin/pg_dump')
 
     async def launch(*args, stdout, **kwargs):
