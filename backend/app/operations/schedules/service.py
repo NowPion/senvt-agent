@@ -181,6 +181,8 @@ async def run_once(services: AppContainer, kind: Kind) -> bool:
         claimed = await _claim(session, kind)
     if not claimed:
         return False
+    # The claim has committed. A first long run is already real progress.
+    beat(kind)
     task, key = claimed
     path = None
     backup_result = None
@@ -196,8 +198,12 @@ async def run_once(services: AppContainer, kind: Kind) -> bool:
                 status = 'completed' if backup_result.generated else 'failed'
                 message = backup_result.details
     except asyncio.CancelledError:
-        await _finish(services, task, key, 'interrupted', '服务关闭，执行中断，请核对结果', path,
-                      backup_result=backup_result, counts=counts)
+        try:
+            await _finish(services, task, key, 'interrupted', '服务关闭，执行中断，请核对结果', path,
+                          backup_result=backup_result, counts=counts)
+        except Exception as exc:
+            # Preserve cancellation. The next owner can reclaim a stale run.
+            logger.error('写入任务中断状态失败 kind=%s run=%s error=%s', kind, key, type(exc).__name__)
         raise
     except InspectionBusy:
         status, message = 'skipped', '已有巡检正在运行，本次跳过'

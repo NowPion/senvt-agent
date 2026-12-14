@@ -93,6 +93,43 @@ async def test_poll_heartbeat_only_advances_on_success_and_recovers(monkeypatch,
     assert history == ['unknown', 'unknown', 'healthy']
 
 
+@pytest.mark.parametrize('finish_error', [RuntimeError, OSError])
+async def test_shutdown_does_not_retry_when_interrupted_status_write_fails(monkeypatch, caplog, finish_error):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.operations.schedules import service
+    from app.runtime import health
+
+    started = asyncio.Event()
+    monkeypatch.setattr(health, '_heartbeats', {})
+    services = SimpleNamespace(session_factory=SimpleNamespace(begin=lambda: nullcontext(None)))
+    claim = AsyncMock(return_value=(SimpleNamespace(id=uuid4()), uuid4()))
+    finish = AsyncMock(side_effect=finish_error('private details'))
+
+    async def inspect(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(service, '_claim', claim)
+    monkeypatch.setattr(service, '_inspect', inspect)
+    monkeypatch.setattr(service, '_finish', finish)
+    worker = asyncio.create_task(service._worker(services, 'inspection'))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        # Claim committed successfully, even if this is a long first inspection.
+        active = health.worker_status()['inspection']['status']
+        worker.cancel()
+        done, _ = await asyncio.wait((worker,), timeout=0.5)
+        assert worker in done and worker.cancelled()
+        assert active == 'healthy'
+        assert finish.await_args.args[3] == 'interrupted' and claim.await_count == 1
+        assert finish_error.__name__ in caplog.text and 'private details' not in caplog.text
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 async def test_unexpected_inspection_error_releases_run(client, plane, sample_prod_host, monkeypatch, caplog):
     async def fail(*args):
         raise ValueError('private-test-details')
