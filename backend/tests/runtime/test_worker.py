@@ -1,3 +1,8 @@
+import asyncio
+from contextlib import asynccontextmanager
+import signal
+import sys
+from types import SimpleNamespace
 from datetime import timedelta
 
 import pytest
@@ -7,6 +12,28 @@ from app.db import utcnow
 from app.operations.inspections.schemas import StartInspection
 from app.operations.inspections.service import start_report
 from app.runtime.worker import WorkerProgress, worker_owner, read_beats, store_beats
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows signal handling')
+def test_windows_worker_stops_and_restores_handlers(monkeypatch):
+    from app import worker
+
+    settings = SimpleNamespace(external_worker=True, model_copy=lambda **kw: None)
+    monkeypatch.setattr(worker, 'Settings', lambda: settings)
+    before = signal.getsignal(signal.SIGTERM)
+    exited = []
+
+    @asynccontextmanager
+    async def lifespan(app):
+        assert isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        yield
+        exited.append(True)
+
+    monkeypatch.setattr(worker, 'create_app', lambda **kw: SimpleNamespace(
+        router=SimpleNamespace(lifespan_context=lifespan)))
+    asyncio.run(asyncio.wait_for(worker.main(), timeout=2), loop_factory=asyncio.SelectorEventLoop)
+    assert exited and signal.getsignal(signal.SIGTERM) == before
 
 
 async def test_duplicate_worker_is_rejected_and_clean_shutdown_releases_ownership(session_factory):
