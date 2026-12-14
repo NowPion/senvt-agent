@@ -42,6 +42,31 @@ it('shows failed dependencies, unknown application health and worker backlog dis
   }
 });
 
+it('keeps sparse heartbeats compact and preserves reading order as workers appear on refresh', async () => {
+  const beat = status.workers!.delivery!;
+  vi.spyOn(api, 'systemStatus').mockResolvedValueOnce({ ...status, workers: {} })
+    .mockResolvedValueOnce(status)
+    .mockResolvedValueOnce({ ...status, workers: { delivery: beat, inspection: beat, monitor: beat } });
+  const view = mount(SystemPage, { global: { stubs: { RouterLink: true } } });
+  try {
+    await flushPromises();
+    const workers = view.get('[aria-labelledby="workers-title"]');
+    expect(workers.text()).toContain('当前模式未运行后台任务');
+    expect(view.get('.columns').classes()).toContain('is-stacked');
+    await view.get('button').trigger('click');
+    await flushPromises();
+    expect(view.get('.columns').classes()).toContain('is-stacked');
+    expect(workers.text()).toContain('90 秒未更新');
+    expect(view.get('[aria-labelledby="queue-title"]').text()).toContain('待发送 3');
+    await view.get('button').trigger('click');
+    await flushPromises();
+    expect(view.get('.columns').classes()).not.toContain('is-stacked');
+    expect(workers.findAll('dt').map(item => item.text())).toEqual(['主机采集', '巡检调度', '通知投递']);
+    expect(view.findAll('section').map(panel => panel.attributes('aria-labelledby')))
+      .toEqual(['summary-title', 'workers-title', 'queue-title', 'probes-title']);
+  } finally { view.unmount(); }
+});
+
 it('marks a previously successful snapshot as stale when the backend goes away', async () => {
   vi.spyOn(api, 'systemStatus').mockResolvedValueOnce({ ...status, ready: true, status: 'healthy' })
     .mockRejectedValueOnce(new Error('无法连接后端'));

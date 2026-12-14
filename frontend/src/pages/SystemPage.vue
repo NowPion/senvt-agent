@@ -87,10 +87,10 @@ onBeforeUnmount(() => {
           </div>
         </dl>
       </section>
-      <div class="columns">
+      <div class="columns" :class="{ 'is-stacked': workers.length < 3 }">
         <section class="panel" aria-labelledby="workers-title">
           <header class="panel-head"><h2 id="workers-title">后台心跳</h2></header>
-          <div v-if="!workers.length" class="empty-state">当前模式未运行后台任务</div>
+          <p v-if="!workers.length" class="note muted">当前模式未运行后台任务</p>
           <dl v-else>
             <div v-for="worker in workers" :key="worker.key" class="row">
               <dt>{{ worker.label }}</dt>
@@ -146,6 +146,9 @@ onBeforeUnmount(() => {
 .summary h2 { font-size:1.25rem; font-weight:680 }
 .muted, .note { font-size:.875rem; line-height:1.6 }
 .dependencies, .columns { display:grid; gap:16px; margin-block:16px; grid-template-columns:repeat(2,minmax(0,1fr)) }
+.columns { align-items:start }
+.columns.is-stacked { grid-template-columns:minmax(0,1fr) }
+.panel-head { flex-wrap:wrap; gap:8px }
 .dependencies { grid-template-columns:repeat(3,minmax(0,1fr)); border-top:1px solid var(--line); margin-bottom:0; padding-top:14px }
 .dependencies > div, .row { display:grid; gap:4px 10px; grid-template-columns:minmax(0,1fr) auto; align-items:center }
 dt { font-weight:600 }
@@ -155,8 +158,14 @@ dd.muted { grid-column:1 / -1 }
 .row + .row, dl + .note { border-top:1px solid var(--line) }
 .row a { color:var(--accent); text-decoration:underline; text-underline-offset:3px }
 .note p + p { margin-top:6px }
+@media (min-width:901px) {
+  .is-stacked dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .is-stacked .row:nth-child(2) { border-top:0 }
+  .is-stacked .row:nth-child(even) { border-inline-start:1px solid var(--line) }
+  .is-stacked .row:last-child:nth-child(odd) { grid-column:1 / -1; display:flex; flex-wrap:wrap; column-gap:16px }
+}
 @media (max-width:900px) {
-  .dependencies, .columns { grid-template-columns:1fr }
+  .dependencies, .columns { grid-template-columns:minmax(0,1fr) }
   .summary, .row, .note { padding:14px 16px }
   .row a { display:inline-flex; min-height:44px; align-items:center }
 }
