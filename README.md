@@ -1,8 +1,21 @@
-# senvt-agent
+<p align="center">
+  <img src="frontend/src/shared/assets/brand-logo.png" alt="senvt-agent logo" width="84" height="84" />
+</p>
 
-一个在本机运行的个人运维控制台。把 Linux 主机、Docker Compose 应用和 Kubernetes 集群接入后，可以在同一个工作台查看告警、追查发布变更、核对修复结果，并把没处理完的事项写进交班摘要。
+<h1 align="center">senvt-agent</h1>
 
-[本地启动](#本地启动) · [接入第一台主机](#接入第一台主机) · [排查一次故障](#排查一次故障) · [值班工具](#值班工具) · [备份与恢复](#备份与恢复) · [开发与测试](#开发与测试)
+<p align="center">
+  一个在本机运行的个人运维控制台。把 Linux 主机、Docker Compose 应用和 Kubernetes 集群接入后，可以在同一个工作台查看告警、追查发布变更、核对修复结果，并把没处理完的事项写进交班摘要。
+</p>
+
+<p align="center">
+  <a href="#本地启动">本地启动</a> ·
+  <a href="#接入第一台主机">接入第一台主机</a> ·
+  <a href="#排查一次故障">排查一次故障</a> ·
+  <a href="#值班工具">值班工具</a> ·
+  <a href="#备份与恢复">备份与恢复</a> ·
+  <a href="#开发与测试">开发与测试</a>
+</p>
 
 ![值班工作台展示未恢复故障、异常检查、待审批的回滚方案和近期发布](docs/images/workbench.png)
 
