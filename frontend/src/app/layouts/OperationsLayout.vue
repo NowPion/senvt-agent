@@ -81,6 +81,7 @@ onUnmounted(() => {
         <img class="brand-logo" :src="brandLogo" alt="" aria-hidden="true" width="36" height="36" />
         <span>senvt<span class="brand-detail">-agent</span></span>
       </RouterLink>
+      <ThemePicker class="sidebar-theme" />
       <div v-if="moreOpen" class="backdrop" aria-hidden="true" @click="closeMore" />
       <div class="sidebar-scroll">
         <nav aria-label="主导航">
@@ -102,12 +103,9 @@ onUnmounted(() => {
             </div>
           </div>
         </nav>
-        <div class="preferences">
-          <ThemePicker />
-          <RouterLink class="connection" :class="connection" to="/system" title="查看系统状态">
-            <span role="status" aria-atomic="true">{{ connectionText[connection] }}</span>
-          </RouterLink>
-        </div>
+        <RouterLink class="connection" :class="connection" to="/system" title="查看系统状态">
+          <span role="status" aria-atomic="true">{{ connectionText[connection] }}</span>
+        </RouterLink>
       </div>
     </aside>
     <main id="main" tabindex="0" @focusin="moreOpen = false">
@@ -143,8 +141,8 @@ nav a.selected { background:var(--selection); color:var(--accent); font-weight:6
 .symbol-inspections { background:var(--success) }
 .symbol-assets, .symbol-system { background:var(--slate) }
 .symbol-alerts { background:var(--red) }
-.preferences { display:flex; flex-direction:column; gap:16px; margin-top:auto; padding-top:24px }
-.connection { gap:9px; padding:0 14px 5px; color:var(--muted); font-size:.8125rem }
+.sidebar-theme { flex:none; margin:8px 14px 6px max(14px,env(safe-area-inset-left)) }
+.connection { gap:9px; margin-top:auto; padding:14px 14px 5px; color:var(--muted); font-size:.8125rem }
 .connection::before { content:''; width:8px; height:8px; border-radius:50%; background:var(--muted); flex:none }
 .online::before { background:var(--green); box-shadow:0 0 0 4px var(--success-soft) }
 .degraded { color:var(--warning) }
@@ -172,20 +170,19 @@ main:focus-visible { outline-offset:-3px }
   .group-title { margin-top:15px }
   .links { gap:2px }
   nav a { min-height:43px }
-  .preferences { padding-top:14px }
 }
 @media (min-width:1024px) and (max-height:860px) {
   .brand { margin-block:8px 0 }
   .group-title { margin-block:10px 2px }
   nav a { min-height:38px; padding-block:4px }
-  .preferences { gap:8px }
 }
 @media (max-width:1023px) {
   .workspace { grid-template-columns:calc(88px + env(safe-area-inset-left)) minmax(0,1fr) }
   .brand > span, .full, .group-title { display:none }
   .short { display:block }
   .sidebar-scroll { padding-inline:calc(8px + env(safe-area-inset-left)) 8px }
-  .brand { margin:18px auto 22px; padding-left:env(safe-area-inset-left) }
+  .brand { margin:18px auto 10px; padding-left:env(safe-area-inset-left) }
+  .sidebar-theme { margin:0 0 14px env(safe-area-inset-left) }
   nav a, .more { justify-content:center; flex-direction:column; gap:3px; font-size:.75rem; padding:7px 3px; color:var(--muted); border-radius:16px }
   .symbol { color:inherit; background:none; width:1em; height:1em; font-size:1.375rem }
   .secondary { margin-top:12px; padding-top:12px; border-top:1px solid var(--line) }
@@ -198,8 +195,8 @@ main:focus-visible { outline-offset:-3px }
   .brand { margin:0; padding:0; font-size:1.0625rem; gap:8px }
   .brand > span { display:inline }
   .brand .brand-logo { width:29px; height:29px; border-radius:8px }
-  .preferences { flex-direction:row-reverse; align-items:center; padding:0; margin:0; gap:14px }
-  .connection { flex-direction:row; padding:0; gap:7px }
+  .sidebar-theme { order:1; margin:0 }
+  .connection { flex-direction:row; margin:0 14px 0 auto; padding:0; gap:7px }
   main { padding:14px max(16px,env(safe-area-inset-right)) var(--dock-space) max(16px,env(safe-area-inset-left)); scroll-padding-bottom:var(--dock-space) }
   nav, .secondary .links { border:1px solid var(--glass-edge); background:var(--glass); box-shadow:var(--floating-shadow); -webkit-backdrop-filter:blur(24px) saturate(155%); backdrop-filter:blur(24px) saturate(155%) }
   nav { position:fixed; z-index:35; inset:auto max(12px,env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left)); max-width:460px; margin:auto; display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); padding:5px; border-radius:38px }
@@ -217,7 +214,7 @@ main:focus-visible { outline-offset:-3px }
 }
 @media (max-width:429px) {
   .brand-detail { display:none }
-  .preferences { gap:10px }
+  .connection { margin-right:10px }
 }
 @media (max-width:364px) {
   .brand > span { display:none }
