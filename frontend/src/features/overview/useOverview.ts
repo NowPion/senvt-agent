@@ -1,9 +1,11 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue';
 import { api } from '../../app/api';
+import type { MonitorHostSummary } from '../monitor/api';
 import type { Overview } from './types';
 
 export function useOverview() {
   const data = shallowRef<Overview>();
+  const hostSummaries = shallowRef<MonitorHostSummary[]>([]);
   const loading = ref(false);
   const error = ref('');
   const refreshedAt = computed(() => data.value && new Date(data.value.updated_at).toLocaleTimeString('zh-CN'));
@@ -12,6 +14,7 @@ export function useOverview() {
 
   async function refresh() {
     if (loading.value) return;
+    request?.abort();
     const controller = new AbortController();
     request = controller;
     loading.value = true;
@@ -25,6 +28,16 @@ export function useOverview() {
       clearTimeout(timeout);
       loading.value = false;
     }
+
+    // Keep the optional, read-only batch independent of the duty queue's loading and error states.
+    if (error.value || !data.value?.hosts) {
+      hostSummaries.value = [];
+      return;
+    }
+    const monitorTimeout = setTimeout(() => controller.abort('timeout'), 12_000);
+    const summary = await api.getMonitorOverview(controller.signal).catch(() => null);
+    clearTimeout(monitorTimeout);
+    if (request === controller) hostSummaries.value = summary?.hosts ?? [];
   }
 
   function refreshVisible() {
@@ -40,5 +53,5 @@ export function useOverview() {
     document.removeEventListener('visibilitychange', refreshVisible);
     request?.abort();
   });
-  return { data, loading, error, refreshedAt, refresh };
+  return { data, hostSummaries, loading, error, refreshedAt, refresh };
 }

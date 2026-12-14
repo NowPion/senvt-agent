@@ -5,7 +5,7 @@ import { localTime } from '../../shared/time';
 import { releaseLabel } from './status';
 import AppIcon from '../../shared/AppIcon.vue';
 
-const props = defineProps<{ apps: AppSummary[]; releases: Overview['releases'] }>();
+const props = defineProps<{ apps: AppSummary[]; releases: Overview['releases']; filtered: boolean }>();
 const changes = computed(() => {
   const names = new Map(props.apps.map(app => [app.id, app.name]));
   return props.releases.filter(item => names.has(item.app_id)).map(item => ({ ...item, name: names.get(item.app_id) }));
@@ -15,7 +15,10 @@ const changes = computed(() => {
 <template>
   <section class="panel">
     <div class="panel-head"><h2>近期发布</h2><RouterLink to="/apps">发布管理</RouterLink></div>
-    <div v-if="!changes.length" class="empty-state"><AppIcon name="history" />最近 20 次发布中没有匹配记录。</div>
+    <div v-if="!changes.length" class="release-hint">
+      <template v-if="releases.length || filtered"><AppIcon name="search" />没有匹配的发布记录。</template>
+      <template v-else><AppIcon name="history" />暂无发布记录，可在发布管理中发起发布。</template>
+    </div>
     <ol v-else>
       <li v-for="item in changes" :key="`${item.app_id}:${item.version}`">
         <RouterLink :to="{ name: 'apps', query: { appId: item.app_id } }">
@@ -31,8 +34,9 @@ const changes = computed(() => {
 </template>
 
 <style scoped>
-.empty-state { display:grid; justify-items:center; align-content:center; gap:12px; min-height:144px; padding:24px 16px }
-.empty-state .app-icon { font-size:2.125rem }
+.release-hint { display:flex; align-items:center; gap:8px; padding:14px 20px; font-size:.875rem; color:var(--muted) }
+.release-hint .app-icon { font-size:1.125rem }
+@media (max-width:767px) { .release-hint { padding:12px 16px } }
 ol { max-height:560px; overflow:auto; padding:6px 18px }
 li + li { border-top:1px solid var(--line) }
 li a { display:block; padding:14px 0; overflow-wrap:anywhere }

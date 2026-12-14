@@ -2,16 +2,28 @@
 import { computed, ref } from 'vue';
 import { useOverview } from '../features/overview/useOverview';
 import { buildQueue, matches } from '../features/overview/queue';
+import { metrics, reading } from '../features/monitor/metrics';
 import { localTime } from '../shared/time';
 import AppIcon from '../shared/AppIcon.vue';
 import ReleaseFeed from '../features/overview/ReleaseFeed.vue';
 import ServiceRoster from '../features/overview/ServiceRoster.vue';
 import HandoverDialog from '../features/overview/HandoverDialog.vue';
 
-const { data, loading, error, refreshedAt, refresh } = useOverview();
+const { data, hostSummaries, loading, error, refreshedAt, refresh } = useOverview();
 const env = ref('');
 const search = ref('');
 const filter = ref('');
+const resourceMetrics = metrics.filter(metric => metric.key.endsWith('_pct'));
+const sortBy = ref<(typeof resourceMetrics)[number]['key']>('cpu_pct');
+const resourceRows = computed(() => {
+  const key = sortBy.value;
+  return hostSummaries.value.filter(host => (!env.value || host.env === env.value)
+    && ['healthy', 'risk', 'missing'].includes(host.status) && host.latest && !host.latest.error
+    && resourceMetrics.some(metric => Number.isFinite(host.latest?.[metric.key])))
+    .sort((a, b) => (b.latest?.[key] ?? -Infinity) - (a.latest?.[key] ?? -Infinity)
+      || a.name.localeCompare(b.name, 'zh-CN'))
+    .slice(0, 3);
+});
 const apps = computed(() => data.value?.apps.filter(app => (!env.value || app.env === env.value)
   && matches(search.value, app.name, app.slug, app.health?.detail ?? '')) ?? []);
 const queue = computed(() => data.value ? buildQueue(data.value, env.value, search.value) : []);
@@ -75,7 +87,7 @@ function clearFilter() {
           <b>{{ tab.count }}</b>
         </button>
       </div>
-      <div class="board">
+      <div class="board" :class="{ 'is-compact': !visible.length && !apps.length && !resourceRows.length }">
         <div class="primary">
           <section class="panel">
             <div class="panel-head queue-head">
@@ -93,23 +105,48 @@ function clearFilter() {
                 <AppIcon name="right" />
               </RouterLink>
             </div>
-            <div v-else class="empty-state queue-empty" role="status">
+            <div v-else class="hint" role="status">
               <template v-if="search || filter || env"><AppIcon name="search" />没有匹配的待办。</template>
-              <template v-else><span class="done"><AppIcon name="check" /></span>当前没有待处理的故障、异常检查或审批。</template>
+              <template v-else-if="error"><AppIcon name="history" />上次更新时没有待办。</template>
+              <span v-else class="done"><AppIcon name="check" />暂无待办</span>
             </div>
           </section>
           <ServiceRoster :apps="apps" :as-of="data.updated_at" :env="env">
-            <div v-if="!data.apps.length && !search && !env" class="setup">
-              <span class="layers"><AppIcon name="apps" /></span>
-              <div>
-                <h3>{{ data.hosts || data.clusters ? '接入应用，开始监控' : '接入第一台主机或集群' }}</h3>
-                <p>可从主机看板纳管 Docker 服务，或在发布时配置健康检查。</p>
-                <RouterLink :to="data.hosts || data.clusters ? '/apps' : '/assets'">
-                  {{ data.hosts || data.clusters ? '进入应用与发布' : '进入基础设施' }}<AppIcon name="right" />
-                </RouterLink>
-              </div>
+            <div v-if="search || env" class="hint"><AppIcon name="search" />没有匹配的应用。</div>
+            <div v-else class="hint setup">
+              <AppIcon name="apps" />
+              <span>{{ data.hosts || data.clusters ? '接入应用后可查看健康状态。' : '请先接入主机或集群。' }}</span>
+              <RouterLink :to="data.hosts || data.clusters ? '/apps' : '/assets'">
+                {{ data.hosts || data.clusters ? '进入应用与发布' : '进入基础设施' }}<AppIcon name="right" />
+              </RouterLink>
             </div>
           </ServiceRoster>
+          <section v-if="resourceRows.length" class="panel resources">
+            <div class="panel-head"><h2 id="resource-title">主机资源</h2><small class="muted">最近采样 · 最多显示 3 台</small></div>
+            <div class="readings">
+              <table aria-labelledby="resource-title">
+                <thead>
+                  <tr>
+                    <th scope="col">主机</th>
+                    <th v-for="metric in resourceMetrics" :key="metric.key" scope="col" :aria-sort="sortBy === metric.key ? 'descending' : undefined">
+                      <button type="button" :aria-label="`按${metric.label}使用率降序排列`" @click="sortBy = metric.key">
+                        {{ metric.label }}<AppIcon v-if="sortBy === metric.key" name="down" />
+                      </button>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="host in resourceRows" :key="host.id">
+                    <th scope="row">
+                      <RouterLink :to="{ name: 'monitor', query: { hostId: host.id } }">{{ host.name }}</RouterLink>
+                      <time v-if="host.latest" :datetime="host.latest.sampled_at">{{ localTime(host.latest.sampled_at) }}</time>
+                    </th>
+                    <td v-for="metric in resourceMetrics" :key="metric.key">{{ reading(metric.key, host.latest?.[metric.key] ?? null) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
         </div>
         <aside class="activity">
           <section class="panel">
@@ -122,7 +159,7 @@ function clearFilter() {
               </RouterLink>
             </div>
           </section>
-          <ReleaseFeed :apps="apps" :releases="data.releases" />
+          <ReleaseFeed :apps="apps" :releases="data.releases" :filtered="!!(search || env)" />
           <RouterLink to="/workbench?mode=copilot" class="panel helper">
             <span class="assistant-mark"><AppIcon name="copilot" /></span>
             <span>
@@ -139,7 +176,7 @@ function clearFilter() {
 </template>
 
 <style scoped>
-.head-tools, .filters, .coverage, .coverage a, .fetch-error, .setup, .helper, .queue-tools { display:flex; align-items:center; gap:12px }
+.head-tools, .filters, .coverage, .coverage a, .fetch-error, .hint, .done, .helper, .queue-tools { display:flex; align-items:center; gap:12px }
 .queue-head { padding-block:7px; gap:4px 10px }
 .queue-tools { margin-left:auto; flex-wrap:wrap }
 .page-head p span::before { content:'·'; margin-inline:6px }
@@ -168,7 +205,7 @@ function clearFilter() {
 .tabs .incident { --tone:var(--red) }
 .tabs .health { --tone:var(--orange) }
 .tabs .approval { --tone:var(--indigo) }
-.mark, .done, .layers, .assistant-mark { display:grid; place-items:center; flex:none }
+.mark, .assistant-mark { display:grid; place-items:center; flex:none }
 .mark { background:var(--tone); color:white; width:36px; height:36px; border-radius:50%; font-size:1.375rem }
 .scope-label { grid-column:1 / -1; font-size:1rem; font-weight:600; color:var(--muted) }
 .tabs b { grid-column:2; grid-row:1; font-size:2.125rem; font-weight:680; line-height:1.1; letter-spacing:-.035em }
@@ -190,15 +227,23 @@ function clearFilter() {
 .description strong { font-weight:600; overflow-wrap:anywhere }
 .description small, .metadata, .task .app-icon { color:var(--muted); font-size:.8125rem; overflow-wrap:anywhere }
 .metadata { text-align:right; white-space:nowrap }
-.queue-empty { display:grid; justify-items:center; align-content:center; gap:12px; min-height:144px; padding:24px 16px }
-.queue-empty > .app-icon { font-size:2rem }
-.done { width:34px; height:34px; border:2px solid var(--green); color:var(--success); border-radius:50%; font-size:1.5rem }
-.setup { gap:20px; padding:26px 22px }
-.layers { width:64px; height:64px; border-radius:19px; color:var(--accent); font-size:2.25rem; background:var(--selection) }
-.setup h3 { font-size:1rem; font-weight:640 }
-.setup p { margin:4px 0 9px; font-size:.875rem; color:var(--muted) }
-.setup a { display:inline-flex; gap:4px; align-items:center; font-size:.875rem; color:var(--accent); font-weight:550 }
-.setup a:hover { text-decoration:underline }
+.hint { gap:8px; padding:14px 20px; font-size:.875rem; color:var(--muted) }
+.hint > .app-icon { font-size:1.125rem }
+.done { gap:8px; color:var(--success); font-weight:550 }
+.done .app-icon { font-size:1.25rem }
+.setup { flex-wrap:wrap; row-gap:0 }
+.setup a { display:inline-flex; gap:4px; align-items:center; margin-left:auto; color:var(--accent); font-weight:550 }
+.setup a:hover, .readings a:hover { text-decoration:underline }
+.readings { padding:0 20px 6px }
+.readings table { width:100%; table-layout:fixed; text-align:right; font-size:.875rem }
+.readings th { font-weight:550 }
+.readings th:first-child { width:37%; text-align:left; overflow-wrap:anywhere }
+.readings thead { color:var(--muted); font-size:.8125rem }
+.readings button { display:inline-flex; gap:3px; align-items:center; min-height:36px }
+.readings [aria-sort], .readings button:hover, .readings a { color:var(--accent) }
+.readings tbody tr { border-top:1px solid var(--line) }
+.readings tbody th { padding-block:8px }
+.readings time { display:block; font-size:.75rem; font-weight:400; color:var(--muted) }
 .helper { gap:15px; padding:24px 20px; background:linear-gradient(112deg, color-mix(in srgb, var(--indigo) 9%,var(--surface)),var(--surface) 85%) }
 .assistant-mark { width:54px; height:54px; border-radius:18px; background:linear-gradient(135deg,#387dff 5%,#6c5bed 55%,#c357d4); color:white; box-shadow:0 4px 12px #7351de24; font-size:2rem }
 .helper strong { font-weight:650; font-size:1.0625rem }
@@ -211,6 +256,12 @@ function clearFilter() {
   .primary, .activity { gap:16px }
   .helper { padding:18px 16px; gap:12px }
   .assistant-mark { width:42px; height:42px; border-radius:14px; font-size:1.625rem }
+}
+@media (min-width:941px) {
+  .board.is-compact .primary { grid-row:span 2 }
+  .board.is-compact .activity { display:contents }
+  .board.is-compact .helper { grid-column:1 / -1; padding-block:14px }
+  .board.is-compact .assistant-mark { width:42px; height:42px; border-radius:14px; font-size:1.625rem }
 }
 @media (max-width:940px) {
   .board { grid-template-columns:minmax(0,1fr) }
@@ -237,9 +288,12 @@ function clearFilter() {
   .description { grid-column:1/-1; grid-row:2 }
   .metadata { display:flex; gap:8px; white-space:normal }
   .task .app-icon { display:none }
-  .setup { padding:18px 16px 10px; align-items:flex-start; gap:14px }
-  .setup p { margin-bottom:0 }
-  .layers { width:44px; height:44px; font-size:1.5rem; border-radius:13px }
+  .hint { padding:12px 16px }
+  .setup { padding-block:6px }
+  .readings { padding-inline:16px; overflow-x:auto }
+  .readings table { font-size:.8125rem }
+  .readings button, .readings a { min-height:44px; min-width:44px; justify-content:flex-end }
+  .readings a { display:inline-flex; align-items:center; justify-content:flex-start; max-width:100% }
 }
 @media (max-width:390px) {
   .start .app-icon { display:none }
