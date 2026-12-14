@@ -104,6 +104,23 @@ async def test_rollout_uses_live_scale_and_accepts_omitted_zero_counts(monkeypat
     await deployers.K8sManifestDeployer(None)._wait_for_rollout(api, doc, 'workload', obj)
 
 
+@pytest.mark.parametrize('applied_uid,live_uid', [
+    ('orders-uid', 'replacement-uid'), ('orders-uid', None), (None, 'orders-uid'), (None, None),
+])
+async def test_rollout_requires_same_resource_uid(monkeypatch, applied_uid, live_uid):
+    monkeypatch.setattr(deployers, '_ROLLOUT_TIMEOUT', 0)
+    applied = workload('Deployment')
+    applied.metadata.uid = applied_uid
+    current = workload('Deployment')
+    current.metadata.uid = live_uid
+    doc = {'kind': 'Deployment', 'metadata': {'name': 'api', 'namespace': 'orders'}, 'spec': {'replicas': 2}}
+    api = SimpleNamespace(read_namespaced_workload=AsyncMock(return_value=current))
+    with pytest.raises(RuntimeError, match='rollout'):
+        await deployers.K8sManifestDeployer(None)._wait_for_rollout(api, doc, 'workload', applied)
+    if not applied_uid:
+        api.read_namespaced_workload.assert_not_awaited()
+
+
 async def test_rollout_does_not_confirm_zero_if_controller_still_wants_pods(monkeypatch):
     monkeypatch.setattr(deployers, '_ROLLOUT_TIMEOUT', 0)
     obj = workload('Deployment', replicas=0, updated=0, ready=0)

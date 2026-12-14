@@ -168,9 +168,11 @@ class K8sManifestDeployer:
     async def _wait_for_rollout(self, api, doc, method, applied):
         kind = doc['kind']
         name = doc['metadata']['name']
-        applied_generation = getattr(getattr(applied, 'metadata', None), 'generation', None)
-        if applied_generation is None:
-            raise RuntimeError(f'Kubernetes {kind}/{name} rollout cannot be confirmed: apply returned no generation')
+        applied_metadata = getattr(applied, 'metadata', None)
+        applied_generation = getattr(applied_metadata, 'generation', None)
+        applied_uid = getattr(applied_metadata, 'uid', None)
+        if applied_generation is None or not applied_uid:
+            raise RuntimeError(f'Kubernetes {kind}/{name} rollout cannot be confirmed: apply missing generation or UID')
 
         declared = doc.get('spec', {}).get('replicas')
         deadline = asyncio.get_running_loop().time() + _ROLLOUT_TIMEOUT
@@ -180,6 +182,9 @@ class K8sManifestDeployer:
             obj = await read(name, doc['metadata']['namespace'], _request_timeout=min(20, remaining))
             metadata = getattr(obj, 'metadata', None)
             generation = getattr(metadata, 'generation', None)
+            uid = getattr(metadata, 'uid', None)
+            if uid != applied_uid:
+                raise RuntimeError(f'Kubernetes {kind}/{name} rollout cannot be confirmed: UID changed or missing')
             status = getattr(obj, 'status', None)
             if generation is None or status is None:
                 raise RuntimeError(f'Kubernetes {kind}/{name} rollout cannot be confirmed: status is unavailable')
