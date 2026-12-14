@@ -66,6 +66,46 @@ async def test_rejects_invalid_dates_targets_and_untyped_actions(client, sample_
     assert (await client.get(BASE)).json()['schedules'] == []
 
 
+@pytest.mark.parametrize('fault', [OSError, ValueError])
+async def test_poll_heartbeat_only_advances_on_success_and_recovers(monkeypatch, fault):
+    from app.operations.schedules import service
+    from app.runtime import health
+
+    monkeypatch.setattr(health, '_heartbeats', {})
+    history = []
+
+    async def poll(services, kind):
+        if len(history) < 2:
+            raise fault('offline')
+        return False
+
+    async def tick(_delay):
+        history.append(health.worker_status()['inspection']['status'])
+        if len(history) == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(service, 'run_once', poll)
+    monkeypatch.setattr(service.asyncio, 'sleep', tick)
+    with pytest.raises(asyncio.CancelledError):
+        await service._worker(None, 'inspection')
+    assert history == ['unknown', 'unknown', 'healthy']
+
+
+async def test_unexpected_inspection_error_releases_run(client, plane, sample_prod_host, monkeypatch, caplog):
+    async def fail(*args):
+        raise ValueError('private-test-details')
+
+    monkeypatch.setattr('app.operations.schedules.service._inspect', fail)
+    task = (await client.post(BASE, json=inspection(sample_prod_host))).json()
+    run_url = f"{BASE}/{task['id']}/run"
+    assert (await client.post(run_url)).status_code == 202
+    assert await run_once(plane.state.container, 'inspection')
+    run, = (await client.get(BASE)).json()['runs']
+    assert run['status'] == 'failed' and run['finished_at']
+    assert 'private-test-details' not in str(run) + caplog.text
+    assert (await client.post(run_url)).status_code == 202
+
+
 async def test_manual_on_paused_uses_inventory_and_thresholds_then_keeps_history_after_delete(
     client, plane, sample_prod_host, deployed_v1_v2_app,
 ):

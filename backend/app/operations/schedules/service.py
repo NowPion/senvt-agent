@@ -209,6 +209,9 @@ async def run_once(services: AppContainer, kind: Kind) -> bool:
         status, message = 'failed', '请检查本机备份工具、目录权限和磁盘空间' if kind == 'backup' else '巡检采集失败'
     except (SQLAlchemyError, ExceptionGroup):
         status, message = 'failed', '执行失败，请检查控制台数据库和巡检服务状态'
+    except Exception as exc:
+        logger.error('定时任务执行异常 kind=%s run=%s error=%s', kind, key, type(exc).__name__)
+        status, message = 'failed', '执行异常，请核对任务结果和后台服务状态'
     if status == 'failed':
         logger.warning('定时任务执行失败 kind=%s run=%s', kind, key)
     await _finish(services, task, key, status, message, path,
@@ -218,12 +221,15 @@ async def run_once(services: AppContainer, kind: Kind) -> bool:
 
 async def _worker(services: AppContainer, kind: Kind) -> None:
     while True:
-        beat(kind)
         try:
-            if await run_once(services, kind):
+            claimed = await run_once(services, kind)
+            beat(kind)
+            if claimed:
                 continue
         except (SQLAlchemyError, OSError):
             logger.warning('定时任务暂时无法访问数据库 kind=%s', kind)
+        except Exception as exc:
+            logger.error('调度检查异常，稍后重试 kind=%s error=%s', kind, type(exc).__name__)
         await asyncio.sleep(2)
 
 
