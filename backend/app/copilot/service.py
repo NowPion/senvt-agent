@@ -1,4 +1,5 @@
 from datetime import datetime
+import re
 import time
 from typing import Any
 from uuid import UUID
@@ -6,6 +7,7 @@ from uuid import UUID
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_openai import ChatOpenAI
+from openai import OpenAIError
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,7 +39,26 @@ COPILOT_SYSTEM_PROMPT = f"""你是 senvt-agent 极速智能运维助手（Ops Co
 3. 当用户要求验证某个业务是否正常时，不仅看 `docker ps` 和日志，还可以主动调用 `host_http_probe` 探测本机端口（如 80、9090 等），给出确定的业务可用性结论！
 4. 当用户要求执行变更操作（例如重启容器、重载 Caddy/Nginx、清理无用镜像、重启 systemd 服务、回滚应用版本或执行任意运维命令）时，调用 `propose_remediation_action` 工具生成一张**人工审批工单卡片**；绝对不要假装已经执行了变更。
 5. 如果没有配置目标主机，提示用户在会话顶部选择一台已连通的服务器。
+6. 本轮就要回答用户提出的每一项问题。采集结束后先给出结论和关键数据，明确哪些尚未核实。不要只回复检查计划或要求用户追问才给结果。
 {UNTRUSTED_DATA_RULE}"""
+
+
+# Match a standalone progress announcement, not a short finding or a question.
+_PROGRESS_ONLY = re.compile(
+    r'(?:(?:好的|(?:数据|证据|信息)已(?:基本)?齐全)[，,]\s*)?'
+    r'我(?:(?:来|先|再|正在|这就|继续|马上)(?:主动|进一步|再)?(?:查|看|检查|核对|探测|排查|确认|获取|收集|分析)|补(?:充|最后))'
+    r'[^。！？!?；;\n%]{0,80}(?:。|…+|\.{1,3})?'
+)
+_FINAL_ANSWER = '本轮采集已结束。只根据现有结果，直接给出用户所问各项的结论、关键数据和未能核实的部分。不要再调用工具或预告下一步。'
+
+
+async def _summarize(llm: Any, messages: list[Any], prompt: str) -> str:
+    try:
+        reply = await llm.ainvoke([*messages, HumanMessage(content=prompt)])
+    except (OpenAIError, TimeoutError):
+        # Preserve collected results and any pending approval even if summarization fails.
+        return ''
+    return reply.text.strip()
 
 
 def _tool_error(call_id: str, reason: str) -> ToolMessage:
@@ -443,12 +464,25 @@ class CopilotService:
                     break
 
             if not last_text:
-                final_msg = await llm.ainvoke([
-                    *messages,
-                    HumanMessage(content='请基于以上工具采集到的真实结果，直接用简洁清晰的简体中文回复用户。'),
-                ])
-                last_text = final_msg.text.strip() or '已完成工具采集，请展开上方工具输出查看详情。'
-            reply_text = last_text
+                last_text = await _summarize(llm, messages, _FINAL_ANSWER)
+
+            if tool_runs and _PROGRESS_ONLY.fullmatch(last_text):
+                # Ask once for the missing conclusion, without replaying tools or approvals.
+                last_text = await _summarize(
+                    llm, messages, f'上一条回复只说明了检查计划。{_FINAL_ANSWER}从已确认的事实开始回答。',
+                )
+                if _PROGRESS_ONLY.fullmatch(last_text):
+                    last_text = ''
+
+            if last_text:
+                reply_text = last_text
+            elif created_ticket_ids:
+                reply_text = '已生成审批工单，等待确认，尚未执行变更。'
+            elif tool_runs:
+                succeeded = sum(run.succeeded for run in tool_runs)
+                reply_text = f'本轮工具调用成功 {succeeded}/{len(tool_runs)} 次，未能生成结论。请展开工具输出查看结果。'
+            else:
+                reply_text = '本轮未能生成答复，也没有执行工具。'
         else:
             # Offline / key-free fast fallback: run real docker_ps_inspect + host_overview_stats when bound to a host
             tool_map = {t.name: t for t in tools}

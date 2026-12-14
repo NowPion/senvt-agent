@@ -191,9 +191,10 @@ async def test_copilot_finishes_with_paired_results_at_tool_limit(
 def run_copilot_turn(db_session, asset_service, deployment_service, sample_prod_host):
     from types import SimpleNamespace
 
-    async def run(*batches, budget=2):
+    async def run(*batches, budget=2, summaries=()):
         requests = []
         commands = []
+        final_replies = iter(summaries)
 
         class ScriptedModel:
             def bind_tools(self, _tools):
@@ -207,7 +208,10 @@ def run_copilot_turn(db_session, asset_service, deployment_service, sample_prod_
 
             async def ainvoke(self, messages):
                 requests.append(list(messages))
-                return AIMessage(content='已汇总')
+                reply = next(final_replies, AIMessage(content='已汇总'))
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
 
         async def fake_ssh(command):
             commands.append(command)
@@ -226,6 +230,46 @@ def run_copilot_turn(db_session, asset_service, deployment_service, sample_prod_
         return reply, requests, commands, tickets
 
     return run
+
+
+@pytest.mark.parametrize('count,prelude', [
+    (1, '我来查看服务器内存和运行中的项目。'),
+    (6, '我来查看 Web 容器的配置和当前运行的项目。'),
+    (6, '数据已基本齐全，我再主动探测一下业务端口，确认服务可用性。'),
+])
+async def test_copilot_finishes_progress_only_reply_in_same_turn(run_copilot_turn, db_session, count, prelude):
+    from app.copilot.models import CopilotMessage
+
+    calls = [{'id': f'check-{i}', 'name': 'docker_ps_inspect', 'args': {}} for i in range(count)]
+    batch = AIMessage(content='开始检查', tool_calls=calls)
+    progress = AIMessage(content=prelude)
+    answer = AIMessage(content='检查已返回结果，当前数据不足以确认业务可用性。')
+    # With budget left, the bound model can stop early. At the limit the
+    # unbound summary itself can be just a preamble.
+    replies = (batch, progress) if count < 6 else (batch,)
+    summaries = (answer,) if count < 6 else (progress, answer)
+    reply, requests, commands, tickets = await run_copilot_turn(*replies, budget=6, summaries=summaries)
+    assert reply.content == answer.content
+    assert len(requests) == 3 and len(commands) == len(reply.tool_runs) == count and not tickets
+    assert [m.tool_call_id for m in requests[-1] if m.type == 'tool'] == [c['id'] for c in calls]
+    saved = await db_session.scalars(select(CopilotMessage).where(CopilotMessage.session_id == reply.session_id)
+                                     .order_by(CopilotMessage.created_at))
+    assert [(m.role, m.content) for m in saved] == [('user', '检查容器'), ('assistant', answer.content)]
+
+
+@pytest.mark.parametrize('answer', ['检查完成。', '我来查看内存。实际使用率为 42%。', '需要检查哪一台服务器？'])
+async def test_copilot_keeps_completed_answers_and_questions(run_copilot_turn, answer):
+    batch = AIMessage(content='', tool_calls=[{'id': 'read', 'name': 'docker_ps_inspect', 'args': {}}])
+    reply, requests, commands, _ = await run_copilot_turn(batch, AIMessage(content=answer))
+    assert reply.content == answer and len(requests) == 2 and len(commands) == 1
+
+
+async def test_copilot_stops_if_summary_still_only_promises_work(run_copilot_turn):
+    progress = AIMessage(content='我来查看服务器状态。')
+    batch = AIMessage(content='', tool_calls=[{'id': 'read', 'name': 'docker_ps_inspect', 'args': {}}])
+    reply, requests, commands, _ = await run_copilot_turn(batch, budget=1, summaries=(progress, progress))
+    assert len(requests) == 3 and len(commands) == 1
+    assert '我来查看' not in reply.content and '未能生成' in reply.content and '1' in reply.content
 
 
 @pytest.mark.parametrize('valid_count,prelude', [(0, ''), (0, '准备采集'), (1, ''), (3, '准备采集')])
@@ -262,6 +306,21 @@ def _proposal(call_id):
     return {'id': call_id, 'name': 'propose_remediation_action', 'args': {
         'action_type': 'docker_restart_container', 'container_name': 'demo', 'display_command': 'docker restart demo',
     }}
+
+
+@pytest.mark.parametrize('approval', [False, True])
+async def test_copilot_preserves_evidence_when_final_summary_times_out(run_copilot_turn, approval):
+    call = _proposal('approve') if approval else {'id': 'read', 'name': 'docker_ps_inspect', 'args': {}}
+    reply, requests, commands, tickets = await run_copilot_turn(
+        AIMessage(content='', tool_calls=[call]), budget=1,
+        summaries=(AIMessage(content='我来检查一下。'), TimeoutError('private-marker')),
+    )
+    assert len(requests) == 3 and len(reply.tool_runs) == 1 and 'private-marker' not in reply.content
+    if approval:
+        assert len(tickets) == 1 and tickets[0].id == reply.proposed_ticket.id
+        assert not commands and '尚未执行' in reply.content
+    else:
+        assert len(commands) == 1 and '未能生成' in reply.content
 
 
 async def test_copilot_mixed_batch_does_not_duplicate_approval(run_copilot_turn):
