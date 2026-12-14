@@ -93,6 +93,46 @@ async def test_apply_rejects_unconfirmed_rollout(apply_workload, monkeypatch, ki
 
 
 @pytest.mark.parametrize('kind', ['Deployment', 'StatefulSet'])
+@pytest.mark.parametrize('declared,live,counts', [(None, 3, 3), (0, 0, None), (0, 0, 0)])
+async def test_rollout_uses_live_scale_and_accepts_omitted_zero_counts(monkeypatch, kind, declared, live, counts):
+    monkeypatch.setattr(deployers, '_ROLLOUT_TIMEOUT', 0)
+    obj = workload(kind, replicas=live, updated=counts, ready=counts)
+    obj.spec.replicas = live
+    doc = {'kind': kind, 'metadata': {'name': 'api', 'namespace': 'orders'},
+           'spec': {} if declared is None else {'replicas': declared}}
+    api = SimpleNamespace(read_namespaced_workload=AsyncMock(return_value=obj))
+    await deployers.K8sManifestDeployer(None)._wait_for_rollout(api, doc, 'workload', obj)
+
+
+async def test_rollout_does_not_confirm_zero_if_controller_still_wants_pods(monkeypatch):
+    monkeypatch.setattr(deployers, '_ROLLOUT_TIMEOUT', 0)
+    obj = workload('Deployment', replicas=0, updated=0, ready=0)
+    doc = {'kind': 'Deployment', 'metadata': {'name': 'api', 'namespace': 'orders'}, 'spec': {'replicas': 0}}
+    api = SimpleNamespace(read_namespaced_workload=AsyncMock(return_value=obj))
+    with pytest.raises(RuntimeError, match='rollout'):
+        await deployers.K8sManifestDeployer(None)._wait_for_rollout(api, doc, 'workload', obj)
+
+
+async def test_release_lock_covers_rollout_and_releases_on_cancellation(monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+
+    lock = SimpleNamespace(acquire=AsyncMock(return_value=True), release=AsyncMock())
+    client = SimpleNamespace(lock=Mock(return_value=lock))
+    loop = asyncio.get_running_loop()
+    clock = loop.time()
+    monkeypatch.setattr(loop, 'time', lambda: clock)
+    with pytest.raises(asyncio.CancelledError):
+        async with deployers.RedisMutationLocks(client).hold('app'):
+            clock += deployers._ROLLOUT_TIMEOUT + 1
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert client.lock.call_args.kwargs['timeout'] > deployers._ROLLOUT_TIMEOUT + 1
+            raise asyncio.CancelledError
+    lock.release.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize('kind', ['Deployment', 'StatefulSet'])
 async def test_apply_waits_until_new_generation_is_ready(apply_workload, monkeypatch, kind):
     monkeypatch.setattr(deployers, '_ROLLOUT_POLL_INTERVAL', 0, raising=False)
     statuses = iter([workload(kind, observed=2), workload(kind, ready=1), workload(kind)])

@@ -16,6 +16,7 @@ from app.assets.models import AssetK8sCluster
 from app.assets.service import AssetService
 from app.db import required, utcnow
 from app.deployments.deployers import (
+    APPLY_TIMEOUT,
     DeploymentLockConflictError,
     DockerComposeSSHDeployer,
     K8sManifestDeployer,
@@ -210,14 +211,15 @@ class DeploymentService:
 
             status = ReleaseStatus.SUCCEEDED
             try:
-                await deployer.apply(
-                    session,
-                    app_obj,
-                    next_version,
-                    data,
-                    prev_version=prev_ok.version if prev_ok else None,
-                    log_cb=safe_log if log_callback is not None else None,
-                )
+                async with asyncio.timeout(APPLY_TIMEOUT):
+                    await deployer.apply(
+                        session,
+                        app_obj,
+                        next_version,
+                        data,
+                        prev_version=prev_ok.version if prev_ok else None,
+                        log_cb=safe_log if log_callback is not None else None,
+                    )
             except Exception as exc:
                 failure = _mask_artifact(str(exc), data.secret_vars) or '远程部署未完成，请核对服务状态'
                 status = ReleaseStatus.FAILED

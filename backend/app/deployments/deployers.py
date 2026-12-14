@@ -16,6 +16,12 @@ from app.integrations.ssh import ssh_connection
 from app.db import required
 
 
+# One apply budget covers all manifests. Leave time for six 25s probes and commit.
+_ROLLOUT_TIMEOUT = 600
+APPLY_TIMEOUT = _ROLLOUT_TIMEOUT + 120
+MUTATION_TIMEOUT = APPLY_TIMEOUT + 180
+
+
 class DeploymentLockConflictError(RuntimeError):
     pass
 
@@ -26,11 +32,11 @@ class RedisMutationLocks:
 
     @asynccontextmanager
     async def hold(self, key):
-        lock = self.redis.lock(f'app_mutation_lock:{key}', timeout=300, blocking=False)
+        lock = self.redis.lock(f'app_mutation_lock:{key}', timeout=MUTATION_TIMEOUT + 30, blocking=False)
         if not await lock.acquire():
             raise DeploymentLockConflictError('Target already has an active mutation')
         try:
-            async with asyncio.timeout(270):
+            async with asyncio.timeout(MUTATION_TIMEOUT):
                 yield
         finally:
             await lock.release()
@@ -133,7 +139,6 @@ class DockerComposeSSHDeployer:
                     await transport.run(f'rm -f {config}/config.json && rmdir {config}')
 
 
-_ROLLOUT_TIMEOUT = 600
 _ROLLOUT_POLL_INTERVAL = 2
 
 
@@ -167,8 +172,7 @@ class K8sManifestDeployer:
         if applied_generation is None:
             raise RuntimeError(f'Kubernetes {kind}/{name} rollout cannot be confirmed: apply returned no generation')
 
-        desired = doc.get('spec', {}).get('replicas')
-        desired = 1 if desired is None else desired
+        declared = doc.get('spec', {}).get('replicas')
         deadline = asyncio.get_running_loop().time() + _ROLLOUT_TIMEOUT
         read = getattr(api, 'read_namespaced_' + method)
         while True:
@@ -188,16 +192,27 @@ class K8sManifestDeployer:
                         or condition_type == 'Progressing' and condition_status == 'False'):
                     raise RuntimeError(f'Kubernetes {kind}/{name} rollout failed: {reason}')
 
+            # An autoscaler may change the live target between polls. Missing status
+            # counters mean zero only when the controller also requests zero.
+            live = getattr(getattr(obj, 'spec', None), 'replicas', None)
+            desired = live if declared is None else declared
+            if desired is None:
+                desired = 1
             observed = getattr(status, 'observed_generation', None)
             replicas = getattr(status, 'replicas', None)
             updated = getattr(status, 'updated_replicas', None)
             ready = getattr(status, 'ready_replicas', None)
+            if desired == 0 and live == 0:
+                replicas = replicas or 0
+                updated = updated or 0
+                ready = ready or 0
             unavailable = getattr(status, 'unavailable_replicas', 0) or 0
             available = next((condition for condition in getattr(status, 'conditions', None) or ()
                               if getattr(condition, 'type', None) == 'Available'), None)
             available_ok = available is None or str(getattr(available, 'status', '')) == 'True'
-            if (generation >= applied_generation and observed == generation and replicas == desired
-                    and updated == desired and ready == desired and unavailable == 0 and available_ok):
+            if (generation >= applied_generation and observed == generation and (live is None or live == desired)
+                    and replicas == desired and updated == desired and ready == desired
+                    and unavailable == 0 and available_ok):
                 return
 
             remaining = deadline - asyncio.get_running_loop().time()

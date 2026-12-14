@@ -18,6 +18,7 @@ from app.approvals.service import ApprovalService, DriftDetectedError, TokenVeri
 from app.assets.models import EnvironmentType
 from app.config import Settings
 from app.db import required, utcnow
+from app.deployments.deployers import MUTATION_TIMEOUT
 from app.deployments.models import Application
 from app.deployments.service import DeploymentService
 from app.gateway.executor import ControlledExecutor
@@ -497,8 +498,11 @@ class DiagnosisRunner:
     async def _run(self, incident_id: UUID, request: DiagnosisGraphState | Command) -> IncidentState:
         config = {'configurable': {'thread_id': str(incident_id)}}
         resuming = isinstance(request, Command)
+        timeout = self.diagnosis_timeout_seconds
+        if resuming and request.resume['decision'] == 'approved':
+            timeout = max(timeout, MUTATION_TIMEOUT + self.verification_cooldown_seconds + 60)
         try:
-            async with asyncio.timeout(self.diagnosis_timeout_seconds):
+            async with asyncio.timeout(timeout):
                 result = await self.graph.ainvoke(request, config=config)
                 if resuming and not (result and result.get('final_state')):
                     next_ticket = result.get('pending_ticket_id') if result else None

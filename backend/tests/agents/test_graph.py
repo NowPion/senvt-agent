@@ -23,6 +23,31 @@ from app.incidents.models import IncidentState
 from app.incidents.prober import HealthProberService
 
 
+async def test_approval_resume_has_room_for_rollout_and_recheck(monkeypatch, session_factory, deployment_service):
+    import asyncio
+    from langgraph.types import Command
+    from app.deployments import deployers
+
+    async with session_factory() as session:
+        incident = await IncidentIngestService().create_manual_incident(session, '发布等待')
+    runner = DiagnosisRunner(checkpointer=InMemorySaver(), session_factory=session_factory,
+                             deployment_service=deployment_service, approval_service=None, executor=None)
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, 'time', lambda: now)
+
+    async def slow_resume(request, config):
+        nonlocal now
+        now += deployers._ROLLOUT_TIMEOUT + 60 + 25
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return {'final_state': 'Resolved'}
+
+    monkeypatch.setattr(runner.graph, 'ainvoke', slow_resume)
+    result = await runner._run(incident.id, Command(resume={'decision': 'approved'}))
+    assert result == IncidentState.TRIAGING  # the simulated invocation made no state writes
+
+
 @pytest.mark.asyncio
 async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verifies_recovery(
     verified_prior_release,
