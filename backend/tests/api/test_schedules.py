@@ -542,6 +542,90 @@ async def test_shutdown_stops_local_dump_and_releases_task(client, plane, tmp_pa
     assert (await client.post(url)).status_code == 202
 
 
+@pytest.mark.parametrize('phase,shutdown', [
+    ('export', False), ('restore', False), ('restore', True), ('replica', False), ('replica', True),
+])
+async def test_backup_history_tracks_published_archive_on_interruption(
+    client, plane, tmp_path, monkeypatch, phase, shutdown,
+):
+    from app.operations.schedules import service
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
+    monkeypatch.setattr(service, 'DEADLINE', 10 if shutdown else 0.5)
+    monkeypatch.setattr(backup.shutil, 'which', lambda _: 'pg_dump')
+    caller = asyncio.get_running_loop()
+    reached = asyncio.Event()
+    original_to_thread = asyncio.to_thread
+
+    async def block():
+        caller.call_soon_threadsafe(reached.set)
+        await asyncio.Event().wait()
+
+    class Export:
+        returncode = None
+
+        def kill(self):
+            self.returncode = -1
+
+        async def wait(self):
+            if phase == 'export' and self.returncode is None:
+                await block()
+            return self.returncode or 0
+
+    async def launch(*args, stdout, **kwargs):
+        stdout.write(b'PGDMParchive')
+        return Export()
+
+    async def verify(path):
+        if phase == 'restore':
+            await block()
+        return True, '隔离还原通过'
+
+    async def to_thread(fn, *args, **kwargs):
+        if fn is backup._copy_replica and phase == 'replica':
+            await block()
+        return await original_to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
+    monkeypatch.setattr(backup, '_verify_archive', verify)
+    monkeypatch.setattr(backup.asyncio, 'to_thread', to_thread)
+    task = (await client.post(BASE, json={
+        'name': '跨阶段中断', 'kind': 'backup', 'enabled': False, 'rule': INTERVAL, 'retention': 2,
+        'backup': {'replica_directory': str(tmp_path) if phase == 'replica' else None},
+    })).json()
+    url = f"{BASE}/{task['id']}/run"
+    assert (await client.post(url)).status_code == 202
+    worker = asyncio.create_task(run_once(plane.state.container, 'backup'))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=3)
+        if shutdown:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        else:
+            assert await asyncio.wait_for(worker, timeout=3)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    run, = (await client.get(BASE)).json()['runs']
+    assert run['status'] == ('interrupted' if shutdown else 'failed')
+    assert ('中断' if shutdown else '超时') in run['message']
+    assert run['generated'] is (phase != 'export')
+    assert run['verified'] is (phase == 'replica')
+    assert not list(tmp_path.rglob('*.partial')) and not list(tmp_path.rglob('*.verified'))
+    if phase == 'export':
+        assert run['backup_path'] is None and not list(tmp_path.rglob('*.dump'))
+    else:
+        archive, = tmp_path.rglob('*.dump')
+        assert run['backup_path'] == str(archive) and archive.read_bytes() == b'PGDMParchive'
+        assert '已生成' in run['verification_details']
+        assert ('副本' if phase == 'replica' else '还原') in run['verification_details']
+        assert run['replica_verified'] is (False if phase == 'replica' else None)
+    assert (await client.post(url)).status_code == 202
+
+
 async def test_failed_dump_is_not_published_or_logged_with_credentials(client, plane, tmp_path, monkeypatch, caplog):
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('USERPROFILE', str(tmp_path))

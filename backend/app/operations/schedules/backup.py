@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 import logging
@@ -291,15 +292,19 @@ def _rotate_verified(destination: Path, stamp: bytes, retention: int) -> None:
 
 
 async def dump_database(url: URL, schedule_id: UUID, retention: int,
-                        replica_directory: str | None = None) -> BackupResult:
+                        replica_directory: str | None = None, *,
+                        on_progress: Callable[[BackupResult], None] | None = None) -> BackupResult:
+    def run():
+        return _dump_database(url, schedule_id, retention, replica_directory, on_progress)
+
     if os.name == 'nt' and isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop):
         from app.operations.schedules.windows_backup import with_subprocesses
-        return await with_subprocesses(lambda: _dump_database(url, schedule_id, retention, replica_directory))
-    return await _dump_database(url, schedule_id, retention, replica_directory)
+        return await with_subprocesses(run)
+    return await run()
 
 
-async def _dump_database(url: URL, schedule_id: UUID, retention: int,
-                         replica_directory: str | None) -> BackupResult:
+async def _dump_database(url: URL, schedule_id: UUID, retention: int, replica_directory: str | None,
+                         on_progress: Callable[[BackupResult], None] | None = None) -> BackupResult:
     token = uuid4().hex
     name = f'senvt-backup-{token}'
     command, env, docker = _command(url, name)
@@ -333,13 +338,22 @@ async def _dump_database(url: URL, schedule_id: UUID, retention: int,
     finally:
         temporary.unlink(missing_ok=True)
 
+    # Publish evidence before each cancellable stage. The scheduler may time out
+    # before this coroutine can return its final result.
+    replica_directory = replica_directory or os.getenv('SENVT_BACKUP_REPLICA_DIR')
+    if on_progress:
+        on_progress(BackupResult(str(destination), True, False, False if replica_directory else None,
+                                 '本地归档已生成，隔离还原核验未完成'))
     try:
         stamp = _archive_stamp(destination)
         verified, details = await _verify_archive(destination)
     except (OSError, BackupError, TimeoutError):
         verified, details = False, '隔离还原演练失败，请检查 Docker 状态和归档文件'
     replica_verified = None
-    if verified:
+    if verified and replica_directory:
+        if on_progress:
+            on_progress(BackupResult(str(destination), True, True, False,
+                                     '本地归档已生成，隔离还原通过，异地副本核验未完成'))
         replica_verified = await asyncio.to_thread(_copy_replica, destination, replica_directory)
         if replica_verified is False:
             details = '隔离还原通过，但异地副本复制或 SHA-256 校验失败'

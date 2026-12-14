@@ -102,8 +102,8 @@ async def _inspect(services: AppContainer, task: ScheduleRead, run_id: UUID) -> 
 
 
 async def _finish(services: AppContainer, task: ScheduleRead, key: UUID, status: str, message: str,
-                  path: str | None, *, backup_result: BackupResult | None = None,
-                  counts: dict[str, int] | None = None) -> None:
+                  *, backup_result: BackupResult | None = None, counts: dict[str, int] | None = None) -> None:
+    path = backup_result.path if backup_result else None
     async with services.session_factory.begin() as session:
         now = utcnow()
         current = await session.get(Schedule, task.id, with_for_update=True)
@@ -184,22 +184,28 @@ async def run_once(services: AppContainer, kind: Kind) -> bool:
     # The claim has committed. A first long run is already real progress.
     beat(kind)
     task, key = claimed
-    path = None
     backup_result = None
     counts = None
+
+    def record_progress(result: BackupResult) -> None:
+        # The Windows subprocess loop may call this in a worker thread. Only
+        # exchange an immutable snapshot, leaving all DB writes to _finish.
+        nonlocal backup_result
+        backup_result = result
+
     try:
         async with asyncio.timeout(DEADLINE):
             if kind == 'inspection':
                 status, message, counts = await _inspect(services, task, key)
             else:
                 url, replica_directory = await _backup_target(services, task)
-                backup_result = await dump_database(url, task.id, task.retention, replica_directory)
-                path = backup_result.path
+                backup_result = await dump_database(url, task.id, task.retention, replica_directory,
+                                                    on_progress=record_progress)
                 status = 'completed' if backup_result.generated else 'failed'
                 message = backup_result.details
     except asyncio.CancelledError:
         try:
-            await _finish(services, task, key, 'interrupted', '服务关闭，执行中断，请核对结果', path,
+            await _finish(services, task, key, 'interrupted', '服务关闭，执行中断，请核对结果',
                           backup_result=backup_result, counts=counts)
         except Exception as exc:
             # Preserve cancellation. The next owner can reclaim a stale run.
@@ -220,8 +226,7 @@ async def run_once(services: AppContainer, kind: Kind) -> bool:
         status, message = 'failed', '执行异常，请核对任务结果和后台服务状态'
     if status == 'failed':
         logger.warning('定时任务执行失败 kind=%s run=%s', kind, key)
-    await _finish(services, task, key, status, message, path,
-                  backup_result=backup_result, counts=counts)
+    await _finish(services, task, key, status, message, backup_result=backup_result, counts=counts)
     return True
 
 
