@@ -106,6 +106,11 @@ class ApprovalService:
 
     async def expire_pending(self, session: AsyncSession) -> None:
         now = utcnow()
+        # The resolution path also locks incident before ticket. Expire in that order.
+        awaiting = select(ApprovalTicket.incident_id).where(
+            ApprovalTicket.status == TicketStatus.PENDING, ApprovalTicket.expires_at <= now,
+        )
+        await session.execute(select(Incident.id).where(Incident.id.in_(awaiting)).order_by(Incident.id).with_for_update())
         expired = await session.scalars(
             update(ApprovalTicket).where(
                 ApprovalTicket.status == TicketStatus.PENDING, ApprovalTicket.expires_at <= now,
@@ -149,6 +154,8 @@ class ApprovalService:
         )
         if result.rowcount != 1:
             await required(session, ApprovalTicket, ticket_id)
+            # Release this owner's lock before scanning other expired tickets in deterministic order.
+            await session.commit()
             await self.expire_pending(session)
             raise TicketConflictError(f'Ticket {ticket_id} is no longer PENDING or has expired')
 
@@ -236,6 +243,13 @@ class ApprovalService:
             raise TokenVerificationError('Execution token HMAC signature mismatch')
 
         ticket = await required(session, ApprovalTicket, ticket_id)
+        # The incident row serializes recovery and the one-time execution decision. Chat tickets have no incident.
+        owner = (await session.execute(select(Incident.state, Incident.source, Incident.dedup_key).where(
+            Incident.id == ticket.incident_id,
+        ).with_for_update())).one_or_none()
+        if owner and (owner.state == IncidentState.RESOLVED or (
+                owner.source == 'health_probe' and ':retired:' in (owner.dedup_key or ''))):
+            raise TokenVerificationError('故障已恢复或原探针已变更，取消尚未执行的操作')
         computed_hash = canonical_payload_sha256(ticket.action_payload)
         if computed_hash != ticket.payload_sha256 or computed_hash != token.payload_sha256:
             raise TokenVerificationError('Ticket payload hash tampered after approval')

@@ -8,9 +8,24 @@ import RecoveryActions from './RecoveryActions.vue';
 import RecentReleases from './RecentReleases.vue';
 import EvidenceTimeline from './EvidenceTimeline.vue';
 import { useIncidentStore } from './store';
+import { sourceNames } from '../alerts/api';
 
 const props = defineProps<{ incident: IncidentDetailRead; appName?: string; hostName?: string; clusterName?: string }>();
 const store = useIncidentStore();
+const opening = computed(() => props.incident.snapshot);
+const logs = computed(() => {
+  const incident = props.incident;
+  const at = Date.parse(incident.created_at);
+  const params = new URLSearchParams({ hostId: incident.host_id ?? '', kind: 'journal',
+    from: new Date(at - 600000).toISOString(), to: new Date(at + 600000).toISOString() });
+  if (opening.value?.container && incident.app_id) {
+    params.set('kind', 'docker');
+    params.set('container', opening.value.container);
+    params.set('appId', incident.app_id);
+  }
+  return `/logs?${params}`;
+});
+const percent = (n: number | null) => n === null ? '缺测' : `${n}%`;
 const outcomes = computed(() => props.incident.traces.filter((trace) =>
   ['execute_approved_action', 'verify_recovery', 'manual_resolution'].includes(trace.tool_name)));
 const history = computed(() => props.incident.tickets.filter((ticket) => ticket.id !== props.incident.pending_ticket?.id));
@@ -30,7 +45,7 @@ const history = computed(() => props.incident.tickets.filter((ticket) => ticket.
           <strong>{{ incident.env.toUpperCase() }}</strong>
           <span v-if="incident.owner">负责人 {{ incident.owner }}</span>
           <span v-else-if="incident.state !== 'Resolved'" class="text-[var(--warning)]">待认领</span>
-          <span>{{ incident.source.startsWith('manual') ? '手动排障' : incident.source }} · {{ incident.alert_count }} 条告警</span>
+          <span>{{ incident.source.startsWith('manual') ? '手动排障' : sourceNames[incident.source] ?? incident.source }} · {{ incident.alert_count }} 条告警</span>
           <time>开始于 {{ localTime(incident.created_at) }}</time>
           <a v-if="incident.host_id" :href="`/hosts?hostId=${encodeURIComponent(incident.host_id)}`">主机 {{ hostName || incident.host_id }}</a>
           <span v-if="incident.cluster_id">集群 {{ clusterName || incident.cluster_id }}</span>
@@ -84,7 +99,26 @@ const history = computed(() => props.incident.tickets.filter((ticket) => ticket.
         <p v-if="ticket.rejection_guidance">处理意见：{{ ticket.rejection_guidance }}</p>
       </div>
     </section>
-    <RecentReleases v-if="incident.app_id" :app-id="incident.app_id" :name="appName" :state="incident.state" />
+    <section class="panel">
+      <header class="panel-head flex-wrap gap-2"><h2>故障现场</h2>
+        <a v-if="incident.host_id" :href="logs">查看前后 10 分钟日志</a>
+      </header>
+      <div v-if="opening" class="p-4 text-sm space-y-2">
+        <p class="muted">{{ localTime(opening.at) }} 留存 · 未主动采集容器和日志</p>
+        <p v-if="opening.version !== null">应用版本 <strong>{{ opening.version ? `v${opening.version}` : '未发布' }}</strong> {{ opening.container ?? '' }}</p>
+        <details v-if="opening.releases.length">
+          <summary class="cursor-pointer text-[var(--accent)]">发生前两小时的发布快照 · {{ opening.releases.length }}</summary>
+          <p v-for="item in opening.releases" :key="item.version" class="mt-2">{{ localTime(item.created_at) }} · v{{ item.version }} · {{ item.status === 'failed' ? '下发失败' : item.healthy === true ? '已验证健康' : item.healthy === false ? '复检异常' : '未验证' }} {{ item.note }}</p>
+        </details>
+        <p v-if="opening.probe">探针 {{ localTime(opening.probe.at) }} · {{ opening.probe.healthy === null ? '未验证' : opening.probe.healthy ? '通过' : '异常' }} · {{ opening.probe.detail }}</p>
+        <p v-else-if="incident.app_id" class="muted">当前版本当时没有探针记录。</p>
+        <p v-if="opening.host">主机 {{ localTime(opening.host.at) }} · {{ opening.host.error || `CPU ${percent(opening.host.cpu_pct)} · 内存 ${percent(opening.host.memory_pct)} · 根盘 ${percent(opening.host.disk_pct)} · 每核负载 ${opening.host.load_per_core ?? '缺测'}` }}</p>
+        <p v-else-if="incident.host_id" class="muted">故障前 15 分钟没有主机样本。</p>
+        <p v-if="!incident.host_id && !incident.app_id" class="muted">未关联主机或应用。</p>
+      </div>
+      <p v-else class="p-4 muted text-sm">该历史故障没有留存现场快照。</p>
+    </section>
+    <RecentReleases v-if="incident.app_id" :incident="incident" :name="appName" />
     <EvidenceTimeline :traces="incident.traces" />
   </div>
 </template>

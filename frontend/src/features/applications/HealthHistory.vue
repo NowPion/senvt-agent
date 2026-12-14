@@ -33,8 +33,8 @@ function previous(sample: AppHealthSample) {
 const summary = computed(() => {
   if (!history.value?.samples.length) return;
   const { samples, window_start, window_end } = history.value;
-  const failures = samples.filter((s) => !s.healthy);
-  const current = samples.filter(sample => !previous(sample));
+  const failures = samples.filter((s) => s.healthy === false);
+  const current = samples.filter(sample => !previous(sample) && sample.healthy !== null);
   const successes = current.reduce((count, sample) => count + Number(sample.healthy), 0);
   const elapsed = current.reduce((sum, sample) => sum + sample.elapsed_ms, 0);
   return {
@@ -51,6 +51,8 @@ const date = new Intl.DateTimeFormat('zh-CN', {
 });
 const time = (value: string) => date.format(new Date(value));
 const version = (sample: AppHealthSample) => sample.version ? `v${sample.version}` : '未发布';
+const verdict = (sample: AppHealthSample) => sample.healthy === null ? '未验证' : sample.healthy ? '通过' : '失败';
+const color = (sample: AppHealthSample) => sample.healthy === null ? 'muted' : sample.healthy ? 'text-[var(--success)]' : 'text-[var(--danger)]';
 </script>
 
 <template>
@@ -69,15 +71,15 @@ const version = (sample: AppHealthSample) => sample.version ? `v${sample.version
           <span>样本成功率 <strong class="text-lg">{{ summary.rate }}%</strong>（{{ summary.successes }}/{{ summary.count }}）</span>
           <span>平均耗时 <strong>{{ summary.average }} ms</strong></span>
         </template>
-        <strong v-else>{{ disabled ? '当前未启用探针' : '当前探针尚无样本' }}</strong>
+        <strong v-else>{{ disabled ? '当前未启用探针' : previous(summary.latest) ? '当前探针尚无样本' : '服务健康未验证' }}</strong>
         <span class="muted">近 {{ summary.hours }} 小时{{ history.has_more ? `仅显示最近 ${history.samples.length} 次` : `共 ${history.samples.length} 次` }}</span>
       </div>
       <figure class="space-y-1">
         <div class="timeline" aria-hidden="true">
           <span
             v-for="sample in history.samples" :key="`${sample.checked_at}:${sample.version}`"
-            :class="{ failed: !sample.healthy, previous: previous(sample) }"
-            :title="`${time(sample.checked_at)} ${version(sample)} ${sample.healthy ? '通过' : '失败'} ${sample.elapsed_ms} ms ${sample.detail}`"
+            :class="{ failed: sample.healthy === false, previous: previous(sample) || sample.healthy === null }"
+            :title="`${time(sample.checked_at)} ${version(sample)} ${verdict(sample)} ${sample.elapsed_ms} ms ${sample.detail}`"
           />
         </div>
         <div v-if="history.samples.length > 1" class="muted flex flex-wrap gap-x-1 text-xs">
@@ -85,19 +87,17 @@ const version = (sample: AppHealthSample) => sample.version ? `v${sample.version
           至 <time :datetime="summary.latest.checked_at">{{ time(summary.latest.checked_at) }}</time>
         </div>
         <figcaption class="muted text-[13px]">
-          从左到右，每格一次巡检，短格表示失败。<template v-if="summary.count < history.samples.length">灰色为旧探针。</template>仅统计所示样本，无法推算实际可用时长。
+          从左到右，每格一次巡检，短格表示失败。<template v-if="summary.count < history.samples.length">灰色为旧探针或未验证，均不计入统计。</template>仅统计所示样本，无法推算实际可用时长。
         </figcaption>
       </figure>
       <p v-if="summary.count && summary.latest.version !== activeVersion" class="text-[var(--warning)]">当前版本暂无巡检记录</p>
-      <div v-if="summary.count" class="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+      <div v-if="!previous(summary.latest)" class="flex flex-wrap items-baseline gap-x-2 gap-y-1">
         <span class="muted">最近巡检</span>
-        <strong :class="summary.latest.healthy ? 'text-[var(--success)]' : 'text-[var(--danger)]'">
-          {{ summary.latest.healthy ? '通过' : '失败' }}
-        </strong>
+        <strong :class="color(summary.latest)">{{ verdict(summary.latest) }}</strong>
         <span>{{ version(summary.latest) }}</span>
         <time :datetime="summary.latest.checked_at">{{ time(summary.latest.checked_at) }}</time>
         <span>{{ summary.latest.elapsed_ms }} ms</span>
-        <span v-if="summary.latest.healthy">{{ summary.latest.detail }}</span>
+        <span v-if="summary.latest.healthy !== false">{{ summary.latest.detail }}</span>
       </div>
       <div class="records">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -111,9 +111,7 @@ const version = (sample: AppHealthSample) => sample.version ? `v${sample.version
             <time :datetime="sample.checked_at">{{ time(sample.checked_at) }}</time>
             <span>{{ version(sample) }}</span><span>{{ sample.elapsed_ms }} ms</span>
             <span v-if="previous(sample)" class="muted">旧探针</span>
-            <strong :class="sample.healthy ? 'text-[var(--success)]' : 'text-[var(--danger)]'">
-              {{ sample.healthy ? '通过' : '失败' }}
-            </strong>
+            <strong :class="color(sample)">{{ verdict(sample) }}</strong>
             <span>{{ sample.detail }}</span>
           </li>
         </ul>

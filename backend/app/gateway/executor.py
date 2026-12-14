@@ -141,7 +141,9 @@ class ControlledExecutor:
             raise DriftDetectedError(msg)
 
         try:
-            output = await self._dispatch(session, action, operator=f'approved:{ticket.approver}')
+            output = await self._dispatch(
+                session, action, operator=f'approved:{ticket.approver}', baseline_fingerprint=ticket.baseline_fingerprint,
+            )
             audit = await self._record_audit(
                 session,
                 incident_id=ticket.incident_id,
@@ -172,7 +174,9 @@ class ControlledExecutor:
             )
             return ExecutionResult(succeeded=False, output=audit.output, audit_log_id=audit.id)
 
-    async def _dispatch(self, session: AsyncSession, action: StructuredActionPayload, operator: str) -> str:
+    async def _dispatch(
+        self, session: AsyncSession, action: StructuredActionPayload, operator: str, baseline_fingerprint: str | None = None,
+    ) -> str:
         if action.action_type in self.custom_handlers:
             return await self.custom_handlers[action.action_type](session, action)
 
@@ -180,14 +184,23 @@ class ControlledExecutor:
             if action.app_id is None:
                 raise ValueError('app_id is required for app_rollback_release')
             target_version = int(action.params['target_version'])
+            baseline_version = None
+            if baseline_fingerprint and baseline_fingerprint.startswith('release:v'):
+                baseline_version = int(baseline_fingerprint.removeprefix('release:v'))
             release = await self.deployments.rollback_release(
                 session,
                 action.app_id,
                 target_version,
                 operator=operator,
+                expected_active_version=baseline_version,
                 _record_manual_audit=False,
             )
-            return f'Rolled back app {action.app_id} to v{target_version} (created release v{release.version})'
+            health = release.health
+            health_result = (
+                f'服务健康：连续验证通过（{health.detail}）' if health and health.healthy
+                else f'服务健康检查异常：{health.detail}' if health else '服务健康未验证：未配置探针或未取得有效结果'
+            )
+            return f'Rolled back app {action.app_id} to v{target_version} (created release v{release.version}). {health_result}'
 
         if action.action_type in {
             RemediationActionType.K8S_ROLLOUT_RESTART,

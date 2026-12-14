@@ -22,7 +22,7 @@ export interface AppHealthSample {
   checked_at: string;
   version: number;
   elapsed_ms: number;
-  healthy: boolean;
+  healthy: boolean | null;
   detail: string;
 }
 

@@ -33,7 +33,7 @@ async function openPage(appId: string) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/apps', component: AppsDeployPage }, { path: '/workbench', component: { template: '<div />' } },
-      ...['/hosts', '/logs', '/monitor'].map(path => ({ path, component: {} }))],
+      ...['/hosts', '/logs', '/monitor', '/projects'].map(path => ({ path, component: {} }))],
   });
   await router.push({ path: '/apps', query: { appId } });
   const wrapper = mount({ template: '<router-view />' }, { global: { plugins: [router, ElementPlus] } });
@@ -59,9 +59,33 @@ describe('application release context', () => {
       expect(wrapper.text()).not.toContain('订单服务更新');
       expect(wrapper.get('a[href*="mode=incidents"]').attributes('href')).toContain('appId=payments');
       expect(wrapper.get('a[href="/logs?hostId=host-1"]').text()).toBe('主机日志');
+      expect(wrapper.get('a[href="/projects?appId=payments"]').text()).toBe('Compose 与文件');
     } finally {
       wrapper.unmount();
     }
+  });
+
+  it('blocks unhealthy targets and clears explicit confirmation after cancelling an unverified rollback', async () => {
+    vi.spyOn(api, 'listReleases').mockResolvedValue([
+      { ...release, version: 3, id: 'v3', health: { ...release.health!, healthy: true } },
+      { ...release, version: 2, id: 'v2', health: { ...release.health!, healthy: false } },
+      { ...release, health: null },
+    ]);
+    const { wrapper } = await openPage('payments');
+    try {
+      const button = (name: string) => wrapper.findAll('button').find(item => item.text() === name)!;
+      expect(button('回滚到 v2').attributes('disabled')).toBeDefined();
+      await button('回滚到 v1').trigger('click');
+      await flushPromises();
+      expect(button('确认回滚').attributes('disabled')).toBeDefined();
+      await wrapper.get('input[type="checkbox"]').setValue(true);
+      expect(button('确认回滚').attributes('disabled')).toBeUndefined();
+      await button('取消').trigger('click');
+      await flushPromises();
+      await button('回滚到 v1').trigger('click');
+      await flushPromises();
+      expect(button('确认回滚').attributes('disabled')).toBeDefined();
+    } finally { wrapper.unmount(); }
   });
 
   it('preserves the typed address on conflict and enables checks after saving an unmonitored app', async () => {

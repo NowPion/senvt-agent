@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { api } from '../../../src/app/api';
 import type { HostRead } from '../../../src/features/assets/types';
-import type { MonitorHistory, MonitorPoint } from '../../../src/features/monitor/api';
+import type { MonitorHistory, MonitorHostSummary, MonitorPoint } from '../../../src/features/monitor/api';
 import { plot } from '../../../src/features/monitor/metrics';
 import MonitorPage from '../../../src/pages/MonitorPage.vue';
 
@@ -27,10 +27,21 @@ function history(points: MonitorPoint[] = [], id = 'one'): MonitorHistory {
     latest: points.at(-1) ?? null, last_success: points.filter(p => !p.error).at(-1) ?? null };
 }
 
-async function page(id = 'one') {
+async function page(id?: string, summaries?: MonitorHostSummary[]) {
   vi.spyOn(api, 'listHosts').mockResolvedValue([host, { ...host, id: 'two', name: '队列', host_key_fingerprint: null }]);
+  vi.spyOn(api, 'getMonitorSettings').mockResolvedValue({
+    cpu_pct: 90, memory_pct: 90, disk_pct: 90, load_per_core: 2, failure_count: 3,
+  });
+  vi.spyOn(api, 'getMonitorOverview').mockResolvedValue({ hosts: summaries ?? [
+    { id: 'one', name: '网关', ip: '192.0.2.1', port: 22, env: 'dev', pinned: true, latest: first,
+      enabled: true, running: false, status: 'healthy', reason: '运行正常', last_success_at: first.sampled_at,
+      consecutive_failures: 0, risk_score: 0 },
+    { id: 'two', name: '队列', ip: '192.0.2.1', port: 22, env: 'dev', pinned: false, latest: null,
+      enabled: false, running: false, status: 'paused', reason: '定时采集已暂停', last_success_at: null,
+      consecutive_failures: 0, risk_score: 0 },
+  ] });
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/monitor', component: MonitorPage }] });
-  await router.push({ path: '/monitor', query: { hostId: id } });
+  await router.push({ path: '/monitor', query: id ? { hostId: id } : {} });
   const wrapper = mount(MonitorPage, { global: { plugins: [router, ElementPlus] } });
   await flushPromises();
   return { wrapper, router };
@@ -47,11 +58,54 @@ describe('监控大盘', () => {
     expect(plot(points, [0, 10, 20, 30, 100], 'tx_bps', 15).path).toBe('');
   });
 
+  it('shows all hosts with missing and paused states, risk reasons and detail links', async () => {
+    vi.spyOn(api, 'getMonitorHistory').mockImplementation(async id => history([], id));
+    const { wrapper, router } = await page(undefined, [
+      { id: 'one', name: '网关', ip: '192.0.2.1', port: 22, env: 'dev', pinned: true,
+        latest: first, enabled: true, running: false, status: 'risk', reason: 'CPU 超过阈值',
+        last_success_at: first.sampled_at, consecutive_failures: 0, risk_score: 91 },
+      { id: 'two', name: '队列', ip: '192.0.2.1', port: 22, env: 'dev', pinned: false,
+        latest: null, enabled: false, running: false, status: 'paused', reason: '缺少采样记录，定时采集已暂停',
+        last_success_at: null, consecutive_failures: 0, risk_score: 0 },
+    ]);
+    expect(wrapper.text()).toContain('网关');
+    expect(wrapper.text()).toContain('队列');
+    expect(wrapper.text()).toContain('缺少采样');
+    expect(wrapper.text()).toContain('已暂停');
+    expect(wrapper.text()).toContain('CPU 超过阈值');
+    const details = wrapper.findAll('button').filter(button => button.text().includes('查看详情'));
+    expect(details).toHaveLength(2);
+    await details[1].trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.query.hostId).toBe('two');
+    expect(wrapper.find('[aria-label="选择监控主机"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('preserves a threshold edit across background refresh and saves the edited limit', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, 'getMonitorHistory').mockResolvedValue(history());
+    const save = vi.spyOn(api, 'setMonitorSettings').mockImplementation(async values => values);
+    const { wrapper } = await page('one');
+    try {
+      await wrapper.get('.settings-grid input').setValue('84');
+      await wrapper.get('.settings-grid input').trigger('change');
+      await vi.advanceTimersByTimeAsync(30000);
+      await wrapper.findAll('button').find(button => button.text() === '保存阈值')!.trigger('click');
+      await flushPromises();
+      expect(save.mock.calls[0][0].cpu_pct).toBe(84);
+      expect(wrapper.text()).toContain('阈值已保存');
+    } finally {
+      wrapper.unmount();
+      vi.useRealTimers();
+    }
+  });
+
   it('only reads history until the operator asks, and refreshes after a manual sample', async () => {
     const read = vi.spyOn(api, 'getMonitorHistory').mockResolvedValueOnce(history()).mockResolvedValue(history([latest]));
     const sample = vi.spyOn(api, 'sampleMonitor').mockResolvedValue(latest);
     const toggle = vi.spyOn(api, 'setMonitorEnabled').mockResolvedValue(undefined);
-    const { wrapper } = await page();
+    const { wrapper } = await page('one');
     try {
       expect(sample).not.toHaveBeenCalled();
       expect(toggle).not.toHaveBeenCalled();
@@ -69,7 +123,7 @@ describe('监控大盘', () => {
 
   it('exposes gaps, genuine zero, units, and failure details with the keyboard and updates the time range', async () => {
     const read = vi.spyOn(api, 'getMonitorHistory').mockResolvedValue(history([first, failed, latest]));
-    const { wrapper } = await page();
+    const { wrapper } = await page('one');
     try {
       const slider = wrapper.get('[role=slider]');
       expect(slider.attributes('aria-valuetext')).toContain('38.1%');
@@ -88,7 +142,7 @@ describe('监控大盘', () => {
 
   it('aborts a pending manual sample when leaving the host', async () => {
     vi.spyOn(api, 'getMonitorHistory').mockResolvedValue(history());
-    const { wrapper, router } = await page();
+    const { wrapper, router } = await page('one');
     const sample = vi.spyOn(api, 'sampleMonitor').mockImplementation(async () => {
       await router.push('/monitor?hostId=two');
       return latest;
@@ -103,7 +157,7 @@ describe('监控大盘', () => {
 
   it('discards late results on a host change and blocks sampling of unpinned hosts', async () => {
     const read = vi.spyOn(api, 'getMonitorHistory').mockResolvedValueOnce(history()).mockResolvedValue(history([], 'two'));
-    const { wrapper, router } = await page();
+    const { wrapper, router } = await page('one');
     read.mockImplementationOnce(async () => {
       await router.push('/monitor?hostId=two');
       return history([latest]);

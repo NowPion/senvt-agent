@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 import ssl
 from uuid import UUID
 
@@ -13,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_container, get_session
-from app.operations.databases import mysql, postgres, redis
+from app.operations.databases import mysql, postgres, query, redis
 from app.operations.databases.models import DatabaseConnection, Probe, Profile, ProfileRead, ProfileWrite, Snapshot
 from app.runtime.container import AppContainer
 
@@ -28,6 +29,8 @@ class ProfileRoute(APIRoute):
                 return await handler(request)
             except RequestValidationError as error:
                 field = error.errors()[0]['loc'][-1]
+                if request.url.path.rsplit('/', 1)[-1] in {'tables', 'schema', 'query'}:
+                    raise HTTPException(422, '请检查表名、查询字段、筛选条件与分页范围') from None
                 message = {
                     'name': '请检查连接名称，最多 80 个字符', 'host': '请只填写 IP 地址或域名，不含协议和端口',
                     'port': '端口须为 1 至 65535 的整数', 'database': '请检查数据库名或编号',
@@ -92,7 +95,9 @@ async def delete_database(profile_id: UUID, session: AsyncSession = Depends(get_
     await session.commit()
 
 
-async def _inspect(profile_id: UUID, container: AppContainer, *, full: bool) -> Probe:
+async def _read[T](profile_id: UUID, container: AppContainer, response: Response,
+                   operation: Callable[[DatabaseConnection, str], Awaitable[T]], timeout: int = 12) -> T:
+    response.headers['Cache-Control'] = 'no-store'
     async with container.session_factory() as session:
         profile = await _get(session, profile_id)
     if _LIMIT.locked():
@@ -102,8 +107,8 @@ async def _inspect(profile_id: UUID, container: AppContainer, *, full: bool) -> 
     except ValueError:
         raise HTTPException(409, '凭据解密失败，请编辑连接并重新输入密码') from None
     try:
-        async with _LIMIT, asyncio.timeout(12 if full else 6):
-            return await _ADAPTERS[profile.engine].inspect(profile, password, full=full)
+        async with _LIMIT, asyncio.timeout(timeout):
+            return await operation(profile, password)
     except (TimeoutError, RedisTimeout, asyncpg.QueryCanceledError):
         raise HTTPException(504, '连接或查询超时，请检查网络和实例负载') from None
     except (asyncpg.InvalidAuthorizationSpecificationError, AuthenticationError):
@@ -119,11 +124,27 @@ async def _inspect(profile_id: UUID, container: AppContainer, *, full: bool) -> 
 
 
 @router.post('/{profile_id}/test', response_model=Probe)
-async def test_database(profile_id: UUID, container: AppContainer = Depends(get_container)):
-    return await _inspect(profile_id, container, full=False)
+async def test_database(profile_id: UUID, response: Response, container: AppContainer = Depends(get_container)):
+    return await _read(profile_id, container, response,
+                       lambda profile, password: _ADAPTERS[profile.engine].inspect(profile, password, full=False), 6)
 
 
 @router.post('/{profile_id}/status', response_model=Snapshot)
 async def database_status(profile_id: UUID, response: Response, container: AppContainer = Depends(get_container)):
-    response.headers['Cache-Control'] = 'no-store'
-    return await _inspect(profile_id, container, full=True)
+    return await _read(profile_id, container, response,
+                       lambda profile, password: _ADAPTERS[profile.engine].inspect(profile, password, full=True))
+
+
+@router.post('/{profile_id}/tables')
+async def list_tables(profile_id: UUID, body: query.Search, response: Response, container: AppContainer = Depends(get_container)):
+    return await _read(profile_id, container, response, lambda profile, password: query.read(profile, password, body))
+
+
+@router.post('/{profile_id}/schema')
+async def table_schema(profile_id: UUID, body: query.Table, response: Response, container: AppContainer = Depends(get_container)):
+    return await _read(profile_id, container, response, lambda profile, password: query.read(profile, password, body))
+
+
+@router.post('/{profile_id}/query')
+async def query_table(profile_id: UUID, body: query.Query, response: Response, container: AppContainer = Depends(get_container)):
+    return await _read(profile_id, container, response, lambda profile, password: query.read(profile, password, body))

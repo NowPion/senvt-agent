@@ -25,6 +25,7 @@ from app.incidents.prober import HealthProberService
 
 @pytest.mark.asyncio
 async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verifies_recovery(
+    verified_prior_release,
     session_factory,
     db_session,
     deployed_v1_v2_app,
@@ -44,6 +45,7 @@ async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verif
                     'annotations': {'summary': 'order-api OOMKilled after v2'},
                 }],
             }),
+            source='health_probe',
         )
     )[0]
 
@@ -178,6 +180,7 @@ async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verif
 @pytest.mark.asyncio
 @pytest.mark.parametrize('verification', ['unhealthy', 'error', 'no_check', 'checkpoint_lost'])
 async def test_failed_post_remediation_verification_escalates_without_blind_retry(
+    verified_prior_release,
     verification,
     session_factory,
     db_session,
@@ -395,6 +398,7 @@ async def test_tool_loop_escapes_tag_breakout_inside_tool_exception_and_unknown_
 
 @pytest.mark.asyncio
 async def test_sse_emits_rca_and_approval_ticket_before_awaiting_approval_state(
+    verified_prior_release,
     session_factory,
     db_session,
     deployed_v1_v2_app,
@@ -452,6 +456,7 @@ async def test_sse_emits_rca_and_approval_ticket_before_awaiting_approval_state(
 
 @pytest.mark.asyncio
 async def test_release_during_diagnosis_invalidates_offline_rollback(
+    verified_prior_release,
     session_factory, db_session, deployed_v1_v2_app, deployment_service, asset_service,
 ):
     ingest = IncidentIngestService()
@@ -696,19 +701,24 @@ async def test_no_application_is_not_proof_of_recovery(db_session):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('active, statuses, firing, target', [
-    (2, ['failed', 'succeeded', 'succeeded'], True, None),
-    (1, ['succeeded', 'succeeded'], True, None),
-    (2, ['succeeded', 'failed'], True, None),
-    (2, ['succeeded', 'succeeded'], False, None),
-    (3, ['succeeded', 'failed', 'succeeded'], True, 1),
+@pytest.mark.parametrize('active, statuses, health, firing, target', [
+    (2, ['failed', 'succeeded', 'succeeded'], [None, True, True], True, None),
+    (1, ['succeeded', 'succeeded'], [True, True], True, None),
+    (2, ['succeeded', 'failed'], [True, None], True, None),
+    (2, ['succeeded', 'succeeded'], [True, True], False, None),
+    (3, ['succeeded', 'failed', 'succeeded'], [True, None, True], True, 1),
+    (3, ['succeeded', 'succeeded', 'succeeded'], [True, False, None], True, None),
+    (3, ['succeeded', 'succeeded', 'succeeded'], [False, True, None], True, 2),
 ])
-async def test_offline_rollback_requires_current_and_prior_successful_releases(active, statuses, firing, target):
+async def test_offline_rollback_requires_current_and_prior_successful_releases(active, statuses, health, firing, target):
     state = {
         'app_id': str(uuid4()), 'host_id': str(uuid4()), 'active_version': active,
+        'healthcheck_url': 'https://service.test/health',
         'alert_context': {'raw_alerts': [{'status': 'firing'}] if firing else []},
         'recent_deploy_diffs': [
-            {'version': len(statuses) - i, 'status': status} for i, status in enumerate(statuses)
+            {'version': len(statuses) - i, 'status': status,
+             'health': {'healthy': health[i]} if health[i] is not None else None}
+            for i, status in enumerate(statuses)
         ],
     }
     proposal = await build_default_backends().planner(state)
@@ -719,6 +729,83 @@ async def test_offline_rollback_requires_current_and_prior_successful_releases(a
     else:
         assert proposal.action.action_type == RemediationActionType.APP_ROLLBACK_RELEASE
         assert proposal.action.params['target_version'] == target
+
+
+
+@pytest.mark.asyncio
+async def test_offline_rollback_rejected_without_current_healthcheck():
+    state = {
+        'app_id': str(uuid4()),
+        'host_id': str(uuid4()),
+        'active_version': 2,
+        'healthcheck_url': None,
+        'alert_context': {'raw_alerts': [{'status': 'firing'}]},
+        'recent_deploy_diffs': [
+            {'version': 2, 'status': 'succeeded', 'health': None},
+            {'version': 1, 'status': 'succeeded', 'health': {'healthy': True}},
+        ],
+    }
+
+    proposal = await build_default_backends().planner(state)
+
+    assert proposal.action is None
+    assert not proposal.requires_mutation
+
+@pytest.mark.parametrize('health,expected', [(True, True), (False, False), (None, False)])
+async def test_model_rollback_requires_evidence_for_that_specific_target(health, expected):
+    from app.agents.model import ModelBackend
+    app_id = str(uuid4())
+
+    class Planner:
+        def with_structured_output(self, _schema, **kwargs):
+            return self
+
+        async def ainvoke(self, _messages):
+            return {'rca': {'summary': '建议回滚', 'root_cause': '新版本异常', 'confidence': 0.8},
+                    'requires_mutation': True, 'action': {
+                        'app_id': app_id, 'action_type': 'app_rollback_release', 'display_command': '回滚到 v2',
+                        'params': {'target_version': 2, 'confirm_unverified': True},
+                    }}
+
+    backend = ModelBackend(Planner(), None, None, None, 1)
+    proposal = await backend.planner({
+        'app_id': app_id, 'active_version': 3, 'healthcheck_url': 'https://service.test/health',
+        'recent_deploy_diffs': [
+            {'version': 2, 'status': 'succeeded', 'health': {'healthy': health} if health is not None else None},
+            {'version': 1, 'status': 'succeeded', 'health': {'healthy': True}},
+        ],
+    })
+    assert proposal.requires_mutation is expected
+    assert (proposal.action is not None) is expected
+
+
+@pytest.mark.asyncio
+async def test_model_rollback_rejected_without_current_healthcheck():
+    from app.agents.model import ModelBackend
+
+    app_id = str(uuid4())
+
+    class Planner:
+        def with_structured_output(self, _schema, **kwargs):
+            return self
+
+        async def ainvoke(self, _messages):
+            return {'rca': {'summary': '建议回滚', 'root_cause': '新版本异常', 'confidence': 0.8},
+                    'requires_mutation': True, 'action': {
+                        'app_id': app_id, 'action_type': 'app_rollback_release', 'display_command': '回滚到 v1',
+                        'params': {'target_version': 1, 'confirm_unverified': True},
+                    }}
+
+    backend = ModelBackend(Planner(), None, None, None, 1)
+    proposal = await backend.planner({
+        'app_id': app_id, 'active_version': 2, 'healthcheck_url': None,
+        'recent_deploy_diffs': [
+            {'version': 2, 'status': 'succeeded', 'health': None},
+            {'version': 1, 'status': 'succeeded', 'health': {'healthy': True}},
+        ],
+    })
+    assert proposal.action is None
+    assert not proposal.requires_mutation
 
 
 @pytest.mark.asyncio

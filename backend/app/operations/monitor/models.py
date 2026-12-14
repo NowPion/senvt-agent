@@ -25,3 +25,22 @@ class MonitorPoint(Base):
     rx_bps: Mapped[float | None]
     tx_bps: Mapped[float | None]
     error: Mapped[str | None]
+
+
+class MonitorSettings(Base):
+    __tablename__ = 'monitor_settings'
+    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    cpu_pct: Mapped[float] = mapped_column(default=90)
+    memory_pct: Mapped[float] = mapped_column(default=90)
+    disk_pct: Mapped[float] = mapped_column(default=90)
+    load_per_core: Mapped[float] = mapped_column(default=2)
+    failure_count: Mapped[int] = mapped_column(default=3)
+
+
+class MonitorAlertState(Base):
+    __tablename__ = 'monitor_alert_states'
+    host_id: Mapped[UUID] = mapped_column(ForeignKey('monitor_targets.host_id', ondelete='CASCADE'), primary_key=True)
+    metric: Mapped[str] = mapped_column(primary_key=True)
+    active: Mapped[bool] = mapped_column(default=False)
+    above_count: Mapped[int] = mapped_column(default=0)
+    below_count: Mapped[int] = mapped_column(default=0)

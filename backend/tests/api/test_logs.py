@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 import json
 import shlex
 from types import SimpleNamespace
@@ -141,6 +142,51 @@ async def test_stream_keeps_other_sources_and_scrubs_chunked_messages(client, ta
     assert [event['source'] for event in events if event['type'] == 'error'] == [2]
     assert any(args[:2] == ['docker', 'logs'] and '--follow' in args and '30' in args and args[-1] == 'demo-api' for args in calls)
     assert any(args[0] == 'journalctl' and 'api@1.service' in args and '--follow' in args for args in calls)
+
+
+async def test_history_rejects_wide_or_reversed_windows_without_opening_ssh(client, target, remote):
+    start = datetime.now(UTC)
+    source = {**target, 'kind': 'docker', 'container': 'api'}
+    for begin, end in [
+        (start.isoformat(), (start - timedelta(minutes=1)).isoformat()),
+        ((start - timedelta(days=2)).isoformat(), start.isoformat()),
+    ]:
+        response = await client.post(BASE + '/history', json={
+            'source': source, 'start_at': begin, 'end_at': end,
+        })
+        assert response.status_code == 422
+    assert not remote[1]
+
+
+async def test_history_filters_by_window_and_uses_bounded_read_only_commands(client, target, remote):
+    outputs, calls = remote
+    outputs['logs'] = Output([
+        b'2026-12-10T15:29:59Z before\n2026-12-10T15:30:00Z inside ERROR pass',
+        b'word=private\n2026-12-10T15:40:01Z after\n',
+    ])
+    response = await client.post(BASE + '/history', json={
+        'source': {**target, 'kind': 'docker', 'container': 'api'},
+        'start_at': '2026-12-10T15:30:00Z', 'end_at': '2026-12-10T15:40:00Z',
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert [line['text'] for line in body['lines']] == ['inside ERROR password=[REDACTED]']
+    assert 'private' not in response.text
+    assert calls[0][:2] == ['docker', 'logs']
+    assert '--since' in calls[0] and '--until' in calls[0] and '--tail' in calls[0]
+    assert '--follow' not in calls[0]
+
+
+async def test_history_caps_a_noisy_journal_even_when_remote_ignores_limit(client, remote, target):
+    output = {'__REALTIME_TIMESTAMP': '1735689600000000', 'PRIORITY': '4'}
+    remote[0]['journalctl'] = Output([(json.dumps(dict(output, MESSAGE=str(i))) + '\n').encode() for i in range(510)])
+    response = await client.post(BASE + '/history', json={
+        'source': {**target, 'kind': 'journal', 'unit': 'orders.service'},
+        'start_at': '2024-12-31T23:55:00Z', 'end_at': '2025-01-01T00:05:00Z',
+    })
+    data = response.json()
+    assert data['truncated'] and len(data['lines']) == 500
+    assert data['lines'][0]['text'] == '10' and data['lines'][-1]['text'] == '509'
 
 
 async def test_app_binding_is_rechecked_and_ssh_errors_are_generic(

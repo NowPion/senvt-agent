@@ -15,6 +15,8 @@ from app.deployments.models import Application
 from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
 from app.incidents.ingest import IncidentIngestService
+from app.incidents.models import Incident
+from app.incidents.recovery import can_recheck, observed_health
 from app.incidents.prober import HealthProberService
 
 TriageFn = Callable[[dict[str, Any]], Awaitable[TriageDecision]]
@@ -35,6 +37,10 @@ def recovery_verifier(health_prober: HealthProberService | None, asset_service: 
     prober = health_prober or HealthProberService(IncidentIngestService(), asset_service=asset_service)
 
     async def verify(session: AsyncSession, state: dict[str, Any]) -> tuple[bool, str]:
+        if state.get('incident_id'):
+            incident = await session.get(Incident, UUID(state['incident_id']))
+            if not incident or not can_recheck(incident):
+                return False, '请等待原告警恢复信号，或记录人工确认依据'
         if not state.get('app_id'):
             return False, '事件未关联应用，无法验证服务是否恢复'
         app = await session.get(Application, UUID(state['app_id']))
@@ -45,7 +51,7 @@ def recovery_verifier(health_prober: HealthProberService | None, asset_service: 
             if app.healthcheck_url:
                 return False, '版本或检查记录已更新，本次复检失效，请重新核对'
             return False, '应用未配置健康检查，无法验证服务是否恢复'
-        return observation['healthy'], observation['detail']
+        return observed_health(observation), observation['detail']
 
     return verify
 

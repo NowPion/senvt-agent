@@ -1,4 +1,5 @@
-from uuid import UUID
+from hashlib import sha256
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -8,9 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_session
 from app.db import utcnow
-from app.operations.schedules.models import Schedule, ScheduleRun
+from app.operations.databases.models import DatabaseConnection
+from app.operations.schedules.models import Schedule, ScheduleBackup, ScheduleRun, ScheduleRunResult
 from app.operations.schedules.rules import next_time
-from app.operations.schedules.schemas import RunRead, ScheduleInput, SchedulePage, ScheduleRead, Switch
+from app.operations.schedules.schemas import BackupRead, RunRead, ScheduleInput, SchedulePage, ScheduleRead, Switch
 from app.operations.schedules.service import ACTIVE, RUN_ORDER, new_run
 
 
@@ -49,8 +51,7 @@ async def _available(session: AsyncSession, schedule_id: UUID) -> Schedule:
         raise HTTPException(409, '任务已排队或运行中，请完成后再操作')
     return task
 
-
-def _configure(task: Schedule, body: ScheduleInput) -> None:
+async def _configure(session: AsyncSession, task: Schedule, body: ScheduleInput) -> None:
     rule = body.rule.model_dump(exclude_none=True)
     if not body.enabled:
         task.next_run_at = None
@@ -61,6 +62,50 @@ def _configure(task: Schedule, body: ScheduleInput) -> None:
     task.rule = rule
     task.inspection = body.inspection.model_dump(mode='json') if body.inspection else None
     task.retention = body.retention
+    if body.kind == 'backup' and body.backup is not None:
+        await session.flush()
+        database = await session.get(DatabaseConnection, body.backup.database_id) if body.backup.database_id else None
+        if body.backup.database_id and (database is None or database.engine != 'postgresql'):
+            raise HTTPException(422, '请选择仍可用的 PostgreSQL 连接')
+        config = await session.scalar(select(ScheduleBackup).where(ScheduleBackup.schedule_id == task.id))
+        if config is None:
+            config = ScheduleBackup(schedule_id=task.id)
+            session.add(config)
+        config.database_id = body.backup.database_id
+        config.database_name = database.name if database else None
+        config.database = database.database if database else None
+        config.target_identity = sha256('\0'.join(str(getattr(database, key)) for key in
+                                                 ('engine', 'host', 'port', 'username', 'database', 'tls'))
+                                        .encode()).hexdigest() if database else None
+        config.replica_directory = body.backup.replica_directory
+
+
+async def _schedule_reads(session: AsyncSession, tasks: list[Schedule]) -> list[ScheduleRead]:
+    rows = await session.scalars(select(ScheduleBackup).where(
+        ScheduleBackup.schedule_id.in_([task.id for task in tasks]))) if tasks else []
+    configs = {config.schedule_id: config for config in rows}
+    return [ScheduleRead.model_validate({
+        'id': task.id, 'name': task.name, 'kind': task.kind, 'rule': task.rule, 'enabled': task.enabled,
+        'inspection': task.inspection, 'retention': task.retention, 'next_run_at': task.next_run_at,
+        'backup': BackupRead(database_id=(entry.database_id if entry else None),
+                             database_name=(entry.database_name if entry else None),
+                             database=(entry.database if entry else None),
+                             replica_directory=(entry.replica_directory if entry else None))
+                  if task.kind == 'backup' else None,
+    }) for task in tasks for entry in [configs.get(task.id)]]
+
+
+async def _run_reads(session: AsyncSession, runs: list[ScheduleRun]) -> list[RunRead]:
+    rows = await session.scalars(select(ScheduleRunResult).where(
+        ScheduleRunResult.run_id.in_([run.id for run in runs]))) if runs else []
+    results = {result.run_id: result for result in rows}
+    return [RunRead.model_validate({
+        **{field: getattr(run, field) for field in RunRead.model_fields if hasattr(run, field)},
+        'generated': result.generated if result else None,
+        'verified': result.verified if result else None,
+        'replica_verified': result.replica_verified if result else None,
+        'verification_details': result.details if result else None,
+    }) for run in runs for result in [results.get(run.id)]]
 
 
 @router.get('')
@@ -68,8 +113,8 @@ async def list_schedules(response: Response, session: AsyncSession = Depends(get
     response.headers['Cache-Control'] = 'no-store'
     tasks = await session.scalars(select(Schedule).order_by(Schedule.next_run_at.asc().nulls_last(), Schedule.created_at))
     runs = await session.scalars(select(ScheduleRun).order_by(*RUN_ORDER))
-    return SchedulePage(schedules=[ScheduleRead.model_validate(task) for task in tasks],
-                        runs=[RunRead.model_validate(run) for run in runs])
+    return SchedulePage(schedules=await _schedule_reads(session, list(tasks)),
+                        runs=await _run_reads(session, list(runs)))
 
 
 @router.post('', status_code=201)
@@ -77,11 +122,11 @@ async def create_schedule(body: ScheduleInput, session: AsyncSession = Depends(g
     await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(func.current_schema()), 18404)))
     if await session.scalar(select(func.count()).select_from(Schedule)) >= 100:
         raise HTTPException(409, '最多可创建 100 个任务，请先删除不再需要的任务')
-    task = Schedule()
-    _configure(task, body)
+    task = Schedule(id=uuid4())
     session.add(task)
+    await _configure(session, task, body)
     await session.commit()
-    return ScheduleRead.model_validate(task)
+    return (await _schedule_reads(session, [task]))[0]
 
 
 @router.put('/{schedule_id}')
@@ -89,9 +134,9 @@ async def edit_schedule(schedule_id: UUID, body: ScheduleInput, session: AsyncSe
     task = await _available(session, schedule_id)
     if task.kind != body.kind:
         raise HTTPException(422, '任务类型无法修改，请新建任务')
-    _configure(task, body)
+    await _configure(session, task, body)
     await session.commit()
-    return ScheduleRead.model_validate(task)
+    return (await _schedule_reads(session, [task]))[0]
 
 
 @router.patch('/{schedule_id}')
@@ -100,7 +145,7 @@ async def toggle_schedule(schedule_id: UUID, body: Switch, session: AsyncSession
     if body.enabled != task.enabled:
         task.next_run_at = next_time(ScheduleRead.model_validate(task).rule, utcnow()) if body.enabled else None
     await session.commit()
-    return ScheduleRead.model_validate(task)
+    return (await _schedule_reads(session, [task]))[0]
 
 
 @router.post('/{schedule_id}/run', status_code=202)

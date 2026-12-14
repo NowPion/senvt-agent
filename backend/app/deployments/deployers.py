@@ -92,6 +92,7 @@ class DockerComposeSSHDeployer:
             if app.registry_id:
                 registry = await self.assets.get_decrypted_registry_auth(session, app.registry_id)
                 docker = f'docker --config {config}'
+            compose_up = f'{docker} compose --env-file {current}/.env -p {app.slug} -f {current}/docker-compose.yml up -d --remove-orphans'
             switched = False
             try:
                 if app.registry_id:
@@ -102,17 +103,38 @@ class DockerComposeSSHDeployer:
                 await transport.switch(target, current)
                 switched = True
                 await emit(f'Running docker compose up -d for {app.slug}...')
-                out = await transport.run(f'{docker} compose --env-file {current}/.env -p {app.slug} -f {current}/docker-compose.yml up -d --remove-orphans')
+                out = await transport.run(compose_up)
                 if out:
                     await emit(str(out))
-            except Exception:
+            except Exception as deploy_error:
                 if switched and prev_version:
-                    await emit(f'Compose up failed; restoring symlink {current} -> v{prev_version}...')
-                    await transport.switch(f'{root}/releases/v{prev_version}', current)
+                    old_target = f'{root}/releases/v{prev_version}'
+                    try:
+                        await emit(f'Compose up failed; restoring symlink {current} -> v{prev_version}...')
+                        await transport.switch(old_target, current)
+                        await emit(f'Restarting previous Compose release v{prev_version}...')
+                        await transport.run(compose_up)
+                        await emit(f'已重新下发 v{prev_version}，请核对服务状态。')
+                    except Exception as restore_error:
+                        raise RuntimeError(
+                            f'Compose 部署失败：{deploy_error}。重新下发 v{prev_version} 失败，请人工核实运行状态（{type(restore_error).__name__}）'
+                        ) from deploy_error
+                    else:
+                        raise RuntimeError(
+                            f'Compose 部署失败：{deploy_error}。已重新下发 v{prev_version}，请核对服务状态'
+                        ) from deploy_error
+                elif switched:
+                    raise RuntimeError(
+                        f'Compose 部署失败：{deploy_error}。没有可恢复的上一版本，请人工核实运行状态'
+                    ) from deploy_error
                 raise
             finally:
                 if app.registry_id:
                     await transport.run(f'rm -f {config}/config.json && rmdir {config}')
+
+
+_ROLLOUT_TIMEOUT = 600
+_ROLLOUT_POLL_INTERVAL = 2
 
 
 KINDS = {'Deployment': ('apps/v1', client.AppsV1Api, 'deployment'), 'StatefulSet': ('apps/v1', client.AppsV1Api, 'stateful_set'),
@@ -137,6 +159,51 @@ def scoped_manifests(content, namespace, allowed_namespaces):
 class K8sManifestDeployer:
     def __init__(self, asset_service):
         self.assets = asset_service
+
+    async def _wait_for_rollout(self, api, doc, method, applied):
+        kind = doc['kind']
+        name = doc['metadata']['name']
+        applied_generation = getattr(getattr(applied, 'metadata', None), 'generation', None)
+        if applied_generation is None:
+            raise RuntimeError(f'Kubernetes {kind}/{name} rollout cannot be confirmed: apply returned no generation')
+
+        desired = doc.get('spec', {}).get('replicas')
+        desired = 1 if desired is None else desired
+        deadline = asyncio.get_running_loop().time() + _ROLLOUT_TIMEOUT
+        read = getattr(api, 'read_namespaced_' + method)
+        while True:
+            remaining = max(0.1, deadline - asyncio.get_running_loop().time())
+            obj = await read(name, doc['metadata']['namespace'], _request_timeout=min(20, remaining))
+            metadata = getattr(obj, 'metadata', None)
+            generation = getattr(metadata, 'generation', None)
+            status = getattr(obj, 'status', None)
+            if generation is None or status is None:
+                raise RuntimeError(f'Kubernetes {kind}/{name} rollout cannot be confirmed: status is unavailable')
+
+            for condition in getattr(status, 'conditions', None) or ():
+                condition_type = getattr(condition, 'type', None)
+                condition_status = str(getattr(condition, 'status', ''))
+                reason = getattr(condition, 'reason', None) or 'failed condition'
+                if (condition_type in {'ReplicaFailure', 'Failed', 'Failure'} and condition_status == 'True'
+                        or condition_type == 'Progressing' and condition_status == 'False'):
+                    raise RuntimeError(f'Kubernetes {kind}/{name} rollout failed: {reason}')
+
+            observed = getattr(status, 'observed_generation', None)
+            replicas = getattr(status, 'replicas', None)
+            updated = getattr(status, 'updated_replicas', None)
+            ready = getattr(status, 'ready_replicas', None)
+            unavailable = getattr(status, 'unavailable_replicas', 0) or 0
+            available = next((condition for condition in getattr(status, 'conditions', None) or ()
+                              if getattr(condition, 'type', None) == 'Available'), None)
+            available_ok = available is None or str(getattr(available, 'status', '')) == 'True'
+            if (generation >= applied_generation and observed == generation and replicas == desired
+                    and updated == desired and ready == desired and unavailable == 0 and available_ok):
+                return
+
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise RuntimeError(f'Kubernetes {kind}/{name} rollout was not ready before timeout')
+            await asyncio.sleep(min(_ROLLOUT_POLL_INTERVAL, remaining))
 
     async def apply(self, session, app, version, data, *, prev_version: int | None = None, log_cb=None):
         async def emit(msg: str):
@@ -172,4 +239,9 @@ class K8sManifestDeployer:
                         env.update({k: {'name': k, 'valueFrom': {'secretKeyRef': {'name': secret_name, 'key': k}}} for k in data.secret_vars})
                         container['env'] = list(env.values())
                 await emit(f'Server-side applying {doc["kind"]}/{doc["metadata"]["name"]} in namespace {app.namespace}...')
-                await getattr(cls(api), 'patch_namespaced_' + method)(doc['metadata']['name'], app.namespace, doc, **kwargs)
+                resource_api = cls(api)
+                applied = await getattr(resource_api, 'patch_namespaced_' + method)(
+                    doc['metadata']['name'], app.namespace, doc, **kwargs
+                )
+                if doc['kind'] in {'Deployment', 'StatefulSet'}:
+                    await self._wait_for_rollout(resource_api, doc, method, applied)

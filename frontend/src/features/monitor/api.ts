@@ -23,6 +23,32 @@ export interface MonitorHistory {
   points: MonitorPoint[];
 }
 
+export interface MonitorHostSummary {
+  id: string;
+  name: string;
+  ip: string;
+  port: number;
+  env: string;
+  pinned: boolean;
+  enabled: boolean;
+  running: boolean;
+  status: 'healthy' | 'risk' | 'failed' | 'stale' | 'paused' | 'missing' | 'unmonitored';
+  reason: string;
+  latest: MonitorPoint | null;
+  last_success_at: string | null;
+  consecutive_failures: number;
+  risk_score: number;
+}
+
+export interface MonitorOverview { hosts: MonitorHostSummary[] }
+export interface MonitorSettings {
+  cpu_pct: number;
+  memory_pct: number;
+  disk_pct: number;
+  load_per_core: number;
+  failure_count: number;
+}
+
 const base = '/api/v1/monitor';
 export const monitorApi = {
   getMonitorHistory: (hostId: string, minutes: number, signal?: AbortSignal) =>
@@ -31,4 +57,10 @@ export const monitorApi = {
     request<MonitorPoint>(`${base}/${hostId}/sample`, { method: 'POST', signal }),
   setMonitorEnabled: (hostId: string, enabled: boolean) =>
     requestVoid(`${base}/${hostId}`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
+  getMonitorOverview: (signal?: AbortSignal) =>
+    request<MonitorOverview>(`${base}/overview`, { signal }),
+  getMonitorSettings: (signal?: AbortSignal) =>
+    request<MonitorSettings>(`${base}/settings`, { signal }),
+  setMonitorSettings: (settings: MonitorSettings) =>
+    request<MonitorSettings>(`${base}/settings`, { method: 'PUT', body: JSON.stringify(settings) }),
 };

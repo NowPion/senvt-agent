@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { api } from '../app/api';
 import type { ApplicationRead } from '../features/applications/types';
@@ -18,7 +18,29 @@ const tail = ref(100);
 const follow = ref(true);
 const viewport = ref<HTMLElement>();
 const { running, paused, received, rows, filtered, statuses, failure, keyword, sourceFilter, level,
-  start, stop, reset, togglePause, clear, download } = useLogStream();
+  start, history, stop, reset, togglePause, clear, download } = useLogStream();
+const historical = ref(false);
+const from = ref('');
+const to = ref('');
+const intervalValid = computed(() => {
+  const duration = Date.parse(to.value) - Date.parse(from.value);
+  return duration > 0 && duration <= 86400000;
+});
+function localInput(timestamp: number) {
+  if (!Number.isFinite(timestamp)) return '';
+  return new Date(timestamp - new Date(timestamp).getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+}
+function selectMode(past: boolean) {
+  if (running.value) return;
+  if (past === historical.value) return;
+  reset();
+  historical.value = past;
+  follow.value = !past;
+}
+function queryHistory() {
+  if (selected.value.length !== 1 || !intervalValid.value) return;
+  void history(selected.value[0], new Date(from.value), new Date(to.value));
+}
 let mounted = true;
 
 async function load() {
@@ -38,8 +60,13 @@ watch(() => route.fullPath, () => {
   reset();
   selected.value = [];
   keyword.value = level.value = '';
-  follow.value = true;
-}, { flush: 'sync' });
+  const query = route.query;
+  const now = Date.now();
+  selectMode(query.from !== undefined || query.to !== undefined);
+  from.value = localInput(typeof query.from === 'string' ? Date.parse(query.from) : now - 3600000);
+  to.value = localInput(typeof query.to === 'string' ? Math.min(now, Date.parse(query.to)) : now);
+}, { flush: 'sync', immediate: true });
+watch([from, to, selected], () => { if (historical.value && !running.value) reset(); });
 watch([filtered, follow], () => {
   if (follow.value && viewport.value) viewport.value.scrollTop = viewport.value.scrollHeight;
 }, { flush: 'post' });
@@ -52,7 +79,7 @@ onBeforeUnmount(() => { mounted = false; });
     <header class="page-head">
       <div>
         <h1>实时日志中心</h1>
-        <p>可同时查看 6 个来源。点击发现容器或开始接收时才连接主机。</p>
+        <p>实时跟踪最多 6 个来源，历史查询每次选 1 个来源。手动发现容器、接收或查询时才连接主机。</p>
       </div>
       <div class="flex flex-wrap">
         <el-button :disabled="loading || running" @click="load">刷新资产</el-button>
@@ -70,9 +97,13 @@ onBeforeUnmount(() => { mounted = false; });
     </section>
     <section v-else class="panel text-sm">
       <header class="panel-head">
-        <h2>日志来源 <span class="muted text-sm">{{ selected.length }} / 6</span></h2>
+        <div class="segmented" role="group" aria-label="日志模式">
+          <button v-for="item in [{ past: false, text: '实时跟踪' }, { past: true, text: '历史日志' }]" :key="item.text"
+            class="segmented-btn" :class="{ 'is-active': historical === item.past }" :aria-pressed="historical === item.past"
+            :disabled="running" @click="selectMode(item.past)">{{ item.text }}</button>
+        </div>
         <div class="flex flex-wrap items-center gap-2">
-          <label v-if="!running" class="flex items-center gap-2 muted">每个来源回看
+          <label v-if="!historical && !running" class="flex items-center gap-2 muted">每个来源回看
             <select v-model="tail" aria-label="回看行数">
               <option v-for="count in [0, 20, 50, 100, 200, 500, 1000]" :key="count" :value="count">
                 {{ count ? `${count} 行` : '只看新增' }}
@@ -80,21 +111,29 @@ onBeforeUnmount(() => { mounted = false; });
             </select>
           </label>
           <template v-if="running">
-            <el-button @click="togglePause">{{ paused ? '继续显示' : '暂停显示' }}</el-button>
+            <el-button v-if="!historical" @click="togglePause">{{ paused ? '继续显示' : '暂停显示' }}</el-button>
             <el-button type="danger" @click="stop">停止</el-button>
           </template>
+          <el-button v-else-if="historical" type="primary" :disabled="selected.length !== 1 || !intervalValid" @click="queryHistory">查询历史</el-button>
           <el-button v-else type="primary" :disabled="!selected.length" @click="start(selected, tail)">开始接收</el-button>
         </div>
       </header>
       <div v-show="!running" class="p-4">
         <p v-if="appError" class="notice mb-2" role="alert">应用列表加载失败，仍可选择主机和容器。</p>
         <SourcePicker v-model="selected" :hosts="hosts" :apps="apps" :running="running" />
+        <div v-if="historical" class="flex gap-3 flex-wrap mt-4">
+          <label class="grow-field">开始时间<input v-model="from" type="datetime-local" step="1" aria-label="日志开始时间" /></label>
+          <label class="grow-field">结束时间<input v-model="to" type="datetime-local" step="1" aria-label="日志结束时间" /></label>
+          <p class="w-full text-sm muted">按浏览器本地时间查询，范围最长 24 小时，最多 500 行。故障窗口尚未结束时，默认截至打开页面时。</p>
+          <p v-if="!intervalValid" class="notice" role="alert">请检查起止时间，范围不能超过 24 小时。</p>
+          <p v-if="selected.length !== 1" class="notice">请选择一个日志来源。</p>
+        </div>
       </div>
     </section>
 
     <section v-if="statuses.length || hosts.some(item => item.host_key_fingerprint)" class="panel text-sm">
       <header class="panel-head">
-        <h2>{{ paused ? '已暂停显示' : running ? '实时接收' : statuses.length ? '本次日志' : '日志预览' }}</h2>
+        <h2>{{ historical ? '历史查询结果' : paused ? '已暂停显示' : running ? '实时接收' : statuses.length ? '本次日志' : '日志预览' }}</h2>
         <div class="flex flex-wrap items-center gap-2">
           <el-checkbox v-model="follow">跟随最新</el-checkbox>
           <el-button :disabled="!received && !running" @click="clear">清空</el-button>
@@ -134,7 +173,7 @@ onBeforeUnmount(() => { mounted = false; });
       <div ref="viewport" class="viewport mono" tabindex="0" role="region" aria-label="日志内容">
         <p v-if="!filtered.length" class="empty-state">
           {{ rows.length ? '没有匹配的日志，请调整筛选条件。' : paused ? '已暂停显示，恢复后查看新日志。'
-            : running ? '正在等待日志…' : statuses.length ? '当前没有保留的日志。' : '添加来源后，点击「开始接收」。' }}
+            : running ? '正在等待日志…' : statuses.length ? '当前没有保留的日志。' : historical ? '请选定来源和时间后查询。' : '添加来源后，点击「开始接收」。' }}
         </p>
         <div v-for="row in filtered" :key="row.id" v-memo="[row]" class="record" :data-level="row.level">
           <time class="muted" :datetime="row.time" :title="row.time">{{ row.clock }}</time>
@@ -145,7 +184,7 @@ onBeforeUnmount(() => { mounted = false; });
       </div>
       <footer class="flex flex-wrap justify-between gap-2 p-4 text-xs muted">
         <span>已接收 {{ received }} 行 · 显示 {{ filtered.length }} 行{{ paused ? ' · 暂停期间仍接收' : '' }}</span>
-        <span>仅保留最近 2,000 行。下载前请检查敏感信息。</span>
+        <span>{{ historical ? '单次最多 500 行。' : '仅保留最近 2,000 行。' }}下载前请检查敏感信息。</span>
       </footer>
     </section>
   </div>

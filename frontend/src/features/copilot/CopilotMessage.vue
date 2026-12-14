@@ -49,7 +49,7 @@ const failed = computed(() => props.message.tool_runs.filter((run) => !run.succe
           </div>
         </template>
         <p v-else-if="ticket.status === 'APPROVED'" :class="{ 'text-[var(--danger)]': ticket.execution_succeeded === false }">
-          {{ ticket.execution_succeeded === null ? '暂无执行结果，请刷新对话核对。' : ticket.execution_succeeded ? '执行成功' : '执行失败' }}
+          {{ ticket.execution_succeeded === null ? '暂无执行结果，请刷新对话核对。' : ticket.execution_succeeded ? '动作执行成功，服务状态见复检记录。' : '执行失败' }}
         </p>
         <pre v-if="ticket.execution_output" class="code-panel">{{ ticket.execution_output }}</pre>
       </section>

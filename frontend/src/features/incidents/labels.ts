@@ -17,6 +17,7 @@ export const roleNames: Record<string, string> = {
 };
 
 const toolNames: Record<string, string> = {
+  signal_detected: '记录异常信号', signal_superseded: '原探针已变更',
   manual_resolution: '人工确认恢复', approval_expired: '审批超时', approval_resume_error: '审批续跑异常',
   triage_decision: '分诊调度', get_recent_deployments_and_diff: '比对近期发布变更',
   generate_remediation_plan: '汇总根因与修复预案', verify_recovery: '恢复复检',

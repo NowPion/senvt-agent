@@ -26,3 +26,25 @@ export interface AutomationReview extends ReviewIndex {
   evidence_ids: number[];
   evidence: { at: string | null; text: string }[];
 }
+
+export interface DailyScope {
+  day: string;
+  timezone: string;
+}
+
+export interface DailyFacts extends DailyScope {
+  as_of: string;
+  totals: Record<string, number>;
+  gaps: string[];
+  evidence: AutomationReview['evidence'];
+}
+
+export interface DailyIndex extends DailyScope {
+  id: string;
+  created_at: string;
+}
+
+export interface DailyReport extends DailyIndex {
+  facts: DailyFacts;
+  result: Pick<AutomationReview, 'summary' | 'analysis' | 'next_steps' | 'unknowns' | 'evidence_ids'>;
+}

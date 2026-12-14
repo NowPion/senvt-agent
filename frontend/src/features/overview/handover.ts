@@ -15,8 +15,9 @@ export function handoverText(data: Overview, env: string) {
   const lines = [
     `值班交接 · ${env.toUpperCase() || '全部环境'} · ${localTime(data.updated_at)}`,
     `未恢复 ${issues.length}，待认领 ${issues.filter(item => !item.owner).length}，待审批 ${tickets.length}`,
-    '', '故障跟进',
   ];
+  if (data.failed_deliveries) lines.push(`全站有 ${data.failed_deliveries} 条通知投递失败，请在告警中心核对。`);
+  lines.push('', '故障跟进');
   if (!issues.length) lines.push('暂无未恢复故障');
   for (const item of issues) {
     const app = apps.get(item.app_id ?? '');

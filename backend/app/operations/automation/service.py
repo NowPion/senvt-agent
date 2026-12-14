@@ -1,6 +1,6 @@
 import asyncio
 from collections import defaultdict
-from datetime import timedelta
+from datetime import datetime
 import json
 import re
 from uuid import UUID
@@ -15,8 +15,8 @@ from app.agents.prompts import CHINESE_OUTPUT_RULE, UNTRUSTED_DATA_RULE
 from app.agents.tools import invoke_structured
 from app.approvals.models import ApprovalTicket
 from app.assets.models import AssetHost
-from app.db import utcnow
-from app.deployments.models import Application, DeploymentRelease
+from app.deployments.models import Application
+from app.incidents.evidence import releases, snapshot
 from app.gateway.policy import sanitize_and_wrap_tool_output
 from app.incidents.models import AgentRunTrace, Incident, IncidentDutyEvent
 from app.operations.automation.models import (
@@ -125,12 +125,23 @@ async def _incident(session: AsyncSession, key: UUID) -> tuple[str, str, list[Ev
     tickets = await session.execute(select(ApprovalTicket.created_at, ApprovalTicket.action_type, ApprovalTicket.status)
                                     .where(ApprovalTicket.incident_id == key).order_by(ApprovalTicket.created_at.desc()).limit(10))
     events.extend(Evidence(at=t, text=f'申请 · {action} · 当前审批状态 {state.value}') for t, action, state in tickets)
-    if incident.app_id:
-        releases = await session.execute(select(DeploymentRelease.created_at, DeploymentRelease.version, DeploymentRelease.status)
-            .where(DeploymentRelease.app_id == incident.app_id,
-                   DeploymentRelease.created_at.between(incident.created_at - timedelta(hours=2), incident.resolved_at or utcnow()))
-            .order_by(DeploymentRelease.created_at.desc()).limit(10))
-        events.extend(Evidence(at=t, text=f'关联应用发布 v{v} · {status.value}') for t, v, status in releases)
+    opening = await snapshot(session, incident.id)
+    if opening:
+        if opening['version'] is not None:
+            version = f"v{opening['version']}" if opening['version'] else '未发布'
+            events.append(Evidence(at=incident.created_at, text=f'故障现场 · 应用版本 {version}'))
+        if probe := opening['probe']:
+            verdict = {True: '通过', False: '失败', None: '未验证'}[probe['healthy']]
+            events.append(Evidence(at=datetime.fromisoformat(probe['at']), text=f"现场探针 · {verdict} · {probe['detail']}"))
+        if point := opening['host']:
+            samples = [f'{name} {point[field]:g}%' for field, name in
+                       [('cpu_pct', 'CPU'), ('memory_pct', '内存'), ('disk_pct', '根盘')] if point[field] is not None]
+            events.append(Evidence(at=datetime.fromisoformat(point['at']),
+                                   text='现场采样 · ' + (point['error'] or ' · '.join(samples) or '指标缺失')))
+    related = await releases(session, incident, opening=False)
+    for release in related:
+        events.append(Evidence(at=datetime.fromisoformat(release['created_at']),
+                               text=f"关联应用发布 v{release['version']} · {release['status']}"))
     if incident.resolved_at:
         events.append(Evidence(at=incident.resolved_at, text='事件关闭'))
     events.sort(key=lambda e: e.at)
@@ -151,6 +162,14 @@ async def _inspection(session: AsyncSession, key: UUID) -> tuple[str, str, list[
     return f'巡检 #{str(key)[-6:]} · {report.completed}/{report.total} 项', report.status, entries
 
 
+def validated_analysis(answer: Analysis, evidence_count: int) -> dict:
+    if any(key < 1 or key > evidence_count for key in answer.evidence_ids):
+        raise HTTPException(502, '模型引用了不存在的记录，分析未保存，请重新生成')
+    return dict(evidence_ids=list(dict.fromkeys(answer.evidence_ids)), summary=clean(answer.summary, 360),
+                analysis=clean(answer.analysis, 4000), next_steps=[clean(line) for line in answer.next_steps],
+                unknowns=[clean(line) for line in answer.unknowns])
+
+
 async def generate_review(services: AppContainer, body: ReviewRequest) -> Review:
     async with services.session_factory() as session:
         collect = _incident if body.kind == 'incident' else _inspection
@@ -159,13 +178,9 @@ async def generate_review(services: AppContainer, body: ReviewRequest) -> Review
         {'id': i, **entry.model_dump(mode='json')} for i, entry in enumerate(evidence, 1)
     ]}
     answer = await _ask(services, Analysis, _REVIEW, body.focus, facts)
-    if any(key < 1 or key > len(evidence) for key in answer.evidence_ids):
-        raise HTTPException(502, '模型引用了不存在的记录，复盘未保存，请重新生成')
     review = Review(kind=body.kind, source_id=body.source_id, title=title, state=state,
                     evidence=[item.model_dump(mode='json') for item in evidence],
-                    evidence_ids=list(dict.fromkeys(answer.evidence_ids)), summary=clean(answer.summary, 360),
-                    analysis=clean(answer.analysis, 4000), next_steps=[clean(line) for line in answer.next_steps],
-                    unknowns=[clean(line) for line in answer.unknowns])
+                    **validated_analysis(answer, len(evidence)))
     async with services.session_factory() as session:
         session.add(review)
         await session.commit()

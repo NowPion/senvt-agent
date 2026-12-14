@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef } from 'vue';
+import { computed, onMounted, ref, shallowRef, watch } from 'vue';
 import { api } from '../../app/api';
 import type { InspectionRequest } from '../inspections/types';
+import type { DatabaseProfile } from '../databases/api';
 import type { Schedule, ScheduleInput, ScheduleRule } from './api';
 import { weekdays } from './rules';
 
@@ -29,6 +30,10 @@ const minutes = ref(rule?.frequency === 'interval' ? rule.minutes : 30);
 const timezone = ref(rule?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'Asia/Shanghai');
 const zones = [...new Set([timezone.value, 'Asia/Shanghai', 'UTC', ...(Intl.supportedValuesOf?.('timeZone') ?? [])])];
 const retention = ref(original?.retention ?? 7);
+const backupDatabaseId = ref(original?.backup?.database_id ?? '');
+const replicaDirectory = ref(original?.backup?.replica_directory ?? '');
+const databases = shallowRef<DatabaseProfile[]>([]);
+const databaseLoadError = ref('');
 const thresholds = ref(source ? { ...source.thresholds } : { disk_pct: 85, memory_pct: 90, load_per_core: 1.5 });
 const hostIds = ref([...(source?.host_ids ?? [])]);
 const appIds = ref([...(source?.app_ids ?? [])]);
@@ -54,6 +59,15 @@ const groups = computed(() => {
     return { label, items: [...removed, ...visible] };
   });
 });
+
+async function loadDatabases() {
+  databaseLoadError.value = '';
+  try {
+    databases.value = (await api.listDatabases()).filter((profile) => profile.engine === 'postgresql');
+  } catch {
+    databaseLoadError.value = '数据库连接列表读取失败，请重试。';
+  }
+}
 
 async function load() {
   loading.value = true;
@@ -90,12 +104,22 @@ function save() {
       host_ids: hostIds.value, app_ids: appIds.value, thresholds: thresholds.value,
     } : null,
     retention: kind.value === 'backup' ? retention.value : null,
+    backup: kind.value === 'backup' ? {
+      database_id: backupDatabaseId.value || null,
+      replica_directory: replicaDirectory.value.trim() || null,
+    } : null,
   });
 }
+
+watch(kind, (value) => {
+  if (value === 'inspection') void load();
+  else void loadDatabases();
+});
 
 onMounted(() => {
   title.value?.focus();
   if (kind.value === 'inspection') void load();
+  else void loadDatabases();
 });
 </script>
 
@@ -167,12 +191,28 @@ onMounted(() => {
           </div>
         </template>
         <template v-else>
-          <label class="field section-line">保留最近几份（1–90）
+          <label class="field section-line">备份目标
+            <select v-model="backupDatabaseId" aria-label="备份目标">
+              <option value="">控制台数据库（兼容既有任务）</option>
+              <option v-if="backupDatabaseId && !databases.some((profile) => profile.id === backupDatabaseId)"
+                      :value="backupDatabaseId">{{ initial?.backup?.database_name || '已删除的数据库连接' }} · 需重新选择</option>
+              <option v-for="profile in databases" :key="profile.id" :value="profile.id">
+                {{ profile.name }} · {{ profile.database }} · {{ profile.host }}:{{ profile.port }}
+              </option>
+            </select>
+          </label>
+          <p v-if="databaseLoadError" role="alert" class="text-[var(--warning)]">{{ databaseLoadError }} <el-button link type="primary" @click="loadDatabases">重试</el-button></p>
+          <label class="field">异地副本目录（可选）
+            <input v-model="replicaDirectory" type="text" aria-label="异地副本目录" maxlength="4096"
+                   placeholder="后端可访问的已挂载本机目录" autocomplete="off" />
+          </label>
+          <label class="field">保留最近几份（1–90）
             <input v-model.number="retention" type="number" aria-label="保留份数" min="1" max="90" required />
           </label>
           <div class="hint space-y-1">
-            <p>仅备份本控制台的 PostgreSQL 数据库。优先使用本机 pg_dump，缺少时通过 Docker 运行 postgres:16-alpine。</p>
-            <p>文件写入后端用户的 <span class="mono">~/.senvt-agent/backups/</span>。每次成功后只清理同一数据库、同一任务超出份数的旧备份。</p>
+            <p>可选择已登记的 PostgreSQL 连接；不选时沿用控制台数据库。凭据只从受管连接读取，不写入任务。</p>
+            <p>先校验归档，再用无网络、无端口、无卷挂载的临时 PostgreSQL 容器还原，并读取恢复库中的表数据。验证通过后才轮换最后有效备份。</p>
+            <p>文件保存在后端用户的 <span class="mono">~/.senvt-agent/backups/</span>。异地目录可在此设置，也可由后端环境变量 <span class="mono">SENVT_BACKUP_REPLICA_DIR</span> 提供默认值；复制后会校验 SHA-256。</p>
             <p>备份文件未额外加密，请妥善保管，并单独保存控制台的主加密密钥。</p>
           </div>
         </template>

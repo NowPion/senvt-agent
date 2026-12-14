@@ -11,9 +11,11 @@ from sqlalchemy import select
 from app.api.monitor import wait_for_sample
 from app.assets.models import AssetHost
 from app.db import utcnow
+from app.incidents.models import Incident, IncidentState
+from app.incidents.signals import resolve_signal
 from app.main import create_app
 from app.operations.monitor import collector, service
-from app.operations.monitor.models import MonitorPoint, MonitorTarget
+from app.operations.monitor.models import MonitorAlertState, MonitorPoint, MonitorTarget
 
 BASE = '/api/v1/monitor'
 
@@ -228,3 +230,145 @@ async def test_cancel_releases_lease_and_crash_recovery_avoids_duplicate_ticks(
     assert sorted(await asyncio.gather(service.collect_due(services), service.collect_due(services))) == [False, True]
     assert '超时' in (await client.get(url)).json()['latest']['error']
     assert not await service.collect_due(services)
+
+
+async def test_global_overview_includes_unconfigured_hosts_and_latest_status(client, pinned, db_session):
+    db_session.add(MonitorTarget(host_id=pinned.id, next_due=utcnow() + timedelta(minutes=1)))
+    await db_session.flush()
+    db_session.add(MonitorPoint(host_id=pinned.id, sampled_at=utcnow(), cpu_pct=91, memory_pct=None,
+                                disk_pct=95, load_per_core=None, rx_bps=None, tx_bps=None, error=None))
+    await db_session.commit()
+
+    response = await client.get(f'{BASE}/overview')
+
+    assert response.status_code == 200
+    hosts = response.json()['hosts']
+    row = next(host for host in hosts if host['id'] == str(pinned.id))
+    assert row['status'] == 'risk'
+    assert 80 < row['risk_score'] < 100
+    assert '缺少内存、每核负载指标' in row['reason']
+    assert row['latest']['cpu_pct'] == 91
+    assert row['latest']['memory_pct'] is None
+    assert row['enabled'] is True
+
+
+async def test_global_overview_marks_expired_sampling_stale_and_disabled_sampling_paused(client, pinned, db_session):
+    now = utcnow()
+    target = MonitorTarget(host_id=pinned.id, next_due=now + timedelta(minutes=1))
+    db_session.add(target)
+    await db_session.flush()
+    db_session.add(MonitorPoint(host_id=pinned.id, sampled_at=now - timedelta(minutes=5), cpu_pct=20,
+                                memory_pct=30, disk_pct=40, load_per_core=0.1,
+                                rx_bps=None, tx_bps=None, error=None))
+    await db_session.commit()
+
+    row = next(host for host in (await client.get(f'{BASE}/overview')).json()['hosts']
+               if host['id'] == str(pinned.id))
+    assert row['status'] == 'stale'
+
+    target.next_due = None
+    await db_session.commit()
+    row = next(host for host in (await client.get(f'{BASE}/overview')).json()['hosts']
+               if host['id'] == str(pinned.id))
+    assert row['status'] == 'paused'
+
+
+async def test_monitor_settings_are_validated_and_persisted(client):
+    defaults = (await client.get(f'{BASE}/settings')).json()
+    assert defaults['cpu_pct'] > 0 and defaults['failure_count'] >= 2
+
+    invalid = await client.put(f'{BASE}/settings', json={'cpu_pct': 101})
+    assert invalid.status_code == 422
+    assert (await client.put(f'{BASE}/settings', json={**defaults, 'load_per_core': 0})).status_code == 422
+    assert (await client.put(f'{BASE}/settings', json={**defaults, 'cpu_pct': 101})).status_code == 422
+    updated = await client.put(f'{BASE}/settings', json={
+        'cpu_pct': 80, 'memory_pct': 85, 'disk_pct': 90, 'load_per_core': 2.5, 'failure_count': 4,
+    })
+    assert updated.status_code == 200
+    assert updated.json()['failure_count'] == 4
+    assert (await client.get(f'{BASE}/settings')).json()['load_per_core'] == 2.5
+
+
+async def test_failure_alert_creates_incident_after_consecutive_failures_then_recovers(
+    pinned, db_session,
+):
+    now = utcnow()
+    db_session.add(MonitorTarget(host_id=pinned.id, next_due=now + timedelta(minutes=1)))
+    await db_session.flush()
+
+    async def observe(index, *, error=None, manual=False):
+        point = MonitorPoint(host_id=pinned.id, sampled_at=now + timedelta(seconds=index),
+                             cpu_pct=None, memory_pct=None, disk_pct=None, load_per_core=None,
+                             rx_bps=None, tx_bps=None, error=error)
+        db_session.add(point)
+        await db_session.flush()
+        await service._signal(db_session, point, pinned, manual=manual)
+        await db_session.flush()
+
+    key = f'{pinned.id}:availability'
+    for index in range(2):
+        await observe(index, error='连接失败')
+        assert await db_session.scalar(select(Incident.id).where(Incident.source == 'monitor',
+                                                      Incident.dedup_key == key)) is None
+    await observe(2, error='连接失败')
+    incident = await db_session.scalar(select(Incident).where(Incident.source == 'monitor',
+                                                            Incident.dedup_key == key))
+    assert incident is not None and incident.state == IncidentState.ESCALATED
+    alert_state = await db_session.get(MonitorAlertState, (pinned.id, 'availability'))
+    assert alert_state.active and alert_state.above_count == 3
+
+    await observe(3, manual=True)
+    await db_session.refresh(incident)
+    assert incident.state == IncidentState.ESCALATED and incident.alert_count == 1
+    await resolve_signal(db_session, incident, '值班人手动关闭')
+    await observe(4, error='连接失败')
+    renewed = await db_session.scalar(select(Incident).where(Incident.source == 'monitor',
+                                                           Incident.dedup_key == key,
+                                                           Incident.state != IncidentState.RESOLVED))
+    assert renewed is not None and renewed.id != incident.id
+    await observe(5)
+    await db_session.refresh(renewed)
+    assert renewed.state == IncidentState.ESCALATED
+    await observe(6)
+    await db_session.refresh(renewed)
+    assert renewed.state == IncidentState.RESOLVED
+    assert not alert_state.active
+
+
+async def test_missing_metric_preserves_threshold_streak_and_manual_sample_does_not_resolve(
+    pinned, db_session,
+):
+    now = utcnow()
+    db_session.add(MonitorTarget(host_id=pinned.id, next_due=now + timedelta(minutes=1)))
+    await db_session.flush()
+
+    async def observe(index, cpu, *, manual=False):
+        point = MonitorPoint(host_id=pinned.id, sampled_at=now + timedelta(seconds=index), cpu_pct=cpu,
+                             memory_pct=None, disk_pct=None, load_per_core=None,
+                             rx_bps=None, tx_bps=None, error=None)
+        db_session.add(point)
+        await db_session.flush()
+        await service._signal(db_session, point, pinned, manual=manual)
+        await db_session.flush()
+
+    key = f'{pinned.id}:cpu_pct'
+    await observe(0, 95)
+    state = await db_session.get(MonitorAlertState, (pinned.id, 'cpu_pct'))
+    assert state.above_count == 1 and not state.active
+    await observe(1, None)
+    assert state.above_count == 1 and not state.active
+    assert await db_session.scalar(select(Incident.id).where(Incident.source == 'monitor',
+                                                  Incident.dedup_key == key)) is None
+    await observe(2, 96)
+    incident = await db_session.scalar(select(Incident).where(Incident.source == 'monitor',
+                                                            Incident.dedup_key == key))
+    assert incident is not None and incident.state == IncidentState.ESCALATED
+
+    await observe(3, 0, manual=True)
+    await db_session.refresh(incident)
+    assert incident.state == IncidentState.ESCALATED
+    await observe(4, 10)
+    await observe(5, 10)
+    await db_session.refresh(incident)
+    assert incident.state == IncidentState.RESOLVED
+    assert 'CPU' in incident.title

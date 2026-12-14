@@ -31,7 +31,7 @@ async function dashboard(id: string) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/hosts', component: HostDashboardPage },
-      ...['/terminal', '/logs', '/monitor'].map(path => ({ path, component: {} }))],
+      ...['/terminal', '/logs', '/monitor', '/projects'].map(path => ({ path, component: {} }))],
   });
   await router.push({ path: '/hosts', query: { hostId: id } });
   vi.spyOn(api, 'listHosts').mockResolvedValue(hosts);
@@ -61,7 +61,7 @@ describe('主机切换与资产可用性', () => {
       await flushPromises();
       expect(page.text()).toContain('node-alpha');
       expect(page.text()).not.toContain('node-beta');
-      for (const path of ['/terminal', '/logs', '/monitor']) {
+      for (const path of ['/terminal', '/logs', '/monitor', '/projects']) {
         expect(page.find(`a[href="${path}?hostId=alpha"]`).exists()).toBe(true);
         expect(page.find(`a[href="${path}?hostId=beta"]`).exists()).toBe(false);
       }
@@ -97,6 +97,22 @@ describe('主机切换与资产可用性', () => {
     } finally {
       page.unmount();
     }
+  });
+
+  it('opens the notification category directly from a channel setup link', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/assets', component: AssetsPage }] });
+    await router.push('/assets?tab=webhooks');
+    vi.spyOn(api, 'listAlertWebhooks').mockResolvedValue([{
+      id: 'a', name: '值班通道', provider: 'generic', url: 'https://example.invalid/notify?key=private',
+      enabled: true, created_at: '2026-12-11T20:00:00Z',
+    }]);
+    const page = mount(AssetsPage, { global: { plugins: [ElementPlus, router] } });
+    try {
+      await flushPromises();
+      expect(page.text()).toContain('值班通道');
+      expect(page.text()).not.toContain('key=private');
+      expect(page.get('button[aria-pressed="true"]').text()).toContain('告警通知');
+    } finally { page.unmount(); }
   });
 
   it('keeps registry access available when hosts cannot be listed, even without a router', async () => {

@@ -14,6 +14,7 @@ const tickets = ref<TicketSummaryRead[]>([]);
 const logs = ref<AuditLogRead[]>([]);
 const loading = ref(false);
 const issue = ref('');
+const withdrawn = ref('');
 const busy = ref('');
 const now = ref(Date.now());
 const timer = window.setInterval(() => { now.value = Date.now(); }, 1000);
@@ -23,8 +24,17 @@ const pending = ref<{ ticket: TicketSummaryRead; action: 'approve' | 'reject' | 
 const guidance = ref('');
 const decisionLabels = { approve: '批准并执行', reject: '驳回并说明原因', escalate: '转人工接管' };
 const expired = computed(() => !!pending.value && Date.parse(pending.value.ticket.expires_at) <= now.value);
+function checkPending() {
+  if (!document.hidden && !loading.value && !auditLoading.value && !busy.value && (pending.value || status.value === 'PENDING' || status.value === 'ALL')) {
+    void refresh(true);
+  }
+}
+const queueTimer = window.setInterval(checkPending, 15000);
+document.addEventListener('visibilitychange', checkPending);
 onUnmounted(() => {
   window.clearInterval(timer);
+  window.clearInterval(queueTimer);
+  document.removeEventListener('visibilitychange', checkPending);
   pending.value = undefined;
   ++currentRequest;
 });
@@ -36,14 +46,27 @@ const filtered = computed(() => {
     .some(value => value?.toLowerCase().includes(query)));
 });
 let currentRequest = 0;
-async function refresh() {
+async function refresh(queueOnly = false) {
   const seq = ++currentRequest;
-  loading.value = auditLoading.value = true;
-  issue.value = auditIssue.value = '';
+  loading.value = true;
+  if (!queueOnly) withdrawn.value = '';
   const loadTickets = api.listApprovals(status.value === 'ALL' ? undefined : status.value)
-    .then(items => { if (seq === currentRequest) tickets.value = items; })
+    .then(items => {
+      if (seq !== currentRequest) return;
+      issue.value = '';
+      tickets.value = items;
+      const ticket = pending.value?.ticket;
+      if (ticket && !items.some(item => item.id === ticket.id && item.status === 'PENDING' && item.source === 'incident')) {
+        withdrawn.value = `「${ticket.incident_title || ticket.target}」已不再待审批，请核对故障状态。`;
+        pending.value = undefined;
+        guidance.value = '';
+      }
+    })
     .catch(error => { if (seq === currentRequest) issue.value = error instanceof Error ? error.message : '无法获取审批数据'; })
     .finally(() => { if (seq === currentRequest) loading.value = false; });
+  if (queueOnly) return loadTickets;
+  auditLoading.value = true;
+  auditIssue.value = '';
   const loadLogs = api.listAuditLogs()
     .then(entries => { if (seq === currentRequest) logs.value = entries; })
     .catch(error => { if (seq === currentRequest) auditIssue.value = error instanceof Error ? error.message : '无法获取审计数据'; })
@@ -53,7 +76,7 @@ async function refresh() {
 watch(status, () => { tickets.value = []; void refresh(); }, { immediate: true });
 
 async function submit() {
-  if (busy.value || !pending.value) return;
+  if (busy.value || !pending.value || loading.value || issue.value) return;
   const { ticket, action } = pending.value;
   now.value = Date.now();
   if (expired.value || (action === 'reject' && !guidance.value.trim())) return;
@@ -62,7 +85,7 @@ async function submit() {
     if (action === 'approve') {
       const reply = await api.approveTicket(ticket.id);
       if (reply.incident_state === 'Escalated') ElMessage.warning('已批准，处置未确认恢复，已转人工');
-      else if (reply.incident_state === 'Resolved') ElMessage.success('变更已执行，复检通过');
+      else if (reply.incident_state === 'Resolved') ElMessage.success('故障已恢复，请在详情核对执行记录和恢复依据');
       else ElMessage.info('已批准，请在故障详情查看执行和复检结果');
     } else if (action === 'reject') {
       const reply = await api.rejectTicket(ticket.id, guidance.value.trim());
@@ -86,9 +109,10 @@ async function submit() {
 <template>
   <header class="page-head">
     <div><h1>审批与审计</h1><p>核对环境、操作内容和版本基线。对话建议请回到原会话处理。</p></div>
-    <el-button :loading="loading" @click="refresh">刷新</el-button>
+    <el-button :loading="loading" @click="refresh()">刷新</el-button>
   </header>
   <el-alert v-if="issue" :title="issue" type="error" :closable="false" />
+  <p v-if="withdrawn" role="status" class="mb-3 text-[var(--warning)]">{{ withdrawn }}</p>
   <section class="panel mb-5">
     <div class="panel-head">
       <h2>变更审批</h2>
@@ -135,10 +159,11 @@ async function submit() {
       <p v-if="pending.ticket.rollback_hint">回退建议　{{ pending.ticket.rollback_hint }}</p>
       <el-input v-if="pending.action === 'reject'" v-model="guidance" type="textarea" aria-label="驳回意见" placeholder="填写修改建议" />
       <p v-if="expired" role="alert" class="text-[var(--danger)]">审批已过期，无法提交</p>
+      <p v-else-if="issue" role="alert" class="text-[var(--danger)]">工单状态同步失败，请刷新后重试。</p>
     </div>
     <template #footer>
       <el-button :disabled="!!busy" @click="pending = undefined; guidance = ''">取消</el-button>
-      <el-button data-testid="submit-decision" type="primary" :loading="!!busy" :disabled="expired || (pending.action === 'reject' && !guidance.trim())" @click="submit">{{ decisionLabels[pending.action] }}</el-button>
+      <el-button data-testid="submit-decision" type="primary" :loading="!!busy" :disabled="expired || loading || !!issue || (pending.action === 'reject' && !guidance.trim())" @click="submit">{{ decisionLabels[pending.action] }}</el-button>
     </template>
   </el-dialog>
 </template>

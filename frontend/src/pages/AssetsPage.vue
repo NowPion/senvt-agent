@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { inject, ref, watch } from 'vue';
+import { routerKey } from 'vue-router';
 import { categories, useAssets } from '../features/assets/useAssets';
 import type { AssetKind } from '../features/assets/useAssets';
 import AssetInventory from '../features/assets/AssetInventory.vue';
@@ -7,7 +8,15 @@ import HostForm from '../features/assets/HostForm.vue';
 import ServiceAssetForm from '../features/assets/ServiceAssetForm.vue';
 
 const { assets, load } = useAssets();
+const router = inject(routerKey, null);
 const active = ref<AssetKind>('hosts');
+watch(() => router?.currentRoute.value.query.tab, (tab) => {
+  active.value = categories.find(item => item.id === tab)?.id ?? 'hosts';
+}, { immediate: true });
+function selectCategory(kind: AssetKind) {
+  active.value = kind;
+  if (router) void router.replace({ query: { ...router.currentRoute.value.query, tab: kind } });
+}
 const webhookEndpoint = `${window.location.origin}/api/v1/webhooks/alertmanager`;
 watch(active, (kind) => load(kind), { immediate: true });
 </script>
@@ -22,7 +31,7 @@ watch(active, (kind) => load(kind), { immediate: true });
     </header>
     <div class="segmented categories" role="group" aria-label="资产类型">
       <button v-for="item in categories" :key="item.id" class="segmented-btn" type="button" :aria-pressed="active === item.id"
-        :class="{ 'is-active': active === item.id }" @click="active = item.id">{{ item.label }}</button>
+        :class="{ 'is-active': active === item.id }" @click="selectCategory(item.id)">{{ item.label }}</button>
     </div>
     <div class="asset-workspace">
       <AssetInventory :key="active" :kind="active" :collection="assets[active]" @refresh="load(active)" />

@@ -127,14 +127,17 @@ class HeuristicBackend:
             reason = '值班人员已驳回回滚建议，未自动重复提交。'
         elif not app_id or not active:
             reason = '未找到关联应用的生效版本，无法确认变更范围。'
+        elif not (state.get('healthcheck_url') or '').strip():
+            reason = '应用未配置当前健康检查，不能自动回滚。'
         elif not firing:
             reason = '没有关联的触发中告警，不能仅凭近期发布判断是否需要回滚。'
         elif not releases or releases[0]['version'] != active or releases[0]['status'] != ReleaseStatus.SUCCEEDED:
             reason = '最近两小时没有与生效版本一致的最新成功发布，请核实发布结果。'
         else:
-            target = next((r['version'] for r in releases if r['version'] < active and r['status'] == ReleaseStatus.SUCCEEDED), None)
+            target = next((r['version'] for r in releases if r['version'] < active and r['status'] == ReleaseStatus.SUCCEEDED
+                           and r.get('health') and r['health'].get('healthy')), None)
             if target is not None:
-                evidence.append(f'最近两小时内 v{active} 和此前的 v{target} 均发布成功，发布结果不代表服务健康。')
+                evidence.append(f'当前 v{active} 已发布，回滚目标 v{target} 有健康验证记录。')
                 return RemediationProposal(
                     rca=RCAReport(
                         summary=f'当前版本 v{active} 存在关联告警，建议核实变更影响后审批是否回滚至 v{target}。',
@@ -151,7 +154,7 @@ class HeuristicBackend:
                         rollback_hint=f'如需撤销回滚，请先复核配置和数据兼容性，再重新发布 v{active}。',
                     ),
                 )
-            reason = '最近两小时没有更早的成功发布可供回滚。'
+            reason = '最近两小时没有更早且通过健康验证的版本可供回滚。'
 
         return RemediationProposal(
             rca=RCAReport(

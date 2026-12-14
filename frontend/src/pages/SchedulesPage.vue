@@ -27,6 +27,12 @@ const filter = ref('');
 const runs = computed(() => (page.value?.runs ?? []).filter((run) => !filter.value || run.schedule_id === filter.value));
 const active = computed(() => new Map(page.value?.runs.filter((run) => ['running', 'queued'].includes(run.status))
   .map((run) => [run.schedule_id, run.status] as const)));
+function hasSeriousProblem(run: ScheduleRun): boolean {
+  return run.status === 'failed' || run.status === 'interrupted' ||
+    (run.kind === 'backup' && run.status === 'completed' &&
+      (run.verified !== true || run.replica_verified === false));
+}
+
 const statuses: Record<ScheduleRun['status'], string> = {
   queued: '排队中', running: '执行中', completed: '已完成', failed: '失败', skipped: '已跳过', interrupted: '中断',
 };
@@ -193,7 +199,7 @@ onUnmounted(() => {
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div>
               <h3 class="font-semibold text-base">{{ task.name }}</h3>
-              <p class="muted mt-1">{{ task.inspection ? `巡检 ${task.inspection.host_ids.length} 台主机、${task.inspection.app_ids.length} 个应用` : `控制台数据库备份，保留 ${task.retention} 份` }}</p>
+              <p class="muted mt-1">{{ task.inspection ? `巡检 ${task.inspection.host_ids.length} 台主机、${task.inspection.app_ids.length} 个应用` : `${task.backup?.database_name ? `${task.backup.database_name} · ${task.backup.database}` : '控制台数据库'}备份，保留 ${task.retention} 份${task.backup?.replica_directory ? '，配置了异地副本' : ''}` }}</p>
             </div>
             <el-tag :type="active.has(task.id) ? 'primary' : task.enabled ? 'success' : 'info'">
               {{ active.has(task.id) ? statuses[active.get(task.id)!] : task.enabled ? '已启用' : '已暂停' }}
@@ -229,10 +235,18 @@ onUnmounted(() => {
             <li v-for="run in runs" :key="run.id" class="entry space-y-1">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <strong>{{ run.name }}</strong>
-                <span class="state" :data-status="run.status">{{ statuses[run.status] }}</span>
+                <span class="state" :data-status="run.status">任务执行{{ statuses[run.status] }}</span>
+                <el-tag v-if="hasSeriousProblem(run)" type="danger">存在严重问题</el-tag>
               </div>
               <p class="muted text-[13px]">{{ run.trigger === 'timer' ? '定时' : '手动' }} · {{ run.finished_at ? '结束' : run.started_at ? '开始' : '排队' }}于 {{ inZone(run.finished_at || run.started_at || run.created_at, run.timezone) }} {{ run.timezone }}</p>
               <p>{{ run.message }}</p>
+              <p v-if="run.kind === 'backup' && run.status === 'completed'" class="text-sm"
+                 :class="hasSeriousProblem(run) ? 'text-[var(--danger)]' : 'text-[var(--success)]'">
+                文件{{ run.generated === null ? '状态未知' : run.generated ? '已生成' : '未生成' }} ·
+                隔离还原{{ run.verified === null ? '未核验' : run.verified ? '通过' : '未通过' }} ·
+                异地副本{{ run.replica_verified === null ? '未配置或旧记录' : run.replica_verified ? '已校验' : '未校验或失败' }}
+              </p>
+              <p v-if="run.kind === 'backup' && run.verification_details && run.verification_details !== run.message" class="muted text-sm">{{ run.verification_details }}</p>
               <p v-if="run.backup_path" class="mono text-[13px] select-all">{{ run.backup_path }}</p>
               <router-link v-if="run.report_id" :to="{ path: '/inspections', query: { runId: run.report_id } }">查看巡检报告</router-link>
               <p v-else-if="run.kind === 'inspection' && run.status === 'completed'" class="muted">报告已过期</p>
@@ -240,10 +254,10 @@ onUnmounted(() => {
           </ol>
         </section>
         <details class="panel restore">
-          <summary class="font-semibold">如何恢复本机备份？</summary>
+          <summary class="font-semibold">如何恢复 PostgreSQL 备份？</summary>
           <p>在后端所在电脑上按执行记录查找 .dump 文件。历史路径可能已因保留策略失效。</p>
           <p>先准备空的 PostgreSQL 数据库，用 pg_restore 选择该文件和空库作为目标，或在 pgAdmin 中选择「恢复」并指定自定义格式。</p>
-          <p>核对数据和已启用的定时任务后再切换控制台连接，并使用原主加密密钥。避免覆盖正在使用的数据库。</p>
+          <p>核对数据后再切换业务连接。恢复控制台时，请使用原主加密密钥并检查启用的定时任务。避免覆盖正在使用的数据库。</p>
         </details>
       </div>
     </div>

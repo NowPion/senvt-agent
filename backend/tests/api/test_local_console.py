@@ -32,7 +32,8 @@ async def test_personal_tools_accept_only_same_origin_local_console(console, cli
 
 async def test_foreign_browser_cannot_invoke_host_or_personal_actions(console):
     async with AsyncClient(transport=ASGITransport(app=console), base_url='http://localhost:5173') as client:
-        for path in ('terminal', 'schedules', 'logs', 'monitor', 'databases', 'automation', 'hosts', 'inspections'):
+        for path in ('terminal', 'schedules', 'logs', 'monitor', 'databases', 'automation', 'hosts', 'inspections',
+                     'alerts', 'system', 'projects'):
             reply = await client.post(f'/api/v1/{path}', headers={'origin': 'http://other.test'}, json={})
             assert reply.status_code == 403
         assert (await client.get('/healthz')).json() == {'status': 'ok'}

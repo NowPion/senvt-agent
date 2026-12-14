@@ -13,6 +13,6 @@ export DATABASE_URL="postgresql+asyncpg://postgres:${POSTGRES_PASSWORD}@${addres
 export MASTER_ENCRYPTION_KEY_B64="$(openssl rand -base64 32)"
 export APPROVAL_SIGNING_KEY="$(openssl rand -hex 32)"
 export WEBHOOK_TOKEN="$(openssl rand -hex 24)"
-export REDIS_URL=redis://127.0.0.1:6379/15 LLM_API_KEY=''
+export REDIS_URL=redis://127.0.0.1:6379/15 LLM_API_KEY='' EXTERNAL_WORKER=false SENVT_BACKUP_REPLICA_DIR=''
 cd backend
 uv run --frozen pytest -q "$@"

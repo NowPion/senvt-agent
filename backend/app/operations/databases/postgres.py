@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import ssl
 from time import monotonic
 
@@ -6,9 +7,9 @@ import asyncpg
 from .models import CatalogItem, DatabaseConnection, Probe, Session, SlowQuery, Snapshot, label, sql_operation, version
 
 
-async def inspect(profile: DatabaseConnection, password: str, *, full: bool) -> Probe:
+@asynccontextmanager
+async def connect(profile: DatabaseConnection, password: str):
     context = ssl.create_default_context() if profile.tls else False
-    start = monotonic()
     connection = await asyncpg.connect(
         host=profile.host, port=profile.port, user=profile.username, password=password,
         database=profile.database, ssl=context, timeout=4, command_timeout=4,
@@ -16,6 +17,14 @@ async def inspect(profile: DatabaseConnection, password: str, *, full: bool) -> 
                          'search_path': 'pg_catalog', 'statement_timeout': '3000'},
     )
     try:
+        yield connection
+    finally:
+        await connection.close(timeout=1)
+
+
+async def inspect(profile: DatabaseConnection, password: str, *, full: bool) -> Probe:
+    start = monotonic()
+    async with connect(profile, password) as connection:
         server = await connection.fetchval('SHOW server_version')
         latency = round((monotonic() - start) * 1000, 2)
         if not full:
@@ -23,8 +32,6 @@ async def inspect(profile: DatabaseConnection, password: str, *, full: bool) -> 
         report = Snapshot(latency_ms=latency, version=version(server))
         await collect(connection, report)
         return report
-    finally:
-        await connection.close(timeout=1)
 
 
 async def collect(connection: asyncpg.Connection, report: Snapshot):

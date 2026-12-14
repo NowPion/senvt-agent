@@ -19,6 +19,7 @@ export default defineConfig({
         changeOrigin: false,
       },
       '/metrics': { target: apiOrigin, changeOrigin: true },
+      '/readyz': { target: apiOrigin, changeOrigin: true },
       '/healthz': {
         target: apiOrigin,
         changeOrigin: true,

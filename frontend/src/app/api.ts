@@ -1,3 +1,6 @@
+import { alertsApi } from '../features/alerts/api';
+import { systemApi } from '../features/system/api';
+import { projectsApi } from '../features/projects/api';
 import { assetsApi } from '../features/assets/api';
 import { applicationsApi } from '../features/applications/api';
 import { deploymentsApi } from '../features/deployments/api';
@@ -14,6 +17,9 @@ import { monitorApi } from '../features/monitor/api';
 import { schedulesApi } from '../features/schedules/api';
 
 export const api = {
+  ...alertsApi,
+  ...systemApi,
+  ...projectsApi,
   ...assetsApi,
   ...applicationsApi,
   ...deploymentsApi,

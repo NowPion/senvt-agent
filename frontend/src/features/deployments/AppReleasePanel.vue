@@ -26,6 +26,8 @@ const configuring = ref(false);
 const drawerOpen = ref(false);
 const action = shallowRef<ReleaseRead | 'delete'>();
 const confirmation = ref('');
+const confirmUnverified = ref(false);
+const targetUnverified = computed(() => action.value && action.value !== 'delete' && action.value.health?.healthy == null);
 const operationError = ref('');
 const busy = ref(false);
 const canChange = computed(() => !busy.value && !probing.value && !configuring.value && !loading.value && !historyError.value);
@@ -65,7 +67,7 @@ async function probeNow() {
     const result = await api.probeAppNow(props.app.id);
     if (disposed || result.app_id !== props.app.id) return;
     probe.value = result;
-    if (result.healthy !== null) probeRevision.value++;
+    probeRevision.value++;
   } catch (reason) {
     probeError.value = reason instanceof Error ? reason.message : '巡检请求失败';
   } finally {
@@ -103,6 +105,7 @@ async function confirmAction() {
   const pending = action.value;
   if (!pending || busy.value) return;
   if (pending === 'delete' && confirmation.value !== props.app.slug) return;
+  if (pending !== 'delete' && (pending.health?.healthy === false || (targetUnverified.value && !confirmUnverified.value))) return;
   setBusy(true);
   operationError.value = '';
   try {
@@ -112,7 +115,7 @@ async function confirmAction() {
       ElMessage.success(`已删除应用 ${props.app.name}`);
       emit('deleted', props.app.id);
     } else {
-      const release = await api.rollbackRelease(props.app.id, pending.version, props.app.active_version);
+      const release = await api.rollbackRelease(props.app.id, pending.version, props.app.active_version, confirmUnverified.value);
       if (!disposed) recordRelease(release);
     }
   } catch (reason) {
@@ -121,6 +124,7 @@ async function confirmAction() {
   } finally {
     action.value = undefined;
     confirmation.value = '';
+    confirmUnverified.value = false;
     setBusy(false);
   }
 }
@@ -174,6 +178,7 @@ onMounted(loadHistory);
             :to="{ path: '/logs', query: { appId: app.id } }">实时日志</router-link>
           <router-link v-else-if="app.host_id" :to="{ path: '/logs', query: { hostId: app.host_id } }">主机日志</router-link>
           <router-link v-if="app.host_id" :to="{ path: '/monitor', query: { hostId: app.host_id } }">资源趋势</router-link>
+          <router-link v-if="app.target_type === 'docker_compose'" :to="{ path: '/projects', query: { appId: app.id } }">Compose 与文件</router-link>
           <el-button class="ml-auto" text type="danger" :disabled="busy || probing || loading || configuring" @click="action = 'delete'">删除应用</el-button>
         </div>
         <el-alert v-if="operationError" type="error" :title="operationError" @close="operationError = ''" />
@@ -201,7 +206,7 @@ onMounted(loadHistory);
     <el-dialog
       v-if="action" :model-value="true" :title="action === 'delete' ? '删除应用' : `确认回滚到 v${action.version}`"
       width="min(460px, 94vw)" :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy"
-      @close="action = undefined; confirmation = ''"
+      @close="action = undefined; confirmation = ''; confirmUnverified = false"
     >
       <div class="space-y-3 leading-6">
         <strong>{{ app.name }} · {{ app.env.toUpperCase() }} · {{ target }}</strong>
@@ -211,14 +216,19 @@ onMounted(loadHistory);
         </template>
         <template v-else>
           <p>将用 v{{ action?.version }} 的清单、环境变量和密钥替换当前版本 v{{ app.active_version }}，并生成新版本。</p>
+          <p v-if="targetUnverified" class="text-[var(--warning)]">
+            此版本没有通过健康验证的记录。回滚后请核实服务状态。
+          </p>
           <HealthResult label="该版本发布后检查" :check="action?.health" />
+          <el-checkbox v-if="targetUnverified" v-model="confirmUnverified">我已知该版本服务健康未经验证，仍要继续回滚</el-checkbox>
         </template>
       </div>
       <template #footer>
-        <el-button :disabled="busy" @click="action = undefined; confirmation = ''">取消</el-button>
+        <el-button :disabled="busy" @click="action = undefined; confirmation = ''; confirmUnverified = false">取消</el-button>
         <el-button
           :type="action === 'delete' ? 'danger' : 'primary'" :loading="busy"
-          :disabled="action === 'delete' && confirmation !== app.slug" @click="confirmAction"
+          :disabled="action === 'delete' ? confirmation !== app.slug : targetUnverified && !confirmUnverified"
+          @click="confirmAction"
         >{{ action === 'delete' ? '永久删除' : '确认回滚' }}</el-button>
       </template>
     </el-dialog>

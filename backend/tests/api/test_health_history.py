@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -19,7 +20,7 @@ def control_plane(session_factory, master_key, fake_lock_mgr, fake_ssh_transport
 
     return create_app(session_factory=session_factory, master_key=master_key, signing_key='local-test',
                       webhook_token='local-test', lock_mgr=fake_lock_mgr, ssh_transport=fake_ssh_transport,
-                      probe_fn=probe)
+                      probe_fn=probe, release_startup_grace=0, release_check_interval=0)
 
 
 @pytest.fixture
@@ -58,6 +59,35 @@ async def test_probe_change_preserves_samples_but_resets_current_health_and_aler
     assert [row['actor'] for row in logs if row['action_type'] == 'configure_healthcheck'] == ['值班乙', '值班甲', '值班甲']
     assert 'never-in-audit' not in str(logs)
     assert len((await client.get(base + '/releases')).json()) == 2
+
+
+async def test_replacement_probe_gets_a_separate_incident_and_cannot_close_old_failure(
+    client, control_plane, db_session, deployed_v1_v2_app,
+):
+    app = deployed_v1_v2_app
+    service = control_plane.state.container.prober_service
+    await service.probe_application_once(db_session, app)
+    first = await service.probe_application_once(db_session, app)
+    url = f'/api/v1/apps/{app.id}/healthcheck'
+    change = {'expected_url': app.healthcheck_url, 'healthcheck_url': 'https://other.test/status', 'operator': '值班'}
+    assert (await client.put(url, json=change)).status_code == 200
+    await db_session.refresh(app)
+    await service.probe_application_once(db_session, app)
+    second = await service.probe_application_once(db_session, app)
+    assert first.incident_id != second.incident_id and second.should_trigger_diagnosis
+
+    async def healthy(_):
+        return True, 'HTTP 200'
+
+    service.probe_fn = healthy
+    for _ in range(2):
+        await service.probe_application_once(db_session, app)
+    old = (await client.get(f'/api/v1/incidents/{first.incident_id}')).json()
+    assert old['state'] == 'Escalated' and old['resolved_at'] is None
+    assert '探针' in old['traces'][-1]['summary']
+    assert old['can_recheck'] is False
+    assert (await client.post(f'/api/v1/incidents/{first.incident_id}/recheck')).status_code == 409
+    assert (await client.get(f'/api/v1/incidents/{second.incident_id}')).json()['state'] == 'Resolved'
 
 
 async def test_probe_edit_rejects_invalid_targets_and_late_observations(
@@ -128,8 +158,34 @@ async def test_deploy_verifies_the_latest_probe_configuration_after_apply(
     control_plane.state.container.prober_service.probe_fn = verify
     release = await client.post(base + '/releases', json={'artifact_content': 'services: {api: {image: web:v3}}'})
     assert release.status_code == 201
-    assert requests == ([replacement] if replacement else [])
+    assert requests == ([replacement, replacement] if replacement else [])
     assert (release.json()['health'] is not None) == bool(replacement)
+
+
+async def test_deploy_does_not_combine_two_probes_after_operator_reconfiguration(
+    client, control_plane, deployed_v1_v2_app,
+):
+    app = deployed_v1_v2_app
+    base = f'/api/v1/apps/{app.id}'
+    calls = 0
+
+    async def changing(_url):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            response = await client.put(base + '/healthcheck', json={
+                'expected_url': app.healthcheck_url, 'healthcheck_url': 'https://new.test/check', 'operator': '值班',
+            })
+            assert response.status_code == 200
+        return True, 'HTTP 200'
+
+    control_plane.state.container.prober_service.probe_fn = changing
+    async with asyncio.timeout(4):
+        release = await client.post(base + '/releases', json={'artifact_content': 'services: {api: {image: web:v3}}'})
+    assert release.status_code == 201 and release.json()['health'] is None
+    assert calls == 2 and (await client.get('/api/v1/overview')).json()['apps'][0]['health'] is None
+    samples = (await client.get(base + '/health-history')).json()['samples']
+    assert [sample['version'] for sample in samples] == [3]
 
 
 async def test_probe_history_tracks_manual_release_and_monitor_samples_across_versions(
@@ -140,8 +196,10 @@ async def test_probe_history_tracks_manual_release_and_monitor_samples_across_ve
     await db_session.commit()
     base = f'/api/v1/apps/{app.id}'
     started = utcnow() - timedelta(minutes=2)
-    times = iter([started, started + timedelta(seconds=30), started + timedelta(minutes=1)])
-    ticks = iter([0, 73_000_000, 100_000_000, 102_000_000, 200_000_000, 201_000_000])
+    times = iter(started + timedelta(seconds=seconds) for seconds in [0, 30, 32, 34, 36, 38, 40, 60])
+    durations = [73, 2, 2, 2, 2, 2, 2, 1]
+    ticks = iter(tick * 1_000_000 for index, duration in enumerate(durations)
+                 for tick in (100 * index, 100 * index + duration))
     monkeypatch.setattr(prober, 'utcnow', lambda: next(times))
     monkeypatch.setattr(prober, 'monotonic_ns', lambda: next(ticks))
     monitor = control_plane.state.container.prober_service
@@ -161,12 +219,12 @@ async def test_probe_history_tracks_manual_release_and_monitor_samples_across_ve
     assert history['app_id'] == str(app.id)
     assert history['has_more'] is False
     assert [(s['version'], s['healthy'], s['elapsed_ms']) for s in history['samples']] == [
-        (3, True, 1), (3, False, 2), (2, False, 73),
+        (3, True, 1), *[(3, False, 2)] * 6, (2, False, 73),
     ]
     assert datetime.fromisoformat(history['samples'][0]['checked_at']) == datetime.fromisoformat(manual.json()['checked_at'])
     assert datetime.fromisoformat(history['samples'][1]['checked_at']) == datetime.fromisoformat(release.json()['health']['checked_at'])
-    assert datetime.fromisoformat(history['samples'][2]['checked_at']) == started
-    assert 'HTTP 503' in history['samples'][2]['detail']
+    assert datetime.fromisoformat(history['samples'][-1]['checked_at']) == started
+    assert 'HTTP 503' in history['samples'][-1]['detail']
     assert 'private-' not in response.text
     assert 'private-' not in release.json()['health']['detail']
     assert all('private-' not in detail for detail in await db_session.scalars(select(ApplicationHealthSample.detail)))

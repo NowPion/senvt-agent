@@ -4,15 +4,16 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 import asyncssh
-from sqlalchemy import delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assets.models import AssetHost
 from app.db import utcnow
 from app.operations.monitor import collector
-from app.operations.monitor.models import MonitorPoint, MonitorTarget
-from app.operations.monitor.schemas import MonitorHistory, PointRead
+from app.operations.monitor.models import MonitorAlertState, MonitorPoint, MonitorSettings, MonitorTarget
+from app.operations.monitor.schemas import MonitorHistory, MonitorHostSummary, MonitorOverview, MonitorSettingsRead, MonitorSettingsWrite, PointRead
 from app.runtime.container import AppContainer
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,13 @@ RETENTION = timedelta(hours=24)
 DEADLINE = 20
 LEASE = timedelta(seconds=45)
 MANUAL_INTERVAL = timedelta(seconds=10)
+
+METRIC_LABELS = {
+    'cpu_pct': 'CPU',
+    'memory_pct': '内存',
+    'disk_pct': '根盘',
+    'load_per_core': '每核负载',
+}
 
 
 class MonitorConflict(Exception):
@@ -56,6 +64,173 @@ async def configure(session: AsyncSession, host_id: UUID, enabled: bool) -> None
         now = utcnow()
         target.next_due = max(now, last + timedelta(seconds=INTERVAL)) if last else now
     await session.commit()
+
+
+async def settings(session: AsyncSession) -> MonitorSettingsRead:
+    row = await session.get(MonitorSettings, 1)
+    return MonitorSettingsRead.model_validate(row) if row else MonitorSettingsRead(
+        cpu_pct=90, memory_pct=90, disk_pct=90, load_per_core=2, failure_count=3,
+    )
+
+
+async def update_settings(session: AsyncSession, values: MonitorSettingsWrite) -> MonitorSettingsRead:
+    settings = values.model_dump()
+    await session.execute(insert(MonitorSettings).values(id=1, **settings).on_conflict_do_update(
+        index_elements=[MonitorSettings.id], set_=settings,
+    ))
+    await session.commit()
+    return MonitorSettingsRead(**settings)
+
+
+async def overview(session: AsyncSession) -> MonitorOverview:
+    now = utcnow()
+    config = await settings(session)
+    hosts = (await session.execute(select(AssetHost, MonitorTarget).outerjoin(
+        MonitorTarget, MonitorTarget.host_id == AssetHost.id,
+    ).order_by(AssetHost.name, AssetHost.id))).all()
+    cutoff = now - RETENTION
+    latest_at = select(MonitorPoint.host_id, func.max(MonitorPoint.sampled_at).label('sampled_at')).where(
+        MonitorPoint.sampled_at > cutoff, MonitorPoint.sampled_at <= now,
+    ).group_by(MonitorPoint.host_id).subquery()
+    latest_points = await session.scalars(select(MonitorPoint).join(latest_at, and_(
+        MonitorPoint.host_id == latest_at.c.host_id, MonitorPoint.sampled_at == latest_at.c.sampled_at,
+    )))
+    by_host = {point.host_id: point for point in latest_points}
+    latest_success = select(MonitorPoint.host_id, func.max(MonitorPoint.sampled_at).label('sampled_at')).where(
+        MonitorPoint.error.is_(None), MonitorPoint.sampled_at > cutoff, MonitorPoint.sampled_at <= now,
+    ).group_by(MonitorPoint.host_id).subquery()
+    success_times = dict((await session.execute(
+        select(latest_success.c.host_id, latest_success.c.sampled_at),
+    )).all())
+    failure_counts = dict((await session.execute(select(MonitorPoint.host_id, func.count()).outerjoin(
+        latest_success, latest_success.c.host_id == MonitorPoint.host_id,
+    ).where(
+        MonitorPoint.sampled_at > cutoff, MonitorPoint.sampled_at <= now, MonitorPoint.error.is_not(None),
+        or_(latest_success.c.sampled_at.is_(None), MonitorPoint.sampled_at > latest_success.c.sampled_at),
+    ).group_by(MonitorPoint.host_id))).all())
+    rows = []
+    thresholds = {'cpu_pct': config.cpu_pct, 'memory_pct': config.memory_pct,
+                  'disk_pct': config.disk_pct, 'load_per_core': config.load_per_core}
+    for host, target in hosts:
+        latest = by_host.get(host.id)
+        last_success_at = success_times.get(host.id)
+        failures = int(failure_counts.get(host.id, 0))
+        running = bool(target and target.lease_started and target.lease_started > now - LEASE)
+        enabled = bool(target and target.next_due)
+        pinned = bool(host.host_key_fingerprint)
+        if target is None:
+            status, reason, score = 'unmonitored', '尚未配置采集', 0
+        elif not enabled:
+            status, reason, score = 'paused', '定时采集已暂停', 0
+        elif latest is None:
+            status, reason, score = 'missing', '缺少采样记录', 0
+        elif latest.error:
+            status, reason, score = 'failed', latest.error, 100
+        elif latest.sampled_at < now - timedelta(seconds=INTERVAL * 3):
+            status, reason, score = 'stale', '采样数据已过期', 80
+        else:
+            risk = [(key, value, thresholds[key]) for key, value in (
+                ('cpu_pct', latest.cpu_pct), ('memory_pct', latest.memory_pct),
+                ('disk_pct', latest.disk_pct), ('load_per_core', latest.load_per_core),
+            ) if value is not None and value >= thresholds[key]]
+            missing = [METRIC_LABELS[key] for key, value in (
+                ('cpu_pct', latest.cpu_pct), ('memory_pct', latest.memory_pct),
+                ('disk_pct', latest.disk_pct), ('load_per_core', latest.load_per_core),
+            ) if value is None]
+            if risk:
+                key, value, threshold = max(risk, key=lambda item: item[1] / item[2])
+                label = METRIC_LABELS[key]
+                unit = '%' if key.endswith('_pct') else ''
+                score_ratio = max(value / threshold for _, value, threshold in risk)
+                score = 80 + 20 * (1 - 1 / score_ratio)
+                reason = f'{label} {value:g}{unit} 超过阈值 {threshold:g}{unit}'
+                if missing:
+                    reason += f'；缺少{"、".join(missing)}指标'
+                status = 'risk'
+            elif missing:
+                status, reason, score = 'missing', f'缺少{"、".join(missing)}指标', 60
+            else:
+                status, reason, score = 'healthy', '运行正常', 0
+        rows.append(MonitorHostSummary(
+            id=host.id, name=host.name, ip=host.ip, port=host.port, env=host.env.value,
+            pinned=pinned, enabled=enabled, running=running, status=status, reason=reason,
+            latest=PointRead.model_validate(latest) if latest else None,
+            last_success_at=last_success_at,
+            consecutive_failures=failures, risk_score=score,
+        ))
+    return MonitorOverview(hosts=rows)
+
+
+async def _signal(session: AsyncSession, point: MonitorPoint, host: AssetHost, *, manual: bool) -> None:
+    if manual:
+        return
+
+    from app.incidents.signals import record_signal
+
+    config = await settings(session)
+    metrics = {'cpu_pct': (point.cpu_pct, config.cpu_pct), 'memory_pct': (point.memory_pct, config.memory_pct),
+               'disk_pct': (point.disk_pct, config.disk_pct), 'load_per_core': (point.load_per_core, config.load_per_core)}
+    # _finish already serialized sampling for this target. Read all counters in one query.
+    states = await session.scalars(select(MonitorAlertState).where(MonitorAlertState.host_id == point.host_id))
+    by_metric = {state.metric: state for state in states}
+
+    def state_for(metric: str) -> MonitorAlertState:
+        state = by_metric.get(metric)
+        if state is None:
+            state = MonitorAlertState(host_id=point.host_id, metric=metric, active=False, above_count=0, below_count=0)
+            session.add(state)
+        return state
+
+    availability = state_for('availability')
+    if point.error:
+        availability.above_count += 1
+        availability.below_count = 0
+        if availability.above_count >= config.failure_count:
+            availability.active = True
+        if availability.active:
+            await record_signal(session, source='monitor', key=f'{host.id}:availability',
+                                title=f'{host.name} 采集失联', firing=True,
+                                detail=f'连续采集失败 {availability.above_count} 次：{point.error}',
+                                severity='critical', host_id=host.id, env=host.env)
+        return
+    availability.above_count = 0
+    if availability.active:
+        availability.below_count += 1
+        if availability.below_count >= 2:
+            availability.active = False
+            availability.below_count = 0
+        await record_signal(session, source='monitor', key=f'{host.id}:availability',
+                            title=f'{host.name} 采集失联', firing=availability.active,
+                            detail='采集已恢复' if not availability.active else '等待连续采样确认恢复',
+                            severity='critical', host_id=host.id, env=host.env)
+    for metric, (value, threshold) in metrics.items():
+        if value is None:
+            continue
+        state = state_for(metric)
+        if value >= threshold:
+            state.above_count += 1
+            state.below_count = 0
+            if state.above_count >= 2:
+                state.active = True
+            if state.active:
+                unit = '%' if metric.endswith('_pct') else ''
+                await record_signal(session, source='monitor', key=f'{host.id}:{metric}',
+                                    title=f'{host.name} {METRIC_LABELS[metric]}', firing=True,
+                                    detail=f'{METRIC_LABELS[metric]} {value:g}{unit}，超过阈值 {threshold:g}{unit}',
+                                    host_id=host.id, env=host.env)
+        elif state.active:
+            state.below_count += 1
+            state.above_count = 0
+            if state.below_count >= 2:
+                state.active = False
+                state.below_count = 0
+            await record_signal(session, source='monitor', key=f'{host.id}:{metric}',
+                                title=f'{host.name} {METRIC_LABELS[metric]}', firing=state.active,
+                                detail=f'{METRIC_LABELS[metric]} {value:g}，采集恢复' if not state.active
+                                else f'{METRIC_LABELS[metric]} {value:g}，等待连续恢复确认',
+                                host_id=host.id, env=host.env)
+        else:
+            state.above_count = 0
 
 
 async def history(session: AsyncSession, host_id: UUID, minutes: int) -> MonitorHistory:
@@ -108,16 +283,20 @@ async def _claim(session: AsyncSession, host_id: UUID | None) -> tuple[UUID, dat
     return target.host_id, now
 
 
-async def _finish(services: AppContainer, point: MonitorPoint) -> None:
+async def _finish(services: AppContainer, point: MonitorPoint, *, manual: bool) -> None:
     async with services.session_factory.begin() as session:
         target = await session.get(MonitorTarget, point.host_id, with_for_update=True)
         if target is None or target.lease_started != point.sampled_at:
             raise LookupError  # Deleted or superseded while offline.
+        host = await session.get(AssetHost, point.host_id)
         target.lease_started = None
         session.add(point)
+        await session.flush()
+        if host is not None and target.next_due is not None:
+            await _signal(session, point, host, manual=manual)
 
 
-async def _sample(services: AppContainer, host_id: UUID, started: datetime) -> MonitorPoint:
+async def _sample(services: AppContainer, host_id: UUID, started: datetime, *, manual: bool) -> MonitorPoint:
     point = MonitorPoint(host_id=host_id, sampled_at=started)
     try:
         async with asyncio.timeout(DEADLINE):
@@ -134,7 +313,7 @@ async def _sample(services: AppContainer, host_id: UUID, started: datetime) -> M
     except asyncio.CancelledError:
         point.error = '采集已中断'
         try:
-            await _finish(services, point)
+            await _finish(services, point, manual=manual)
         except (SQLAlchemyError, OSError, LookupError):
             logger.warning('监控采集已中断，未能记录中断状态')
         raise
@@ -142,7 +321,7 @@ async def _sample(services: AppContainer, host_id: UUID, started: datetime) -> M
         point.error = '采集超时，请检查主机连通性'
     except (asyncssh.Error, OSError, ValueError, LookupError):
         point.error = '采集失败，请检查 SSH 连通性、凭据和主机指纹'
-    await _finish(services, point)
+    await _finish(services, point, manual=manual)
     return point
 
 
@@ -150,7 +329,7 @@ async def sample_now(services: AppContainer, host_id: UUID) -> PointRead:
     async with services.session_factory.begin() as session:
         claim = await _claim(session, host_id)
     assert claim is not None
-    return PointRead.model_validate(await _sample(services, *claim))
+    return PointRead.model_validate(await _sample(services, *claim, manual=True))
 
 
 async def collect_due(services: AppContainer) -> bool:
@@ -158,7 +337,7 @@ async def collect_due(services: AppContainer) -> bool:
         claim = await _claim(session, None)
     if not claim:
         return False
-    await _sample(services, *claim)
+    await _sample(services, *claim, manual=False)
     return True
 
 
@@ -168,9 +347,13 @@ async def expire_points(services: AppContainer) -> None:
 
 
 async def _worker(services: AppContainer) -> None:
+    from app.runtime.health import beat
+
     while True:
         try:
-            if await collect_due(services):
+            sampled = await collect_due(services)
+            beat('monitor')
+            if sampled:
                 continue
         except (SQLAlchemyError, OSError, LookupError):
             logger.warning('监控采集暂时不可用，请检查主机资产和控制台数据库')

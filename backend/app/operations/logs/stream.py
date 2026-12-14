@@ -1,5 +1,7 @@
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from contextlib import AsyncExitStack, asynccontextmanager
 import json
 import shlex
@@ -13,18 +15,45 @@ from app.assets.models import AssetHost
 from app.deployments.models import Application, DeployTargetType
 from app.integrations.ssh import ssh_connection
 from app.operations.hosts.parsers import CONTAINER_NAME_RE
-from app.operations.logs.models import Docker, Journal, Source, StreamRequest, Target
+from app.operations.logs.models import Docker, HistoryRequest, Journal, Source, StreamRequest, Target
 from app.operations.logs.records import log_lines, records
 from app.runtime.container import AppContainer
 
 MAX_CHANNELS = 18
 MAX_CONTAINERS = 500
+HISTORY_LINES = 500
 
 
 class SourceError(Exception):
     def __init__(self, message: str, status: int = 502):
         self.status = status
         super().__init__(message)
+
+
+def command_for_history(target: Source, start_at: datetime, end_at: datetime) -> str:
+    since = start_at.astimezone(UTC).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+    until = end_at.astimezone(UTC).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+    if isinstance(target, Docker):
+        return shlex.join(['docker', 'logs', '--timestamps', '--since', since, '--until', until,
+                           '--tail', str(HISTORY_LINES), '--', target.container])
+    args = ['journalctl', '--no-pager', '--since', f'@{start_at.timestamp():.6f}',
+            '--until', f'@{end_at.timestamp():.6f}', '--lines', str(HISTORY_LINES), '--output=json',
+            '--output-fields=MESSAGE,PRIORITY,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER']
+    if target.unit:
+        args.extend(['--unit', target.unit])
+    return shlex.join(args)
+
+
+async def history(state: State, body: HistoryRequest) -> dict:
+    lines = deque(maxlen=HISTORY_LINES)
+    async with channel(state, body.source, command=command_for_history(body.source, body.start_at, body.end_at)) as reader:
+        async with asyncio.timeout(20):
+            async for line in log_lines(reader, docker=isinstance(body.source, Docker)):
+                stamp = datetime.fromisoformat(line['time'])
+                if body.start_at <= stamp <= body.end_at:
+                    lines.append(line)
+    return {'lines': list(lines), 'truncated': len(lines) == HISTORY_LINES}
+
 
 
 def command_for(target: Target, tail: int) -> str:
@@ -39,7 +68,8 @@ def command_for(target: Target, tail: int) -> str:
     return shlex.join(['docker', 'ps', '--all', '--format', '{{.Names}}\t{{.State}}'])
 
 
-async def open_channel(stack: AsyncExitStack, container: AppContainer, target: Target, tail: int):
+async def open_channel(stack: AsyncExitStack, container: AppContainer, target: Target, tail: int,
+                       command: str | None = None):
     async with container.session_factory() as session:
         host = await session.get(AssetHost, target.host_id)
         if not host:
@@ -53,13 +83,13 @@ async def open_channel(stack: AsyncExitStack, container: AppContainer, target: T
                 raise SourceError('应用与容器的关联已变更，请刷新列表。', 409)
         credentials = await container.asset_service.get_decrypted_host_credentials(session, host.id)
     conn = await stack.enter_async_context(ssh_connection(host, credentials))
-    process = await conn.create_process(command_for(target, tail), encoding=None, stderr=asyncssh.STDOUT)
+    process = await conn.create_process(command or command_for(target, tail), encoding=None, stderr=asyncssh.STDOUT)
     stack.callback(process.close)
     return process
 
 
 @asynccontextmanager
-async def channel(state: State, target: Target, tail: int = 0):
+async def channel(state: State, target: Target, tail: int = 0, *, command: str | None = None):
     active = getattr(state, 'log_channels', 0)
     if active >= MAX_CHANNELS:
         raise SourceError('日志连接已满，请先停止其他来源。', 429)
@@ -67,7 +97,7 @@ async def channel(state: State, target: Target, tail: int = 0):
     try:
         async with AsyncExitStack() as stack:
             async with asyncio.timeout(20):
-                process = await open_channel(stack, state.container, target, tail)
+                process = await open_channel(stack, state.container, target, tail, command)
             yield process.stdout
             async with asyncio.timeout(5):
                 await process.wait_closed()

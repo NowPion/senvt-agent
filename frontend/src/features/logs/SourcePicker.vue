@@ -97,6 +97,11 @@ watch(() => route.fullPath, () => {
   if (query.appId !== undefined) {
     appId.value = typeof query.appId === 'string' ? query.appId : '';
     if (!candidate.value) warning.value = '应用未关联有效的 docker:// 容器，或主机尚未完成探测。';
+    else if ((query.hostId !== undefined && query.hostId !== candidate.value.source.host_id) ||
+      (query.container !== undefined && (candidate.value.source.kind !== 'docker' || query.container !== candidate.value.source.container))) {
+      warning.value = '应用与原主机或容器的关联已变更，请核对历史来源后重新选择。';
+      appId.value = '';
+    }
   } else if (query.hostId !== undefined || query.container !== undefined) {
     if (!host.value?.host_key_fingerprint) warning.value = '未找到链接中的主机，或该主机尚未完成探测。';
     else if (query.container !== undefined) {

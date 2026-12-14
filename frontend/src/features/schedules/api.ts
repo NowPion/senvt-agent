@@ -9,6 +9,16 @@ export type ScheduleRule = {
   | { frequency: 'weekly'; at: string; weekday: number }
 );
 
+export interface ScheduleBackupInput {
+  database_id: string | null;
+  replica_directory: string | null;
+}
+
+export interface ScheduleBackup extends ScheduleBackupInput {
+  database_name: string | null;
+  database: string | null;
+}
+
 export interface ScheduleInput {
   name: string;
   kind: 'inspection' | 'backup';
@@ -16,11 +26,13 @@ export interface ScheduleInput {
   enabled: boolean;
   inspection: InspectionRequest | null;
   retention: number | null;
+  backup?: ScheduleBackupInput | null;
 }
 
 export interface Schedule extends ScheduleInput {
   id: string;
   next_run_at: string | null;
+  backup: ScheduleBackup | null;
 }
 
 export interface ScheduleRun {
@@ -37,6 +49,10 @@ export interface ScheduleRun {
   message: string;
   report_id: string | null;
   backup_path: string | null;
+  generated: boolean | null;
+  verified: boolean | null;
+  replica_verified: boolean | null;
+  verification_details: string | null;
 }
 
 export interface SchedulePage {

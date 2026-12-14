@@ -16,8 +16,9 @@ from app.approvals.queue import TicketSource
 from app.assets.models import EnvironmentType
 from app.gateway.policy import RemediationActionType
 from app.incidents.duty import DutyConflict, InvalidDutyChange, duty_history, duty_summaries, record_duty
+from app.incidents.evidence import releases, snapshot
 from app.incidents.models import DutyAction, Incident, IncidentState, TERMINAL_STATES
-from app.incidents.recovery import RecoveryConflict, review_recovery
+from app.incidents.recovery import RecoveryConflict, can_recheck, review_recovery
 
 router = APIRouter(prefix='/api/v1/incidents', tags=['incidents'])
 
@@ -104,6 +105,9 @@ class DutyRequest(BaseModel):
 
 
 class IncidentDetailRead(IncidentListItem):
+    can_recheck: bool
+    snapshot: dict[str, Any] | None
+    related_releases: list[dict[str, Any]]
     user_query: str | None
     rca: dict[str, Any] | None
     traces: list[TraceRead]
@@ -180,7 +184,10 @@ async def get_incident_detail(
         latest_note=next((event.note for event in history if event.note), None),
         duty_revision=history[0].revision if history else 0,
         duty_history=[DutyEventRead.model_validate(event) for event in history],
+        can_recheck=can_recheck(inc),
         user_query=inc.user_query,
+        snapshot=await snapshot(session, inc.id),
+        related_releases=await releases(session, inc, opening=False),
         rca=inc.rca_report,
         traces=[TraceRead.model_validate(t) for t in traces],
         pending_ticket=TicketSummaryRead.model_validate(pending) if pending else None,
@@ -257,6 +264,12 @@ async def stream_incident_traces(
             while True:
                 item = await next_event(15.0)
                 if item is None:
+                    # Probe or webhook recovery can finish outside the graph's event publisher.
+                    async with container.session_factory() as session:
+                        latest = await container.ingest_service.get_incident(session, incident_id)
+                    if latest.state in TERMINAL_STATES or latest.state == IncidentState.AWAITING_APPROVAL:
+                        yield _format_sse('state', {'state': latest.state.value, 'rca': latest.rca_report})
+                        break
                     yield ': keepalive\n\n'
                     continue
                 ev_type = item.get('event', 'trace')

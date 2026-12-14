@@ -8,7 +8,7 @@ from app.approvals.models import ApprovalTicket, TicketStatus
 from app.approvals.service import TicketConflictError
 from app.copilot.models import CopilotSession
 from app.db import utcnow
-from app.incidents.models import Incident
+from app.incidents.models import Incident, IncidentState
 
 TicketSource = Literal['incident', 'copilot', 'unknown']
 
@@ -43,4 +43,7 @@ async def require_incident_owner(session: AsyncSession, ticket_id: UUID) -> Appr
     ticket, source, _ = match
     if source != 'incident':
         raise TicketConflictError('请返回原对话处理审批' if source == 'copilot' else '审批来源已失效，无法执行')
+    state = await session.scalar(select(Incident.state).where(Incident.id == ticket.incident_id).with_for_update())
+    if state == IncidentState.RESOLVED:
+        raise TicketConflictError('原故障已经恢复，请核对故障记录')
     return ticket

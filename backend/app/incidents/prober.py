@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from sqlalchemy import delete, select, tuple_
+from sqlalchemy import delete, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,7 +18,9 @@ from app.db import utcnow
 from app.deployments.models import Application, ApplicationHealth, ApplicationHealthSample, ApplicationProbeState
 from app.security.vault import scrub_sensitive_text
 from app.incidents.ingest import AlertmanagerWebhookPayload, IncidentIngestService, IngestOutcome
-from app.incidents.notifier import AlertNotifierService
+from app.incidents.delivery import AlertActivity
+from app.incidents.models import Incident, IncidentState
+from app.incidents.signals import probe_recovered
 
 ProbeFn = Callable[[str], Awaitable[tuple[bool, str]]]
 DockerProbeFn = Callable[[AsyncSession, UUID, str], Awaitable[tuple[bool, str]]]
@@ -57,14 +59,12 @@ class HealthProberService:
         probe_fn: ProbeFn = default_probe,
         failure_threshold: int = 2,
         asset_service: AssetService | None = None,
-        notifier: AlertNotifierService | None = None,
         docker_probe_fn: DockerProbeFn | None = None,
     ):
         self.ingest = ingest_service
         self.probe_fn = probe_fn
         self.failure_threshold = failure_threshold
         self.asset_service = asset_service
-        self.notifier = notifier
         self.docker_probe_fn = docker_probe_fn
 
     async def _probe_docker_container(
@@ -94,7 +94,9 @@ class HealthProberService:
             running = len(tokens) >= 1 and tokens[0].lower() == 'true'
             health = tokens[1].lower() if len(tokens) >= 2 else 'none'
             state = tokens[2] if len(tokens) >= 3 else 'unknown'
-            if running and health in {'healthy', 'none'}:
+            if running and health == 'none':
+                return True, '容器运行中，未配置 HEALTHCHECK，无法确认服务健康 (health=none)'
+            if running and health == 'healthy':
                 return True, f'容器运行中 ({state}, health={health})'
             return False, f'容器异常 (running={running}, state={state}, health={health})'
         except Exception as exc:
@@ -179,13 +181,21 @@ class HealthProberService:
         # Only scheduled observations affect alert streaks. The same app row lock guards configuration edits.
         state = ApplicationProbeState
         failed = not observation['healthy']
-        count = await session.scalar(insert(state).values(
+        count = await session.execute(insert(state).values(
             app_id=app_obj.id, consecutive_failures=int(failed),
         ).on_conflict_do_update(
             index_elements=[state.app_id],
             set_={'consecutive_failures': state.consecutive_failures + 1 if failed else 0},
-        ).returning(state.consecutive_failures))
-        if not failed or count < self.failure_threshold:
+        ).returning(state.consecutive_failures, state.changed_at))
+        failures, changed_at = count.one()
+        if not failed or failures < self.failure_threshold:
+            if not failed and 'health=none' not in observation['detail']:
+                await probe_recovered(session, app_obj.id, observation['checked_at'], changed_at, observation['detail'])
+            else:
+                active = select(Incident.id).where(Incident.app_id == app_obj.id, Incident.source == 'health_probe',
+                                                   Incident.state != IncidentState.RESOLVED)
+                await session.execute(update(AlertActivity).where(AlertActivity.incident_id.in_(active),
+                                      AlertActivity.recovering_since.is_not(None)).values(recovering_since=None))
             await session.commit()
             return None
         # The firing alert is committed by ingestion. Keep the target locked until that write.
@@ -210,11 +220,4 @@ class HealthProberService:
             ],
         })
         outcomes = await self.ingest.ingest_alertmanager_payload(session, payload, source='health_probe')
-        if outcomes and outcomes[0].should_trigger_diagnosis and self.notifier is not None:
-            await self.notifier.notify_all(
-                session,
-                title=f'服务异常告警：{app_obj.name}',
-                body=f'应用：`{app_obj.slug}`\n异常详情：{detail}\n已自动触发多 Agent 故障排查。',
-                severity='critical',
-            )
         return outcomes[0] if outcomes else None

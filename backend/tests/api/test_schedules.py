@@ -12,7 +12,7 @@ from app.main import create_app
 from app.operations.inspections.schemas import StartInspection
 from app.operations.inspections.service import start_report
 from app.operations.schedules import backup
-from app.operations.schedules.models import Schedule, ScheduleRun
+from app.operations.schedules.models import Schedule, ScheduleBackup, ScheduleRun
 from app.operations.schedules.rules import Rule, next_time
 from app.operations.schedules.service import run_once
 
@@ -91,6 +91,35 @@ async def test_manual_on_paused_uses_inventory_and_thresholds_then_keeps_history
     assert (await client.delete(url)).status_code == 204
     page = (await client.get(BASE)).json()
     assert page['schedules'] == [] and page['runs'][0]['name'] == '晨间巡检'
+
+
+async def test_backup_accepts_managed_postgres_id_and_fails_closed_after_profile_deletion(
+    client, plane, monkeypatch,
+):
+    password = 'schedule-test-secret'
+    profile = await client.post('/api/v1/databases', json={
+        'name': '业务库', 'engine': 'postgresql', 'host': '127.0.0.1', 'port': 5433,
+        'username': 'backup_user', 'database': 'orders', 'tls': False, 'password': password,
+    })
+    assert profile.status_code == 201
+    profile_id = profile.json()['id']
+    task = await client.post(BASE, json={
+        'name': '业务库备份', 'enabled': False, 'kind': 'backup', 'rule': INTERVAL, 'retention': 2,
+        'backup': {'database_id': profile_id, 'replica_directory': None},
+    })
+    assert task.status_code == 201
+    assert task.json()['backup']['database_id'] == profile_id
+    assert password not in task.text
+    assert (await client.post(f"{BASE}/{task.json()['id']}/run")).status_code == 202
+    assert (await client.delete(f"/api/v1/databases/{profile_id}")).status_code == 204
+    async def must_not_fall_back(*_args, **_kwargs):
+        raise AssertionError('deleted managed target must not fall back to console database')
+    monkeypatch.setattr('app.operations.schedules.service.dump_database', must_not_fall_back)
+    assert await run_once(plane.state.container, 'backup')
+    page = (await client.get(BASE)).json()
+    assert page['runs'][0]['status'] == 'failed'
+    assert 'orders' in page['runs'][0]['message']
+    assert password not in str(page)
 
 
 async def test_timer_run_is_claimed_once_and_uses_edited_targets(client, plane, db_session, sample_prod_host):
@@ -187,17 +216,79 @@ async def test_backup_streams_private_archive_and_only_rotates_own_files(tmp_pat
 
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
     key = uuid4()
-    first = Path(await backup.dump_database(url, key, 1))
+    monkeypatch.setattr(backup, '_verify_archive', lambda _path: asyncio.sleep(0, result=(True, 'verified')))
+    first = Path((await backup.dump_database(url, key, 1)).path)
     unrelated = first.parent / 'other.dump'
     unrelated.write_bytes(b'keep')
-    other = Path(await backup.dump_database(url, uuid4(), 1))
-    restored = Path(await backup.dump_database(url.set(database='restored'), key, 1))
+    other = Path((await backup.dump_database(url, uuid4(), 1)).path)
+    restored = Path((await backup.dump_database(url.set(database='restored'), key, 1)).path)
     monkeypatch.setenv('PGPORT', '5555')
-    current = Path(await backup.dump_database(url._replace(port=None), key, 1))
+    current = Path((await backup.dump_database(url._replace(port=None), key, 1)).path)
     assert restored.exists() and restored.parent != current.parent
     assert current.read_bytes() == b'PGDMParchive' and current.stat().st_mode & 0o777 == 0o600
     assert current.parent.stat().st_mode & 0o777 == 0o700
     assert other.exists() and not first.exists() and unrelated.read_bytes() == b'keep'
+
+
+async def test_unverified_archive_never_rotates_last_verified_backup(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(backup.shutil, 'which', lambda name: '/usr/bin/pg_dump' if name == 'pg_dump' else None)
+    payloads = iter((b'PGDMPvalid-old', b'PGDMPbroken-new'))
+
+    class Process:
+        async def wait(self):
+            return 0
+
+    async def launch(*_args, stdout, **_kwargs):
+        stdout.write(next(payloads))
+        return Process()
+
+    async def verify(path):
+        return (path.read_bytes() == b'PGDMPvalid-old', '校验结果')
+
+    monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
+    monkeypatch.setattr(backup, '_verify_archive', verify)
+    url = URL.create('postgresql', username='backup', host='db.test', database='orders')
+    schedule_id = uuid4()
+    valid = await backup.dump_database(url, schedule_id, 1)
+    broken = await backup.dump_database(url, schedule_id, 1)
+    assert valid.verified and Path(valid.path).exists()
+    assert broken.generated and not broken.verified and Path(broken.path).exists()
+    assert Path(valid.path).exists()
+
+
+async def test_corrupt_archive_stops_before_isolated_container(tmp_path, monkeypatch):
+    archive = tmp_path / 'broken.dump'
+    archive.write_bytes(b'PGDMPbroken')
+    monkeypatch.setattr(backup.shutil, 'which', lambda name: '/usr/bin/pg_restore' if name == 'pg_restore' else None)
+
+    class Process:
+        returncode = 2
+        async def wait(self):
+            return self.returncode
+
+    launched = []
+    async def launch(*args, **kwargs):
+        launched.append(args)
+        return Process()
+
+    monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
+    verified, details = await backup._verify_archive(archive)
+    assert not verified and '目录校验失败' in details
+    assert launched and '--list' in launched[0]
+
+
+def test_replica_copy_is_verified_and_does_not_overwrite_existing_backup(tmp_path):
+    source = tmp_path / 'backup.dump'
+    replica = tmp_path / 'offsite'
+    replica.mkdir(mode=0o700)
+    replica.chmod(0o700)
+    source.write_bytes(b'PGDMParchive-content')
+    assert backup._copy_replica(source, str(replica))
+    copied = replica / source.name
+    assert copied.read_bytes() == source.read_bytes()
+    assert copied.stat().st_mode & 0o777 == 0o600
+    assert not backup._copy_replica(source, str(replica))
 
 
 async def test_shutdown_stops_local_dump_and_releases_task(client, plane, tmp_path, monkeypatch):

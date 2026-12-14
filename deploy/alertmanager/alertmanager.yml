@@ -7,8 +7,18 @@ route:
   group_interval: 30s
   repeat_interval: 5m
   receiver: "senvt-agent-webhook"
+  routes:
+    - matchers: ['route="platform"']
+      receiver: "platform"
 
 receivers:
+  # Independent of the API. Visible locally at http://127.0.0.1:9093 by default.
+  # To notify externally, copy this file outside the repository, set
+  # SENVT_ALERTMANAGER_CONFIG to its absolute path, and enable the two lines
+  # below using your Alertmanager-compatible webhook URL in the private copy.
+  - name: "platform"
+    # webhook_configs:
+    #   - url: "https://your-receiver.example/alertmanager"
   - name: "senvt-agent-webhook"
     webhook_configs:
       - url: "http://host.docker.internal:8000/api/v1/webhooks/alertmanager"

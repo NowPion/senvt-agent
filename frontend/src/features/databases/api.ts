@@ -1,4 +1,5 @@
 import { request, requestVoid } from '../../shared/api/http';
+import type { DatabaseQuery, QueryPage, TableInfo, TableSelection } from './queries';
 
 export const engines = { postgresql: 'PostgreSQL', mysql: 'MySQL', redis: 'Redis' };
 export type Engine = keyof typeof engines;
@@ -70,4 +71,10 @@ export const databasesApi = {
     request<{ latency_ms: number }>(`${base}/${id}/test`, { method: 'POST', signal }),
   databaseStatus: (id: string, signal?: AbortSignal) =>
     request<DatabaseSnapshot>(`${base}/${id}/status`, { method: 'POST', signal }),
+  databaseTables: (id: string, search: string, signal: AbortSignal) =>
+    request<{ tables: TableSelection[]; more: boolean }>(`${base}/${id}/tables`, { method: 'POST', body: JSON.stringify({ search }), signal }),
+  databaseSchema: (id: string, table: TableSelection, signal: AbortSignal) =>
+    request<TableInfo>(`${base}/${id}/schema`, { method: 'POST', body: JSON.stringify(table), signal }),
+  queryDatabase: (id: string, query: DatabaseQuery, signal: AbortSignal) =>
+    request<QueryPage>(`${base}/${id}/query`, { method: 'POST', body: JSON.stringify(query), signal }),
 };

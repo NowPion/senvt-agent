@@ -2,6 +2,7 @@ from uuid import UUID
 
 from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage
+from sqlalchemy import select
 import pytest
 
 from app.approvals.models import AuditLog, TicketStatus
@@ -13,6 +14,7 @@ from app.copilot.service import CopilotService
 from app.gateway.executor import ControlledExecutor
 from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.policy import RemediationActionType, RiskLevel
+from app.incidents.delivery import Delivery
 from app.incidents.ingest import IncidentIngestService
 from app.incidents.notifier import AlertNotifierService, AlertWebhookCreate, format_webhook_payload
 from app.incidents.prober import HealthProberService
@@ -214,6 +216,7 @@ async def test_copilot_multi_turn_tool_calls_and_inline_custom_command_approval(
     # Operator approves inline ticket -> executes & records audit
     exec_msg = await copilot.approve_inline_ticket(db_session, sess.id, turn2.proposed_ticket.id, approver='dong')
     assert '执行成功' in exec_msg.content
+    assert '未关联应用' in exec_msg.content and '未确认恢复' in exec_msg.content
     assert custom_ran == ['docker exec caddy caddy reload --config /etc/caddy/Caddyfile']
     detail = await copilot.get_session_detail(db_session, sess.id)
     assert len(detail.messages) == 5
@@ -243,27 +246,20 @@ async def test_docker_prober_and_alert_webhook_delivery(
     assert format_webhook_payload('wecom', 'Alert', 'Down')['msgtype'] == 'markdown'
     assert format_webhook_payload('dingtalk', 'Alert', 'Down')['msgtype'] == 'markdown'
 
-    sent: list[tuple[str, str]] = []
-
-    async def spy_notify(_s, *, title: str, body: str, severity: str = 'critical'):
-        sent.append((title, body))
-
-    notifier.notify_all = spy_notify  # type: ignore[method-assign]
-
     async def failing_docker_probe(_s, _hid: UUID, cname: str) -> tuple[bool, str]:
         return False, f'容器 {cname} 已退出 (exited)'
 
     prober = HealthProberService(
         ingest_service=IncidentIngestService(),
         failure_threshold=2,
-        notifier=notifier,
         docker_probe_fn=failing_docker_probe,
     )
     assert await prober.probe_application_once(db_session, app_obj) is None
     outcome = await prober.probe_application_once(db_session, app_obj)
     assert outcome is not None and outcome.should_trigger_diagnosis is True
-    assert len(sent) == 1
-    assert 'demo-api' in sent[0][0]
+    job = (await db_session.scalars(select(Delivery))).one()
+    assert job.hook_id == hook.id and job.incident_id == outcome.incident_id
+    assert 'demo-api' in job.title and job.status == 'pending'
     await notifier.delete_webhook(db_session, hook.id)
 
 

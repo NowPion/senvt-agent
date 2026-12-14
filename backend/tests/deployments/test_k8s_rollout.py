@@ -1,0 +1,131 @@
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from kubernetes_asyncio import client
+
+from app.assets.models import EnvironmentType
+from app.assets.schemas import K8sClusterCreate
+from app.deployments import deployers
+from app.deployments.models import DeployTargetType, ReleaseStatus
+from app.deployments.schemas import ApplicationCreate, ReleaseCreate
+from app.deployments.service import DeploymentFailed, DeploymentService
+
+
+def workload(kind, *, generation=3, observed=3, replicas=2, updated=2, ready=2, **fields):
+    status_cls = client.V1DeploymentStatus if kind == 'Deployment' else client.V1StatefulSetStatus
+    return SimpleNamespace(
+        metadata=client.V1ObjectMeta(generation=generation, uid='orders-uid'),
+        spec=SimpleNamespace(replicas=2),
+        status=status_cls(observed_generation=observed, replicas=replicas, updated_replicas=updated,
+                          ready_replicas=ready, **fields),
+    )
+
+
+@pytest.fixture
+def workload_release(monkeypatch):
+    @asynccontextmanager
+    async def kube_api(config):
+        yield object()
+
+    monkeypatch.setattr(deployers, 'kube_api', kube_api)
+    monkeypatch.setattr(client, 'CoreV1Api', lambda api: SimpleNamespace())
+
+    def release(kind, read):
+        async def patch(name, namespace, body, **kwargs):
+            assert (name, namespace) == ('api', 'orders')
+            assert kwargs['_content_type'] == 'application/apply-patch+yaml'
+            return workload(kind, observed=2)
+
+        version, _, method = deployers.KINDS[kind]
+        apps = SimpleNamespace(**{'patch_namespaced_' + method: patch, 'read_namespaced_' + method: read})
+        monkeypatch.setitem(deployers.KINDS, kind, (version, lambda api: apps, method))
+        return ReleaseCreate(artifact_content=f'''apiVersion: apps/v1
+kind: {kind}
+metadata: {{name: api}}
+spec:
+  replicas: 2
+  selector: {{matchLabels: {{app: api}}}}
+  template:
+    metadata: {{labels: {{app: api}}}}
+    spec:
+      containers: [{{name: api, image: orders:v3}}]
+''')
+
+    return release
+
+
+@pytest.fixture
+def apply_workload(monkeypatch, asset_service, workload_release):
+    cluster = SimpleNamespace(id=1, allowed_namespaces=['orders'])
+    app = SimpleNamespace(cluster_id=1, namespace='orders', slug='api', registry_id=None)
+    monkeypatch.setattr(deployers, 'required', AsyncMock(return_value=cluster))
+    monkeypatch.setattr(asset_service, 'get_decrypted_k8s_kubeconfig', AsyncMock(return_value={}))
+
+    async def apply(kind, read):
+        await deployers.K8sManifestDeployer(asset_service).apply(None, app, 3, workload_release(kind, read))
+
+    return apply
+
+
+@pytest.mark.parametrize('kind,fields', [
+    ('Deployment', {'observed': 2}),
+    ('Deployment', {'generation': 4, 'observed': 3}),
+    ('Deployment', {'updated': 1}),
+    ('Deployment', {'updated': None}),
+    ('Deployment', {'ready': None}),
+    ('Deployment', {'replicas': 3}),  # A ready old Pod can mask a new Pod that is not ready yet.
+    ('Deployment', {'unavailable_replicas': 1}),
+    ('Deployment', {'conditions': [client.V1DeploymentCondition(type='ReplicaFailure', status='True')]}),
+    ('Deployment', {'conditions': [client.V1DeploymentCondition(type='Available', status='False')]}),
+    ('Deployment', {'conditions': [client.V1DeploymentCondition(
+        type='Progressing', status='False', reason='ProgressDeadlineExceeded',
+    )]}),
+    ('StatefulSet', {'ready': 1}),
+    ('StatefulSet', {'observed': None}),
+])
+async def test_apply_rejects_unconfirmed_rollout(apply_workload, monkeypatch, kind, fields):
+    monkeypatch.setattr(deployers, '_ROLLOUT_TIMEOUT', 0, raising=False)
+    read = AsyncMock(return_value=workload(kind, **fields))
+    with pytest.raises(RuntimeError, match='rollout'):
+        await apply_workload(kind, read)
+
+
+@pytest.mark.parametrize('kind', ['Deployment', 'StatefulSet'])
+async def test_apply_waits_until_new_generation_is_ready(apply_workload, monkeypatch, kind):
+    monkeypatch.setattr(deployers, '_ROLLOUT_POLL_INTERVAL', 0, raising=False)
+    statuses = iter([workload(kind, observed=2), workload(kind, ready=1), workload(kind)])
+    ready = False
+
+    async def read(name, namespace, **kwargs):
+        nonlocal ready
+        assert (name, namespace) == ('api', 'orders')
+        obj = next(statuses)
+        ready = obj.status.observed_generation == 3 and obj.status.ready_replicas == 2
+        return obj
+
+    await apply_workload(kind, read)
+    assert ready, 'HTTP verification could start while old Pods still serve traffic'
+
+
+async def test_failed_rollout_cannot_publish_health_from_old_pods(db_session, asset_service, workload_release, monkeypatch):
+    monkeypatch.setattr(deployers, '_ROLLOUT_TIMEOUT', 0, raising=False)
+    cluster = await asset_service.create_k8s_cluster(db_session, K8sClusterCreate(
+        name='orders', env=EnvironmentType.PROD, allowed_namespaces=['orders'],
+        diagnostic_kubeconfig='read', executor_kubeconfig='write',
+    ))
+    prober = SimpleNamespace(observe=AsyncMock(return_value={'healthy': True, 'detail': 'Old Pod HTTP 200'}))
+    service = DeploymentService(asset_service, health_prober=prober, health_startup_grace=0, health_check_interval=0)
+    app = await service.create_application(db_session, ApplicationCreate(
+        name='API', slug='api', env=EnvironmentType.PROD, namespace='orders', cluster_id=cluster.id,
+        target_type=DeployTargetType.K8S_MANIFEST, healthcheck_url='https://orders.example/health',
+    ))
+    release = workload_release('Deployment', AsyncMock(return_value=workload('Deployment', observed=2)))
+    with pytest.raises(DeploymentFailed, match='rollout'):
+        await service.deploy_release(db_session, app.id, release, operator='ops')
+    failed, = await service.list_releases(db_session, app.id)
+    assert failed.status == ReleaseStatus.FAILED
+    assert failed.health is None
+    assert app.active_version == 0
+    prober.observe.assert_not_awaited()

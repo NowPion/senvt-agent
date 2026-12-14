@@ -1,5 +1,6 @@
 import type { LocationQueryRaw } from 'vue-router';
 import type { Overview } from './types';
+import { sourceNames } from '../alerts/api';
 import { healthLabel, incidentLabel } from './status';
 
 type Row = {
@@ -27,7 +28,7 @@ export function buildQueue(data: Overview, env: string, search: string): Row[] {
     const app = apps.get(issue.app_id ?? '');
     if (!keep(issue.env) || !matches(search, issue.title, app?.slug ?? '', app?.name ?? '', issue.owner ?? '未认领')) continue;
     rows.push({ id: issue.id, kind: 'incident', label: incidentLabel(issue), title: issue.title,
-      context: `${app?.name ?? issue.source} · ${issue.owner ?? '未认领'}`, env: issue.env, time: issue.created_at,
+      context: `${app?.name ?? sourceNames[issue.source] ?? issue.source} · ${issue.owner ?? '未认领'}`, env: issue.env, time: issue.created_at,
       priority: issue.state === 'Escalated' ? 0 : 3,
       to: { name: 'workbench', query: { mode: 'incidents', incidentId: issue.id } } });
   }

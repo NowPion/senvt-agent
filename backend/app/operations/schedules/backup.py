@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import dataclass
 from hashlib import sha256
 import logging
 import os
@@ -12,6 +13,14 @@ from uuid import UUID, uuid4
 from sqlalchemy.engine import URL
 
 from app.db import utcnow
+
+@dataclass(frozen=True)
+class BackupResult:
+    path: str
+    generated: bool
+    verified: bool
+    replica_verified: bool | None
+    details: str
 
 logger = logging.getLogger(__name__)
 _ARCHIVE = re.compile(r'senvt-\d{8}T\d{12}Z-[a-f0-9]{32}\.dump')
@@ -99,14 +108,127 @@ async def _stop(process: asyncio.subprocess.Process, docker: str | None, name: s
             logger.warning('无法清理中断的 Docker 备份，请检查 Docker 运行状态')
 
 
-async def dump_database(url: URL, schedule_id: UUID, retention: int) -> str:
+async def _docker(command: list[str], *, input_file: Path | None = None, timeout: int = 120) -> int:
+    docker = shutil.which('docker')
+    if not docker:
+        raise BackupError('需要 Docker 才能完成 PostgreSQL 归档校验和隔离还原演练')
+    process = await asyncio.create_subprocess_exec(
+        docker, *command, stdin=asyncio.subprocess.PIPE if input_file else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        env={k: v for k, v in os.environ.items() if k in {'HOME', 'PATH', 'LANG', 'LC_ALL'} or k.startswith('DOCKER_')},
+    )
+    try:
+        if input_file:
+            try:
+                with input_file.open('rb') as archive:
+                    while block := await asyncio.to_thread(archive.read, 1024 * 1024):
+                        process.stdin.write(block)
+                        await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                process.stdin.close()
+        await asyncio.wait_for(process.wait(), timeout=timeout)
+        return process.returncode or 0
+    except (asyncio.CancelledError, TimeoutError):
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+        raise
+
+
+async def _verify_archive(path: Path) -> tuple[bool, str]:
+    local = shutil.which('pg_restore')
+    if local:
+        process = await asyncio.create_subprocess_exec(local, '--list', str(path), stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            listed = await asyncio.wait_for(process.wait(), timeout=60)
+        except TimeoutError:
+            await _stop(process, None, '')
+            return False, '归档目录校验超时'
+    else:
+        listed = await _docker(['run', '--rm', '--network', 'none', '--log-driver=none', '-i',
+            'postgres:16-alpine', 'pg_restore', '--list'], input_file=path, timeout=60)
+    if listed:
+        return False, '归档目录校验失败，文件可能损坏或版本不兼容'
+    docker = shutil.which('docker')
+    if not docker:
+        return False, '归档完整，但未安装 Docker，无法进行隔离还原演练'
+    name = f'senvt-restore-{uuid4().hex}'
+    try:
+        start = await _docker(['run', '--detach', '--rm', '--network', 'none', '--log-driver=none',
+            '--name', name, '-e', 'POSTGRES_HOST_AUTH_METHOD=trust', 'postgres:16-alpine'], timeout=60)
+        if start:
+            return False, '无法启动隔离 PostgreSQL 容器'
+        ready = False
+        for _ in range(60):
+            code = await _docker(['exec', name, 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres'], timeout=5)
+            if code == 0:
+                ready = True
+                break
+            await asyncio.sleep(1)
+        if not ready:
+            return False, '隔离 PostgreSQL 容器启动超时'
+        restored = await _docker(['exec', '-i', name, 'pg_restore', '--exit-on-error', '--no-owner',
+            '--no-privileges', '--no-password', '-U', 'postgres', '-d', 'postgres'], input_file=path, timeout=600)
+        if restored:
+            return False, '隔离还原失败，原有有效备份已保留'
+        sql = "DO $$ DECLARE t record; n bigint; tables integer := 0; BEGIN " \
+              "FOR t IN SELECT schemaname, tablename FROM pg_tables WHERE schemaname NOT IN " \
+              "('pg_catalog','information_schema') LOOP tables := tables + 1; " \
+              "EXECUTE format('SELECT count(*) FROM %I.%I', t.schemaname, t.tablename) INTO n; " \
+              "END LOOP; IF tables = 0 THEN RAISE EXCEPTION 'no readable tables'; END IF; END $$;"
+        checked = await _docker(['exec', name, 'psql', '-U', 'postgres', '-d', 'postgres',
+            '-v', 'ON_ERROR_STOP=1', '-c', sql], timeout=120)
+        return (checked == 0, '隔离还原及表数据读取核验通过' if checked == 0 else '隔离还原后的关键表读取核验失败')
+    finally:
+        await _docker(['rm', '--force', name], timeout=15)
+
+
+def _copy_replica(source: Path, directory: str | None) -> bool | None:
+    target = directory or os.getenv('SENVT_BACKUP_REPLICA_DIR')
+    if not target:
+        return None
+    replica = Path(target)
+    if not replica.is_absolute() or not replica.is_dir() or replica.is_symlink():
+        return False
+    info = replica.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        return False
+    destination = replica / source.name
+    temporary = destination.with_suffix('.partial')
+    if destination.exists() or destination.is_symlink():
+        return False
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with source.open('rb') as input_stream, os.fdopen(fd, 'wb') as output_stream:
+            shutil.copyfileobj(input_stream, output_stream)
+            output_stream.flush()
+            os.fsync(output_stream.fileno())
+        if _digest(source) != _digest(temporary):
+            temporary.unlink(missing_ok=True)
+            return False
+        temporary.replace(destination)
+        return _digest(source) == _digest(destination)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        return False
+
+
+def _digest(path: Path) -> str:
+    digest = sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+async def dump_database(url: URL, schedule_id: UUID, retention: int,
+                        replica_directory: str | None = None) -> BackupResult:
     token = uuid4().hex
     name = f'senvt-backup-{token}'
     command, env, docker = _command(url, name)
-    # A restored database retains all schedule IDs. Never rotate the source database's copies.
     identity = f"{url.host}\0{env['PGPORT']}\0{url.database}"
     directory = _directory(sha256(identity.encode()).hexdigest()[:24], schedule_id)
-    # A hard process exit may have left an unpublished staging file in this task's private directory.
     for orphan in directory.glob('senvt-*.partial'):
         if _ARCHIVE.fullmatch(orphan.with_suffix('.dump').name) and not orphan.is_symlink() and orphan.is_file():
             orphan.unlink(missing_ok=True)
@@ -116,7 +238,8 @@ async def dump_database(url: URL, schedule_id: UUID, retention: int) -> str:
     try:
         with os.fdopen(fd, 'w+b') as stream:
             process = await asyncio.create_subprocess_exec(
-                *command, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=stream, stderr=asyncio.subprocess.DEVNULL,
+                *command, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=stream,
+                stderr=asyncio.subprocess.DEVNULL,
             )
             try:
                 result = await asyncio.wait_for(process.wait(), timeout=600)
@@ -131,13 +254,24 @@ async def dump_database(url: URL, schedule_id: UUID, retention: int) -> str:
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)
-    # Only this task's complete archives are eligible. Never rotate after a failed dump.
+
     try:
-        older = sorted((p for p in directory.iterdir() if p != destination and _ARCHIVE.fullmatch(p.name)
-                        and not p.is_symlink() and p.is_file()), reverse=True)
-        for expired in older[retention - 1:]:
-            expired.unlink()
-    except OSError:
-        logger.warning('备份已完成，清理旧文件失败，请检查备份目录权限')
-        raise BackupError(f'已生成 {destination}，旧备份清理失败，请检查目录权限') from None
-    return str(destination)
+        verified, details = await _verify_archive(destination)
+    except (OSError, BackupError, TimeoutError):
+        verified, details = False, '隔离还原演练失败，请检查 Docker 状态和归档文件'
+    replica_verified = None
+    if verified:
+        replica_verified = await asyncio.to_thread(_copy_replica, destination, replica_directory)
+        if replica_verified is False:
+            details = '隔离还原通过，但异地副本复制或 SHA-256 校验失败'
+    if verified and replica_verified is not False:
+        try:
+            older = sorted((path for path in directory.iterdir() if path != destination and
+                            _ARCHIVE.fullmatch(path.name) and not path.is_symlink() and path.is_file()), reverse=True)
+            for expired in older[retention - 1:]:
+                expired.unlink()
+        except OSError:
+            logger.warning('备份已通过验证，清理旧文件失败')
+            details = '归档与还原校验通过，但旧备份清理失败'
+            verified = False
+    return BackupResult(str(destination), True, verified, replica_verified, details)

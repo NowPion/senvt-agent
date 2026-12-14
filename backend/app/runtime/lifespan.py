@@ -10,9 +10,12 @@ from sqlalchemy import select, text
 
 from app.db import Base
 from app.deployments.models import Application
+from app.incidents.delivery import delivery_loop
 from app.operations.monitor.service import monitor_loop
 from app.operations.schedules.service import scheduler_loop
 from app.runtime.container import AppContainer
+from app.runtime.health import beat, reset_beats
+from app.runtime.worker import worker_owner
 
 logger = logging.getLogger(__name__)
 
@@ -51,9 +54,11 @@ class MonitoringLoop:
                     targets = list(await session.scalars(
                         select(Application.id).where(Application.healthcheck_url.is_not(None))
                     ))
-                # Use independent sessions and leave pool capacity for interactive requests.
+                beat('application_probe')
+                # Each batch is progress even when the whole fleet takes several minutes.
                 for offset in range(0, len(targets), 4):
                     await asyncio.gather(*(self._probe(key) for key in targets[offset:offset + 4]))
+                    beat('application_probe')
             except Exception:
                 logger.exception('Health prober iteration failed')
             await asyncio.sleep(self.interval)
@@ -71,10 +76,13 @@ async def _stop_personal_tasks(tasks: list[asyncio.Task]) -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, interval_seconds):
+
+def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, interval_seconds, run_workers=True):
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         services: AppContainer = app.state.container
+        app.state.probe_interval = interval_seconds
+        app.state.probe_expected = run_prober or getattr(app.state, 'external_worker', False)
         async with AsyncExitStack() as stack:
             if engine is not None:
                 stack.push_async_callback(engine.dispose)
@@ -85,7 +93,7 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
                     await conn.run_sync(Base.metadata.create_all)
                     if conn.dialect.name == 'postgresql':
                         await conn.execute(text("ALTER TYPE remediationactiontype ADD VALUE IF NOT EXISTS 'HOST_CUSTOM_COMMAND'"))
-            if checkpoint_url:
+            if engine is not None and checkpoint_url:
                 pool = AsyncConnectionPool(
                     conninfo=checkpoint_url.replace('postgresql+asyncpg://', 'postgresql://'),
                     max_size=10, open=False,
@@ -98,9 +106,12 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
                 runner = services.diagnosis_runner
                 runner.checkpointer = saver
                 runner.graph = runner._compile_graph()
-            if engine is not None:
-                # Both loops are idle until the owner opts in. Manual-only preview still runs saved tasks.
-                tasks = [asyncio.create_task(loop(services), name=loop.__name__) for loop in (scheduler_loop, monitor_loop)]
+            if engine is not None and run_workers:
+                await stack.enter_async_context(worker_owner(engine))
+                reset_beats()
+                # Persistent workers run only in the process holding the owner lock.
+                tasks = [asyncio.create_task(loop(services), name=loop.__name__)
+                         for loop in (scheduler_loop, monitor_loop, delivery_loop)]
                 stack.push_async_callback(_stop_personal_tasks, tasks)
             if run_prober:
                 monitor = MonitoringLoop(services, interval_seconds)

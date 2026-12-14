@@ -52,9 +52,9 @@ export const deploymentsApi = {
     }
     return finalRelease;
   },
-  rollbackRelease: (appId: string, targetVersion: number, activeVersion: number) =>
+  rollbackRelease: (appId: string, targetVersion: number, activeVersion: number, confirmUnverified = false) =>
     request<ReleaseRead>(`/api/v1/apps/${appId}/rollback`, {
       method: 'POST',
-      body: JSON.stringify({ target_version: targetVersion, expected_active_version: activeVersion }),
+      body: JSON.stringify({ target_version: targetVersion, expected_active_version: activeVersion, confirm_unverified: confirmUnverified }),
     }),
 };

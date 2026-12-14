@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_container, get_session
 from app.operations.monitor import service
-from app.operations.monitor.schemas import MonitorHistory, MonitorSwitch, PointRead
+from app.operations.monitor.schemas import MonitorHistory, MonitorOverview, MonitorSettingsRead, MonitorSettingsWrite, MonitorSwitch, PointRead
 from app.runtime.container import AppContainer
 
 
@@ -30,6 +30,22 @@ class MonitorRoute(APIRoute):
 
 
 router = APIRouter(prefix='/api/v1/monitor', tags=['monitor'], route_class=MonitorRoute)
+
+
+@router.get('/overview')
+async def read_overview(response: Response, session: AsyncSession = Depends(get_session)) -> MonitorOverview:
+    response.headers['Cache-Control'] = 'no-store'
+    return await service.overview(session)
+
+
+@router.get('/settings')
+async def read_settings(session: AsyncSession = Depends(get_session)) -> MonitorSettingsRead:
+    return await service.settings(session)
+
+
+@router.put('/settings')
+async def write_settings(body: MonitorSettingsWrite, session: AsyncSession = Depends(get_session)) -> MonitorSettingsRead:
+    return await service.update_settings(session, body)
 
 
 @router.get('/{host_id}')

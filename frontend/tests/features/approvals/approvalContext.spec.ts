@@ -17,6 +17,29 @@ const ticket = {
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('审批工作台', () => {
+  it('withdraws an open confirmation when the original alert resolves externally', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(new Date(ticket.created_at));
+    vi.spyOn(api, 'listApprovals').mockResolvedValueOnce([{ ...ticket, expires_at: '2026-01-01T01:00:00Z' }]).mockResolvedValue([]);
+    vi.spyOn(api, 'listAuditLogs').mockResolvedValue([]);
+    const approve = vi.spyOn(api, 'approveTicket');
+    const router = createRouter({ history: createMemoryHistory(), routes });
+    await router.push('/approvals');
+    const wrapper = mount(ApprovalsAuditPage, { global: { plugins: [router, ElementPlus] } });
+    try {
+      await flushPromises();
+      await wrapper.get('[data-testid="review-approve"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.get('[role="dialog"]').text()).toContain('收款超时');
+      await vi.advanceTimersByTimeAsync(15000);
+      await flushPromises();
+      expect(wrapper.find('[data-testid="submit-decision"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="review-approve"]').exists()).toBe(false);
+      expect(wrapper.text()).toContain('已不再待审批');
+      expect(approve).not.toHaveBeenCalled();
+    } finally { wrapper.unmount(); }
+  });
+
   it('identifies the target with audit offline and blocks approval after its deadline', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
     vi.setSystemTime(new Date(ticket.created_at));

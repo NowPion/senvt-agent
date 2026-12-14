@@ -47,6 +47,18 @@ describe('application probe history', () => {
     }
   });
 
+  it('shows liveness-only evidence without counting it as a successful or failed probe', async () => {
+    vi.spyOn(api, 'getAppHealthHistory').mockResolvedValue({ ...history, has_more: false,
+      samples: [{ ...history.samples[0], healthy: null, detail: '未配置 HEALTHCHECK' }, history.samples[1]] });
+    const wrapper = openHistory();
+    try {
+      await flushPromises();
+      expect(wrapper.text()).toContain('未配置 HEALTHCHECK');
+      expect(wrapper.text()).toContain('0%（0/1）');
+      expect(wrapper.text()).toContain('最近失败（1 次）');
+    } finally { wrapper.unmount(); }
+  });
+
   it('marks evidence for an earlier probe without crediting the new address for its success', async () => {
     vi.spyOn(api, 'getAppHealthHistory').mockResolvedValue({
       ...history, settings_changed_at: '2026-12-01T23:58:00Z',

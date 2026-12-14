@@ -36,7 +36,7 @@ services:
     ports:
       - "127.0.0.1:9093:9093"
     volumes:
-      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - "${SENVT_ALERTMANAGER_CONFIG:-./alertmanager/alertmanager.yml}:/etc/alertmanager/alertmanager.yml:ro"
       - senvt_alertmanager_data:/alertmanager
     extra_hosts:
       - "host.docker.internal:host-gateway"

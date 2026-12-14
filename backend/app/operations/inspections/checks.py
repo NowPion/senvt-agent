@@ -68,4 +68,6 @@ async def inspect_target(
         return Finding('unknown', '巡检期间版本或检查记录已更新，请重新检查', metrics)
     # Reports are shared independently of the inventory. Do not export probe URLs or query strings.
     detail = re.sub(r'(?i)\b(?:https?|tcp|docker)://\S+', '[检查地址]', observation['detail'])
+    if observation['healthy'] and 'health=none' in observation['detail']:
+        return Finding('unknown', '容器运行中，缺少 HEALTHCHECK，无法确认业务健康', metrics)
     return Finding('ok' if observation['healthy'] else 'critical', scrub_sensitive_text(detail), metrics)

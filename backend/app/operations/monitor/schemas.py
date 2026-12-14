@@ -1,7 +1,8 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 
 class MonitorSwitch(BaseModel):
@@ -31,3 +32,42 @@ class MonitorHistory(BaseModel):
     latest: PointRead | None
     last_success: PointRead | None
     points: list[PointRead]
+
+
+class MonitorSettingsRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    cpu_pct: float
+    memory_pct: float
+    disk_pct: float
+    load_per_core: float
+    failure_count: int
+
+
+class MonitorSettingsWrite(MonitorSettingsRead):
+    model_config = ConfigDict(extra='forbid', from_attributes=True)
+    cpu_pct: float = Field(ge=1, le=100)
+    memory_pct: float = Field(ge=1, le=100)
+    disk_pct: float = Field(ge=1, le=100)
+    load_per_core: float = Field(ge=0.1, le=100)
+    failure_count: int = Field(ge=2, le=20)
+
+
+class MonitorHostSummary(BaseModel):
+    id: UUID
+    name: str
+    ip: str
+    port: int
+    env: str
+    pinned: bool
+    enabled: bool
+    running: bool
+    status: Literal['healthy', 'risk', 'failed', 'stale', 'paused', 'missing', 'unmonitored']
+    reason: str
+    latest: PointRead | None
+    last_success_at: datetime | None
+    consecutive_failures: int
+    risk_score: float
+
+
+class MonitorOverview(BaseModel):
+    hosts: list[MonitorHostSummary]

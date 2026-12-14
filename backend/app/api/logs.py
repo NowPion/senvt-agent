@@ -4,8 +4,8 @@ from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from starlette.types import Send
 
-from app.operations.logs.models import StreamRequest, Target
-from app.operations.logs.stream import SourceError, discover, events
+from app.operations.logs.models import HistoryRequest, StreamRequest, Target
+from app.operations.logs.stream import SourceError, discover, events, history as read_history
 
 
 class LogRoute(APIRoute):
@@ -45,3 +45,12 @@ async def containers(request: Request, body: Target):
 async def stream(request: Request, body: StreamRequest):
     return LogResponse(events(request.app.state, body), media_type='application/x-ndjson',
                        headers={'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no'})
+
+
+@router.post('/history')
+async def historical_logs(request: Request, body: HistoryRequest, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
+    try:
+        return await read_history(request.app.state, body)
+    except SourceError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from None

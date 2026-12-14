@@ -1,55 +1,29 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue';
-import { api } from '../../app/api';
-import type { ReleaseRead } from '../deployments/types';
-import type { IncidentState } from './types';
+import type { IncidentDetailRead } from './types';
 import { localTime } from './labels';
 
-const props = defineProps<{ appId: string; name?: string; state: IncidentState }>();
+defineProps<{ incident: IncidentDetailRead; name?: string }>();
 const labels = { succeeded: '已下发', failed: '发布失败', rolled_back: '已回滚' };
-const releases = ref<ReleaseRead[]>([]);
-const loading = ref(false);
-const error = ref('');
-let revision = 0;
-async function load() {
-  const current = ++revision;
-  error.value = '';
-  loading.value = true;
-  try {
-    const list = await api.listReleases(props.appId);
-    if (current === revision) releases.value = list.slice(0, 3);
-  } catch (err) {
-    if (current === revision) error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    if (current === revision) loading.value = false;
-  }
-}
-watch(() => props.appId, () => {
-  releases.value = [];
-  void load();
-}, { immediate: true });
-watch(() => props.state, (state) => {
-  if (state === 'Resolved' || state === 'Escalated') void load();
-});
-onBeforeUnmount(() => { ++revision; });
 </script>
 
 <template>
   <section class="panel">
     <div class="panel-head flex-wrap gap-2">
-      <h2>关联应用 · 近期发布</h2>
-      <a :href="`/apps?appId=${encodeURIComponent(appId)}`" class="text-[var(--accent)] underline underline-offset-2">查看 {{ name || appId }} 发布记录</a>
+      <h2>故障关联发布</h2>
+      <a v-if="incident.app_id" :href="`/apps?appId=${encodeURIComponent(incident.app_id)}`" class="text-[var(--accent)] underline underline-offset-2">查看 {{ name || incident.app_id }} 发布记录</a>
     </div>
-    <p v-if="error" role="alert" class="p-4 text-[var(--danger)]">发布记录加载失败：{{ error }} <el-button @click="load">重试</el-button></p>
-    <div v-else-if="!releases.length" class="muted p-4" role="status">{{ loading ? '正在加载发布记录…' : '此应用暂无发布记录' }}</div>
-    <div v-for="release in releases" :key="release.id" class="flex flex-wrap items-baseline gap-x-4 gap-y-1 border-b border-[var(--line)] px-4 py-3 text-sm last:border-b-0">
+    <p class="muted p-4 text-sm">故障前两小时至{{ incident.resolved_at ? '故障结束' : '当前' }}，最多显示最近 10 条。{{ !incident.snapshot ? '旧记录没有保存当时版本。' : '' }}</p>
+    <p v-if="!incident.related_releases?.length" class="muted px-4 pb-4" role="status">此时间段暂无发布记录</p>
+    <div v-for="release in incident.related_releases" :key="release.version" class="flex flex-wrap items-baseline gap-x-4 gap-y-1 border-t border-[var(--line)] px-4 py-3 text-sm">
       <strong class="mono">v{{ release.version }}</strong>
+      <strong v-if="release.version === incident.snapshot?.version" class="text-[var(--accent)]">故障发生时版本</strong>
+      <span v-else-if="Date.parse(release.created_at) > Date.parse(incident.created_at)">故障后发布</span>
       <span :class="{ 'text-[var(--danger)]': release.status === 'failed' }">{{ labels[release.status] }}</span>
-      <span v-if="release.health" :class="{ 'text-[var(--danger)]': release.health.healthy === false }">
-        {{ release.health.healthy === true ? '复检通过' : release.health.healthy === false ? '复检异常' : '未验证' }}
+      <span :class="{ 'text-[var(--danger)]': release.healthy === false }">
+        {{ release.healthy === true ? '复检通过' : release.healthy === false ? '复检异常' : '未验证' }}
       </span>
       <time class="muted">{{ localTime(release.created_at) }}</time>
-      <span>{{ release.operator }}</span><span class="muted">{{ release.note }}</span>
+      <span class="muted">{{ release.note }}</span>
     </div>
   </section>
 </template>

@@ -6,6 +6,7 @@ import { api } from '../../../src/app/api';
 import SchedulesPage from '../../../src/pages/SchedulesPage.vue';
 import type { InspectionReport } from '../../../src/features/inspections/types';
 import type { Schedule, ScheduleRun } from '../../../src/features/schedules/api';
+import type { DatabaseProfile } from '../../../src/features/databases/api';
 
 const timestamp = '2026-03-02T01:00:00Z';
 const report: InspectionReport = {
@@ -19,12 +20,13 @@ const report: InspectionReport = {
 const paused: Schedule = {
   id: 's1', name: '晚班', kind: 'inspection', enabled: false, next_run_at: null,
   rule: { frequency: 'daily', timezone: 'Asia/Shanghai', at: '21:30' }, retention: null,
-  inspection: { host_ids: ['host-1'], app_ids: ['app-1'], thresholds: report.thresholds },
+  inspection: { host_ids: ['host-1'], app_ids: ['app-1'], thresholds: report.thresholds }, backup: null,
 };
 const run: ScheduleRun = {
   id: 'e1', schedule_id: 's1', name: paused.name, kind: 'inspection', timezone: 'Asia/Shanghai',
   created_at: timestamp, started_at: timestamp, finished_at: null, trigger: 'manual', status: 'running',
   report_id: 'r1', message: '采集中', backup_path: null,
+  generated: null, verified: null, replica_verified: null, verification_details: null,
 };
 let wrapper: VueWrapper;
 
@@ -48,6 +50,7 @@ beforeEach(() => {
   vi.spyOn(api, 'getInspection').mockResolvedValue(report);
   vi.spyOn(api, 'listHosts').mockResolvedValue([]);
   vi.spyOn(api, 'listApps').mockResolvedValue([]);
+  vi.spyOn(api, 'listDatabases').mockResolvedValue([]);
   vi.spyOn(api, 'createSchedule').mockResolvedValue(paused);
   vi.spyOn(api, 'runSchedule').mockResolvedValue(run);
   vi.spyOn(api, 'setScheduleEnabled').mockResolvedValue(paused);
@@ -128,6 +131,40 @@ describe('定时任务中心', () => {
     expect(button('立即运行').element.disabled).toBe(true);
   });
 
+  it('selects an existing managed PostgreSQL connection and preserves its replica directory', async () => {
+    const profile: DatabaseProfile = {
+      id: 'db-1', name: '订单库', engine: 'postgresql', host: 'db.local', port: 5432,
+      database: 'orders', username: 'backup', tls: true, has_password: true,
+    };
+    vi.mocked(api.listDatabases).mockResolvedValue([profile]);
+    await openPage();
+    await button('新建任务').trigger('click');
+    await button('数据库备份').trigger('click');
+    await flushPromises();
+    await wrapper.get('input[aria-label="任务名称"]').setValue('订单库备份');
+    await wrapper.get('select[aria-label="备份目标"]').setValue('db-1');
+    await wrapper.get('input[aria-label="异地副本目录"]').setValue('/mnt/offsite/senvt');
+    await button('保存任务').trigger('click');
+    await flushPromises();
+    expect(api.createSchedule).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'backup', backup: { database_id: 'db-1', replica_directory: '/mnt/offsite/senvt' },
+    }));
+  });
+
+  it('shows file generation separately from a failed restore verification', async () => {
+    const failedVerification: ScheduleRun = {
+      ...run, kind: 'backup', status: 'completed', generated: true, verified: false,
+      replica_verified: false, verification_details: '隔离还原失败',
+    };
+    vi.mocked(api.listSchedules).mockResolvedValue({ schedules: [paused], runs: [failedVerification] });
+    await openPage();
+    expect(wrapper.text()).toContain('任务执行已完成');
+    expect(wrapper.text()).toContain('存在严重问题');
+    expect(wrapper.text()).toContain('文件已生成');
+    expect(wrapper.text()).toContain('隔离还原未通过');
+    expect(wrapper.text()).toContain('隔离还原失败');
+  });
+
   it('saves a backup without any hidden inspection fields', async () => {
     await openPage();
     await button('新建任务').trigger('click');
@@ -138,6 +175,7 @@ describe('定时任务中心', () => {
     await flushPromises();
     expect(api.createSchedule).toHaveBeenCalledWith(expect.objectContaining({
       name: '凌晨备份', kind: 'backup', retention: 4, inspection: null,
+      backup: { database_id: null, replica_directory: null },
     }));
   });
 });

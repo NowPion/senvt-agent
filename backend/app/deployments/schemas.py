@@ -91,8 +91,22 @@ class ReleasePreview(DTO):
     secret_change_flags: dict[str, str]
 
 
+class ReleaseHealthSummary(DTO):
+    healthy: bool | None
+    checked_at: datetime
+    detail: str = Field(exclude=True)
+
+    @model_validator(mode='after')
+    def require_healthcheck(self):
+        # Historical Docker probe rows stored liveness in the non-nullable healthy field.
+        if self.healthy and 'health=none' in self.detail:
+            self.healthy = None
+        return self
+
+
 class ReleaseDiffSummary(DTO):
     version: int
+    health: ReleaseHealthSummary | None = None
     created_at: datetime
     artifact_unified_diff: str
     secret_change_flags: dict[str, str]

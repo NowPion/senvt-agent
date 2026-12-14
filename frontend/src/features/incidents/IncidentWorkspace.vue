@@ -34,7 +34,14 @@ watch([() => props.incidentId, () => props.appId, () => props.start, () => props
   }, { immediate: true });
 
 void store.loadIncidents();
+function refreshQueue() {
+  if (!document.hidden && !store.loading && !store.deciding) void store.loadIncidents();
+}
+const timer = window.setInterval(refreshQueue, 15000);
+document.addEventListener('visibilitychange', refreshQueue);
 onBeforeUnmount(() => {
+  window.clearInterval(timer);
+  document.removeEventListener('visibilitychange', refreshQueue);
   ++revision;
   store.stopStream();
 });

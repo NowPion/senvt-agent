@@ -15,6 +15,7 @@ from app.approvals.queue import TicketSource, decision_queue
 from app.assets.models import AssetHost, AssetK8sCluster, EnvironmentType
 from app.db import utcnow
 from app.deployments.models import Application, ApplicationHealth, DeploymentRelease, DeployTargetType, ReleaseStatus
+from app.incidents.delivery import Delivery
 from app.incidents.models import Incident, IncidentState
 from app.runtime.container import AppContainer
 
@@ -63,6 +64,7 @@ class Overview(BaseModel):
     hosts: int
     clusters: int
     model_enabled: bool
+    failed_deliveries: int
 
 
 @router.get('/overview')
@@ -96,13 +98,14 @@ async def overview(
             DeploymentRelease.rollback_from_version, DeploymentRelease.operator, DeploymentRelease.created_at,
         )).order_by(DeploymentRelease.created_at.desc()).limit(20)
     )
-    hosts, clusters = (await session.execute(select(
+    failed_deliveries, hosts, clusters = (await session.execute(select(
+        select(func.count()).select_from(Delivery).where(Delivery.status == 'failed').scalar_subquery(),
         select(func.count()).select_from(AssetHost).scalar_subquery(),
         select(func.count()).select_from(AssetK8sCluster).scalar_subquery(),
     ))).one()
     settings = container.copilot_service.settings
     return Overview(
-        updated_at=utcnow(), hosts=hosts, clusters=clusters,
+        updated_at=utcnow(), hosts=hosts, clusters=clusters, failed_deliveries=failed_deliveries,
         model_enabled=bool(settings and settings.llm_api_key.get_secret_value()),
         apps=[AppSummary(id=app.id, name=app.name, slug=app.slug, env=app.env, target_type=app.target_type,
                          active_version=app.active_version, monitored=bool(app.healthcheck_url),

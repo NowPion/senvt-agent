@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     master_encryption_key_b64: SecretStr
     approval_signing_key: SecretStr
     webhook_token: SecretStr
+    external_worker: bool = False
     prometheus_url: str = 'http://127.0.0.1:9090'
     alertmanager_url: str = 'http://127.0.0.1:9093'
     llm_base_url: str = 'https://api.openai.com/v1'

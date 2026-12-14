@@ -1,19 +1,25 @@
 import asyncio
 import logging
+import os
 from datetime import timedelta
+from hashlib import sha256
 from uuid import UUID
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import utcnow
+from app.incidents.signals import record_signal
+from app.operations.databases.models import DatabaseConnection
 from app.operations.inspections.service import InspectionBusy, execute_report, get_report, start_report
-from app.operations.schedules.backup import BackupError, dump_database
-from app.operations.schedules.models import Schedule, ScheduleRun
+from app.operations.schedules.backup import BackupError, BackupResult, dump_database
+from app.operations.schedules.models import Schedule, ScheduleBackup, ScheduleRun, ScheduleRunResult
 from app.operations.schedules.rules import Rule, next_time
-from app.operations.schedules.schemas import Kind, ScheduleRead
+from app.operations.schedules.schemas import BackupRead, Kind, ScheduleRead
 from app.runtime.container import AppContainer
+from app.runtime.health import beat
 
 logger = logging.getLogger(__name__)
 _LOCK = {'inspection': 18402, 'backup': 18403}
@@ -49,6 +55,12 @@ async def _claim(session: AsyncSession, kind: Kind) -> tuple[ScheduleRead, UUID]
         running.status = 'interrupted'
         running.finished_at = now
         running.message = '上次执行中断，结果未确认，请核对后再试'
+        if kind == 'backup':
+            session.add(ScheduleRunResult(run_id=running.id, generated=False, verified=False,
+                                          replica_verified=False, details=running.message))
+        await record_signal(session, source='schedule', key=str(running.schedule_id),
+                            title=f'定时任务异常：{running.name}', firing=True,
+                            detail=running.message, severity='critical' if kind == 'backup' else 'warning')
         await _prune_history(session, kind)
 
     # Lock the schedule first, in the same order as edit, delete and manual admission.
@@ -69,12 +81,12 @@ async def _claim(session: AsyncSession, kind: Kind) -> tuple[ScheduleRead, UUID]
         task.next_run_at = next_time(Rule.model_validate(task.rule), now, task.next_run_at)
     run.status = 'running'
     run.started_at = now
-    run.message = '正在执行巡检' if kind == 'inspection' else '正在生成本机备份'
+    run.message = '正在执行巡检' if kind == 'inspection' else '正在生成并验证本机备份'
     await session.flush()
     return ScheduleRead.model_validate(task), run.id
 
 
-async def _inspect(services: AppContainer, task: ScheduleRead, run_id: UUID) -> tuple[str, str]:
+async def _inspect(services: AppContainer, task: ScheduleRead, run_id: UUID) -> tuple[str, str, dict[str, int]]:
     async with services.session_factory() as session:
         report = await start_report(session, task.inspection)
         await session.execute(update(ScheduleRun).where(ScheduleRun.id == run_id).values(report_id=report.id))
@@ -83,14 +95,15 @@ async def _inspect(services: AppContainer, task: ScheduleRead, run_id: UUID) -> 
     async with services.session_factory() as session:
         result = await get_report(session, report.id)
     if not result or result.status != 'completed':
-        return 'interrupted', '巡检中断或报告已过期，请查看巡检中心'
+        return 'interrupted', '巡检中断或报告已过期，请查看巡检中心', {}
     counts = result.counts
     return 'completed', (f"共 {result.total} 项，正常 {counts['ok']}，警告 {counts['warning']}，"
-                         f"严重 {counts['critical']}，未知 {counts['unknown']}，跳过 {counts['skipped']}")
+                         f"严重 {counts['critical']}，未知 {counts['unknown']}，跳过 {counts['skipped']}"), counts
 
 
 async def _finish(services: AppContainer, task: ScheduleRead, key: UUID, status: str, message: str,
-                  path: str | None) -> None:
+                  path: str | None, *, backup_result: BackupResult | None = None,
+                  counts: dict[str, int] | None = None) -> None:
     async with services.session_factory.begin() as session:
         now = utcnow()
         current = await session.get(Schedule, task.id, with_for_update=True)
@@ -99,10 +112,68 @@ async def _finish(services: AppContainer, task: ScheduleRead, key: UUID, status:
         ).values(status=status, message=message, backup_path=path, finished_at=now).returning(ScheduleRun.id))
         if done is None:
             return
-        # A long run also covers occurrences missed while it was still executing.
+        if task.kind == 'backup':
+            evidence = await session.get(ScheduleRunResult, key)
+            values = {
+                'generated': backup_result.generated if backup_result else False,
+                'verified': backup_result.verified if backup_result else False,
+                'replica_verified': backup_result.replica_verified if backup_result else False,
+                'details': backup_result.details if backup_result else message,
+            }
+            if evidence is None:
+                session.add(ScheduleRunResult(run_id=key, **values))
+            else:
+                for field, value in values.items():
+                    setattr(evidence, field, value)
+        firing: bool | None = None
+        severity = 'warning'
+        detail = message
+        if status in ('failed', 'interrupted'):
+            firing = True
+            severity = 'critical' if task.kind == 'backup' else 'warning'
+        elif task.kind == 'backup' and status == 'completed':
+            firing = not bool(backup_result and backup_result.generated and backup_result.verified
+                              and backup_result.replica_verified is not False)
+            severity = 'critical'
+            detail = backup_result.details if backup_result else message
+        elif task.kind == 'inspection' and status == 'completed' and counts:
+            if counts.get('critical', 0) or counts.get('warning', 0):
+                firing = True
+                severity = 'critical' if counts.get('critical', 0) else 'warning'
+            elif not counts.get('unknown', 0) and not counts.get('skipped', 0):
+                firing = False
+        if firing is not None:
+            await record_signal(session, source='schedule', key=str(task.id), title=f'定时任务异常：{task.name}',
+                                firing=firing, detail=detail, severity=severity)
         if current.next_run_at and current.next_run_at <= now:
             current.next_run_at = next_time(task.rule, now, current.next_run_at)
         await _prune_history(session, task.kind)
+
+
+async def _backup_target(services: AppContainer, task: ScheduleRead) -> tuple[URL, str | None]:
+    async with services.session_factory() as session:
+        config = await session.scalar(select(ScheduleBackup).where(ScheduleBackup.schedule_id == task.id))
+        if config is None:
+            return services.session_factory.kw['bind'].url, os.getenv('SENVT_BACKUP_REPLICA_DIR')
+        if config.database_id is None:
+            if config.database_name is not None:
+                raise BackupError('选定的 PostgreSQL 连接已删除，请编辑任务重新选择备份目标')
+            return services.session_factory.kw['bind'].url, config.replica_directory
+        profile = await session.get(DatabaseConnection, config.database_id)
+        if profile is None:
+            raise BackupError(f'选定的 PostgreSQL 数据库“{config.database or config.database_name or "未知数据库"}”的连接已删除，请重新选择')
+        fingerprint = sha256('\0'.join(str(getattr(profile, field)) for field in
+            ('engine', 'host', 'port', 'username', 'database', 'tls')).encode()).hexdigest()
+        if profile.engine != 'postgresql' or not config.target_identity or fingerprint != config.target_identity:
+            raise BackupError('选定的数据库目标或账号已改变，请重新确认备份任务目标')
+        try:
+            password = services.asset_service.vault.decrypt(profile.encrypted_password) if profile.has_password else None
+        except ValueError:
+            raise BackupError('选定数据库的凭据无法解密，请编辑连接并重新输入密码') from None
+        url = URL.create('postgresql', username=profile.username, password=password, host=profile.host,
+                         port=profile.port, database=profile.database,
+                         query={'sslmode': 'verify-full' if profile.tls else 'disable'})
+        return url, config.replica_directory
 
 
 async def run_once(services: AppContainer, kind: Kind) -> bool:
@@ -112,16 +183,21 @@ async def run_once(services: AppContainer, kind: Kind) -> bool:
         return False
     task, key = claimed
     path = None
+    backup_result = None
+    counts = None
     try:
         async with asyncio.timeout(DEADLINE):
             if kind == 'inspection':
-                status, message = await _inspect(services, task, key)
+                status, message, counts = await _inspect(services, task, key)
             else:
-                url = services.session_factory.kw['bind'].url
-                path = await dump_database(url, task.id, task.retention)
-                status, message = 'completed', f'备份完成，保留最近 {task.retention} 份'
+                url, replica_directory = await _backup_target(services, task)
+                backup_result = await dump_database(url, task.id, task.retention, replica_directory)
+                path = backup_result.path
+                status = 'completed' if backup_result.generated else 'failed'
+                message = backup_result.details
     except asyncio.CancelledError:
-        await _finish(services, task, key, 'interrupted', '服务关闭，执行中断，请核对结果', None)
+        await _finish(services, task, key, 'interrupted', '服务关闭，执行中断，请核对结果', path,
+                      backup_result=backup_result, counts=counts)
         raise
     except InspectionBusy:
         status, message = 'skipped', '已有巡检正在运行，本次跳过'
@@ -135,12 +211,14 @@ async def run_once(services: AppContainer, kind: Kind) -> bool:
         status, message = 'failed', '执行失败，请检查控制台数据库和巡检服务状态'
     if status == 'failed':
         logger.warning('定时任务执行失败 kind=%s run=%s', kind, key)
-    await _finish(services, task, key, status, message, path)
+    await _finish(services, task, key, status, message, path,
+                  backup_result=backup_result, counts=counts)
     return True
 
 
 async def _worker(services: AppContainer, kind: Kind) -> None:
     while True:
+        beat(kind)
         try:
             if await run_once(services, kind):
                 continue

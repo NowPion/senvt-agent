@@ -5,6 +5,7 @@ import { api } from '../app/api';
 import { engines, type DatabaseProfile, type DatabaseSnapshot } from '../features/databases/api';
 import DatabaseEditor from '../features/databases/DatabaseEditor.vue';
 import DatabaseReport from '../features/databases/DatabaseReport.vue';
+import QueryWorkbench from '../features/databases/QueryWorkbench.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -25,6 +26,7 @@ const pending = ref<'test' | 'status' | ''>('');
 const message = ref('');
 const error = ref('');
 const snapshot = shallowRef<DatabaseSnapshot>();
+const querying = ref(false);
 let request: AbortController | undefined;
 let disposed = false;
 
@@ -35,6 +37,7 @@ function reset() {
   message.value = '';
   error.value = '';
   snapshot.value = undefined;
+  querying.value = false;
 }
 function select(id: string) {
   if (saving.value || (mode.value === 'view' && id === selected.value)) return;
@@ -111,6 +114,7 @@ async function inspect(action: 'test' | 'status') {
   const controller = new AbortController();
   request = controller;
   pending.value = action;
+  querying.value = false;
   message.value = error.value = '';
   try {
     if (action === 'test') {
@@ -169,7 +173,7 @@ onBeforeUnmount(() => {
       <section v-else-if="!active" class="panel empty-state">
         <h2 class="font-semibold mb-2">添加第一个只读连接</h2>
         <p>点击“新建连接”，填写主机、端口和只读账号。密码由本机密钥加密保存。</p>
-        <p>仅在测试连接或刷新状态时访问实例。</p>
+        <p>测试连接、刷新状态或打开只读查询时才会访问实例。</p>
       </section>
       <section v-else-if="mode === 'delete'" class="panel p-5 space-y-3 break-all">
         <h2 class="font-semibold">删除连接“{{ active.name }}”？</h2>
@@ -196,12 +200,16 @@ onBeforeUnmount(() => {
           <div class="flex gap-2 flex-wrap">
             <el-button :loading="pending === 'test'" :disabled="!!pending" @click="inspect('test')">测试连接</el-button>
             <el-button type="primary" :loading="pending === 'status'" :disabled="!!pending" @click="inspect('status')">刷新状态</el-button>
+            <el-button v-if="active.engine !== 'redis'" :disabled="!!pending || !active.database" :aria-expanded="querying"
+              @click="querying = !querying; error = message = ''">{{ querying ? '关闭查询' : '只读查询' }}</el-button>
           </div>
           <p v-if="pending || message" class="feedback" role="status">{{ pending ? '正在连接数据库…' : message }}</p>
           <p v-if="error" role="alert" class="error">{{ error }}</p>
-          <p v-if="!snapshot && !pending" class="muted text-sm">点击“刷新状态”读取一次运行指标、{{ active.engine === 'redis' ? '键空间' : '库表容量' }}、活动连接和慢查询。完成后自动断开。</p>
+          <p v-if="active.engine === 'mysql' && !active.database" class="muted text-sm">编辑连接并指定数据库名后可查询表数据。</p>
+          <p v-if="!querying && !snapshot && !pending" class="muted text-sm">点击“刷新状态”读取一次运行指标、{{ active.engine === 'redis' ? '键空间' : '库表容量' }}、活动连接和慢查询。完成后自动断开。</p>
         </div>
-        <DatabaseReport v-if="snapshot" :report="snapshot" :engine="active.engine" />
+        <QueryWorkbench v-if="querying" :key="active.id" :id="active.id" />
+        <DatabaseReport v-else-if="snapshot" :report="snapshot" :engine="active.engine" />
       </section>
     </div>
   </div>

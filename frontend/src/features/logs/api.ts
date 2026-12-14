@@ -18,6 +18,10 @@ export type LogEvent = LogLine | { type: 'ready' | 'end'; source: number }
   | { type: 'error'; source: number; message: string };
 
 export const logsApi = {
+  logHistory: (payload: { source: LogSource; start_at: string; end_at: string }, signal: AbortSignal) =>
+    request<{ lines: Pick<LogLine, 'time' | 'text' | 'level'>[]; truncated: boolean }>('/api/v1/logs/history', {
+      method: 'POST', body: JSON.stringify(payload), signal,
+    }),
   discoverLogContainers: (target: LogTarget, signal: AbortSignal) =>
     request<LogDiscovery>('/api/v1/logs/containers', {
       method: 'POST', body: JSON.stringify(target), signal,

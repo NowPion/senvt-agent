@@ -5,7 +5,7 @@ import type { Overview } from '../../src/features/overview/types';
 const now = '2026-02-01T15:00:00Z';
 const base = { env: 'prod' as const, target_type: 'docker_compose' as const, active_version: 1, monitored: true };
 const snapshot: Overview = {
-  updated_at: now, hosts: 2, clusters: 0, model_enabled: false,
+  updated_at: now, hosts: 2, clusters: 0, model_enabled: false, failed_deliveries: 3,
   apps: [
     { ...base, id: 'a', name: '订单', slug: 'orders', health: { checked_at: now, healthy: false, detail: 'HTTP 503' } },
     { ...base, id: 'b', name: '结算', slug: 'billing', health: { checked_at: '2026-02-01T14:50:00Z', healthy: true, detail: 'HTTP 200' } },
@@ -29,6 +29,7 @@ describe('交班摘要', () => {
     for (const phrase of ['订单', '下单失败', '小王', '已联系网关组', 'HTTP 503', '结算', '过期', '清算', '未配置',
       '待审批 1', 'v3', '回滚', '未验证']) expect(text).toContain(phrase);
     for (const phrase of ['开发站点', 'dev-user', 'secret-command', 'HTTP 200']) expect(text).not.toContain(phrase);
+    expect(text).toContain('全站有 3 条通知投递失败');
   });
 
   it('distinguishes an empty scope from monitored services passing checks', () => {

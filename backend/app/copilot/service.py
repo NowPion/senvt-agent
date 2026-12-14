@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.backends import recovery_verifier
 from app.agents.tools import _ensure_wrapped_tool_output, _unwrap_tool_output, resolve_incident_datasource
 from app.agents.prompts import UNTRUSTED_DATA_RULE
 from app.approvals.models import ApprovalTicket, AuditLog, TicketStatus
@@ -490,13 +491,22 @@ class CopilotService:
         started = time.perf_counter()
         token = await self.approvals.approve_ticket(session, ticket_id, approver=approver)
         exec_res = await self.executor.execute_approved_action(session, ticket_id, token)
+        if not exec_res.succeeded:
+            verification = '动作执行失败，未确认恢复。'
+        elif ticket.action_type == RemediationActionType.APP_ROLLBACK_RELEASE:
+            # The deployer has already completed its continuous verification window.
+            verification = exec_res.output
+        else:
+            verify = recovery_verifier(self.deployments.health_prober, self.assets)
+            healthy, detail = await verify(session, {'app_id': ticket.action_payload.get('app_id')})
+            verification = f'应用复检通过 · {detail}' if healthy else f'未确认恢复 · {detail}'
         elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
 
         status_label = '执行成功' if exec_res.succeeded else '执行失败'
         reply = CopilotMessage(
             session_id=session_id,
             role='assistant',
-            content=f'已由 `{approver}` 批准并完成受控执行（{status_label}）：`{ticket.display_command}`',
+            content=f'已由 `{approver}` 批准，{status_label}。\n\n**服务复检**　{scrub_sensitive_text(verification)}',
             tool_runs=[
                 ToolRunItem(
                     tool_name=ticket.action_type.value,

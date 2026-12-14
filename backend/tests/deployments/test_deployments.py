@@ -1,5 +1,8 @@
 import asyncio
 import pytest
+from sqlalchemy import select
+
+from app.db import utcnow
 from app.assets.models import EnvironmentType
 from app.deployments.models import DeployTargetType
 from app.deployments.schemas import ApplicationCreate, ReleaseCreate
@@ -39,11 +42,226 @@ async def test_docker_compose_sftp_release_and_atomic_rollback(db_session, asset
     )
     assert r2.version == 2
 
-    rb = await svc.rollback_release(db_session, app_obj.id, target_version=1, operator="sre-bob")
+    rb = await svc.rollback_release(db_session, app_obj.id, target_version=1, operator="sre-bob", confirm_unverified=True)
     assert rb.version == 3
     assert rb.rollback_from_version == 1
     assert "image: app:v1" in fake_ssh_transport.uploaded_files["/opt/senvt/apps/order-api/releases/v3/docker-compose.yml"]
 
+
+@pytest.mark.asyncio
+async def test_release_health_requires_consecutive_successes_after_startup_grace(
+    db_session, asset_service, fake_ssh_transport, fake_lock_mgr,
+):
+    observations = iter([False, True, True])
+    calls = 0
+
+    class SequenceProber:
+        async def observe(self, _session, _app):
+            nonlocal calls
+            calls += 1
+            healthy = next(observations)
+            return {'healthy': healthy, 'detail': 'HTTP 200' if healthy else 'HTTP 503', 'checked_at': utcnow()}
+
+    svc = DeploymentService(
+        asset_service=asset_service, ssh_transport=fake_ssh_transport, lock_mgr=fake_lock_mgr,
+        health_prober=SequenceProber(), health_startup_grace=0, health_check_interval=0,
+    )
+    app = await svc.create_application(
+        db_session,
+        ApplicationCreate(name='Verified', slug='verified', env=EnvironmentType.PROD,
+                          target_type=DeployTargetType.DOCKER_COMPOSE,
+                          host_id=fake_ssh_transport.host_id, healthcheck_url='https://service.test/health'),
+    )
+    release = await svc.deploy_release(
+        db_session, app.id, ReleaseCreate(artifact_content='services:\n  api:\n    image: app:v1\n'), operator='ops',
+    )
+    assert calls == 3
+    assert release.health is not None and release.health.healthy is True
+
+
+@pytest.mark.asyncio
+async def test_single_success_at_verification_limit_is_not_stable(
+    db_session, asset_service, fake_ssh_transport, fake_lock_mgr,
+):
+    class SingleSuccessProber:
+        async def observe(self, _session, _app):
+            return {'healthy': True, 'detail': 'HTTP 200', 'checked_at': utcnow()}
+
+    svc = DeploymentService(
+        asset_service=asset_service, ssh_transport=fake_ssh_transport, lock_mgr=fake_lock_mgr,
+        health_prober=SingleSuccessProber(), health_startup_grace=0, health_check_interval=0,
+        health_verification_attempts=1,
+    )
+    app = await svc.create_application(
+        db_session,
+        ApplicationCreate(name='Single', slug='single-success', env=EnvironmentType.PROD,
+                          target_type=DeployTargetType.DOCKER_COMPOSE,
+                          host_id=fake_ssh_transport.host_id, healthcheck_url='https://service.test/health'),
+    )
+    release = await svc.deploy_release(
+        db_session, app.id, ReleaseCreate(artifact_content='services:\n  api:\n    image: app:v1\n'), operator='ops',
+    )
+    assert release.health is None
+
+
+
+@pytest.mark.asyncio
+async def test_release_health_verification_runs_under_app_lock(
+    db_session, asset_service, fake_ssh_transport, fake_lock_mgr,
+):
+    locked_during_observe: list[bool] = []
+
+    class LockObservingProber:
+        async def observe(self, _session, app):
+            locked_during_observe.append(str(app.id) in fake_lock_mgr.locked)
+            return {'healthy': True, 'detail': 'HTTP 200', 'checked_at': utcnow()}
+
+    svc = DeploymentService(
+        asset_service=asset_service,
+        ssh_transport=fake_ssh_transport,
+        lock_mgr=fake_lock_mgr,
+        health_prober=LockObservingProber(),
+        health_startup_grace=0,
+        health_check_interval=0,
+        health_required_successes=1,
+        health_verification_attempts=1,
+    )
+    app = await svc.create_application(
+        db_session,
+        ApplicationCreate(
+            name='Locked verification',
+            slug='locked-verification',
+            env=EnvironmentType.PROD,
+            target_type=DeployTargetType.DOCKER_COMPOSE,
+            host_id=fake_ssh_transport.host_id,
+            healthcheck_url='https://service.test/health',
+        ),
+    )
+
+    await svc.deploy_release(
+        db_session,
+        app.id,
+        ReleaseCreate(artifact_content='services:\n  api:\n    image: app:v1\n'),
+        operator='ops',
+    )
+
+    assert locked_during_observe == [True]
+    assert str(app.id) not in fake_lock_mgr.locked
+
+@pytest.mark.asyncio
+async def test_docker_running_without_healthcheck_never_verifies_release(
+    db_session, asset_service, fake_ssh_transport, fake_lock_mgr,
+):
+    class RunningWithoutHealthcheck:
+        async def observe(self, _session, _app):
+            return {'healthy': True, 'detail': 'running (health=none)', 'checked_at': utcnow()}
+
+    svc = DeploymentService(
+        asset_service=asset_service, ssh_transport=fake_ssh_transport, lock_mgr=fake_lock_mgr,
+        health_prober=RunningWithoutHealthcheck(), health_startup_grace=0, health_check_interval=0,
+        health_verification_attempts=2,
+    )
+    app = await svc.create_application(
+        db_session,
+        ApplicationCreate(name='No healthcheck', slug='no-healthcheck', env=EnvironmentType.PROD,
+                          target_type=DeployTargetType.DOCKER_COMPOSE,
+                          host_id=fake_ssh_transport.host_id, healthcheck_url='docker://worker'),
+    )
+    release = await svc.deploy_release(
+        db_session, app.id, ReleaseCreate(artifact_content='services:\n  worker:\n    image: worker:v1\n'), operator='ops',
+    )
+    assert release.health is None
+
+
+@pytest.mark.asyncio
+async def test_probe_configuration_change_stops_release_verification(
+    db_session, asset_service, fake_ssh_transport, fake_lock_mgr,
+):
+    class ChangingProbe:
+        async def observe(self, session, app):
+            from app.deployments.models import ApplicationProbeState
+
+            state = await session.get(ApplicationProbeState, app.id)
+            if state is None:
+                state = ApplicationProbeState(app_id=app.id)
+                session.add(state)
+            state.changed_at = utcnow()
+            return {'healthy': True, 'detail': 'HTTP 200', 'checked_at': utcnow()}
+
+    svc = DeploymentService(
+        asset_service=asset_service, ssh_transport=fake_ssh_transport, lock_mgr=fake_lock_mgr,
+        health_prober=ChangingProbe(), health_startup_grace=0, health_check_interval=0,
+    )
+    app = await svc.create_application(
+        db_session,
+        ApplicationCreate(name='Changed', slug='changed-probe', env=EnvironmentType.PROD,
+                          target_type=DeployTargetType.DOCKER_COMPOSE,
+                          host_id=fake_ssh_transport.host_id, healthcheck_url='https://service.test/health'),
+    )
+    release = await svc.deploy_release(
+        db_session, app.id, ReleaseCreate(artifact_content='services:\n  api:\n    image: app:v1\n'), operator='ops',
+    )
+    assert release.health is None
+
+
+@pytest.mark.asyncio
+async def test_rollback_rejects_unknown_or_unhealthy_targets_without_confirmation(
+    db_session, deployed_v1_v2_app, deployment_service,
+):
+    from app.deployments.models import DeploymentRelease, ReleaseHealth
+
+    with pytest.raises(ValueError, match='未验证健康'):
+        await deployment_service.rollback_release(db_session, deployed_v1_v2_app.id, 1, operator='ops')
+    release = await db_session.scalar(
+        select(DeploymentRelease).where(DeploymentRelease.app_id == deployed_v1_v2_app.id,
+                                        DeploymentRelease.version == 1)
+    )
+    db_session.add(ReleaseHealth(release_id=release.id, healthy=True, detail='running health=none', checked_at=utcnow()))
+    await db_session.commit()
+    with pytest.raises(ValueError, match='未验证健康'):
+        await deployment_service.rollback_release(db_session, deployed_v1_v2_app.id, 1, operator='ops')
+    release.health.healthy = False
+    release.health.detail = 'running=False state=exited health=none'
+    await db_session.commit()
+    with pytest.raises(ValueError, match='检查异常'):
+        await deployment_service.rollback_release(
+            db_session, deployed_v1_v2_app.id, 1, operator='ops', confirm_unverified=True,
+        )
+
+
+
+@pytest.mark.asyncio
+async def test_rollback_rejects_when_healthcheck_is_disabled(
+    db_session, deployed_v1_v2_app, deployment_service,
+):
+    from app.deployments.models import DeploymentRelease, ReleaseHealth
+
+    target = await db_session.scalar(
+        select(DeploymentRelease).where(
+            DeploymentRelease.app_id == deployed_v1_v2_app.id,
+            DeploymentRelease.version == 1,
+        )
+    )
+    db_session.add(ReleaseHealth(
+        release_id=target.id,
+        healthy=True,
+        detail='HTTP 200',
+        checked_at=utcnow(),
+    ))
+    deployed_v1_v2_app.healthcheck_url = None
+    await db_session.commit()
+    before = len(await deployment_service.list_releases(db_session, deployed_v1_v2_app.id))
+
+    with pytest.raises(ValueError, match='健康检查'):
+        await deployment_service.rollback_release(
+            db_session,
+            deployed_v1_v2_app.id,
+            1,
+            operator='ops',
+            confirm_unverified=True,
+        )
+
+    assert len(await deployment_service.list_releases(db_session, deployed_v1_v2_app.id)) == before
 
 @pytest.mark.asyncio
 async def test_release_diff_masks_secret_values_while_flagging_key_change(db_session, deployed_v1_v2_app, deployment_service):
@@ -117,6 +335,46 @@ async def test_compose_switches_current_symlink_before_docker_compose_up(db_sess
     )
     await svc.deploy_release(db_session, app_obj.id, ReleaseCreate(artifact_content='services:\n  web:\n    image: nginx:alpine\n'), operator='alice')
     assert events.index('switch:v1') < events.index('compose_up')
+
+
+@pytest.mark.asyncio
+async def test_compose_partial_failure_restores_link_and_restarts_previous_release(
+    db_session, asset_service, fake_lock_mgr, sample_prod_host,
+):
+    events: list[str] = []
+    failed = False
+
+    class FailingTransport:
+        host_id = sample_prod_host.id
+        current = None
+
+        async def upload(self, _path: str, _content: str):
+            pass
+
+        async def switch(self, target: str, _current: str):
+            self.current = target
+            events.append(f'switch:{target.rsplit("/", 1)[-1]}')
+
+        async def run(self, command: str, stdin: str | None = None):
+            nonlocal failed
+            if 'compose' in command:
+                events.append(f'compose:{self.current.rsplit("/", 1)[-1]}')
+                if self.current.endswith('/v2') and not failed:
+                    failed = True
+                    raise RuntimeError('v2 compose failed')
+
+    transport = FailingTransport()
+    svc = DeploymentService(asset_service=asset_service, ssh_transport=transport, lock_mgr=fake_lock_mgr)
+    app_obj = await svc.create_application(
+        db_session,
+        ApplicationCreate(name='Web', slug='web-app', env=EnvironmentType.PROD,
+                          target_type=DeployTargetType.DOCKER_COMPOSE, host_id=sample_prod_host.id),
+    )
+    await svc.deploy_release(db_session, app_obj.id, ReleaseCreate(artifact_content='services:\n  web:\n    image: nginx:v1\n'), operator='alice')
+    with pytest.raises(RuntimeError, match='v2 compose failed'):
+        await svc.deploy_release(db_session, app_obj.id, ReleaseCreate(artifact_content='services:\n  web:\n    image: nginx:v2\n'), operator='alice')
+    assert transport.current.endswith('/v1')
+    assert events[-4:] == ['switch:v2', 'compose:v2', 'switch:v1', 'compose:v1']
 
 
 @pytest.mark.asyncio

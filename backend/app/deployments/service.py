@@ -1,3 +1,4 @@
+import asyncio
 import difflib
 import hashlib
 import json
@@ -20,7 +21,7 @@ from app.deployments.deployers import (
     K8sManifestDeployer,
     scoped_manifests,
 )
-from app.deployments.models import Application, DeployTargetType, DeploymentRelease, ReleaseHealth, ReleaseStatus
+from app.deployments.models import Application, ApplicationProbeState, DeployTargetType, DeploymentRelease, ReleaseHealth, ReleaseStatus
 from app.deployments.schemas import ApplicationCreate, ReleaseCreate, ReleaseDiffSummary, ReleasePreview
 from app.gateway.policy import RiskLevel
 from app.security.vault import scrub_sensitive_text
@@ -28,7 +29,7 @@ from app.security.vault import scrub_sensitive_text
 if TYPE_CHECKING:
     from app.incidents.prober import HealthProberService
 
-__all__ = ['DeploymentLockConflictError', 'DeploymentService']
+__all__ = ['DeploymentFailed', 'DeploymentLockConflictError', 'DeploymentService']
 
 
 def _hash_secrets(secret_vars: dict[str, str]) -> dict[str, str]:
@@ -64,6 +65,10 @@ def _change_summary(previous: DeploymentRelease | None, masked: str, hashes: dic
     return diff, _compute_secret_flags(previous.secret_hashes if previous else {}, hashes)
 
 
+class DeploymentFailed(RuntimeError):
+    """A sanitized failure after recording the attempted release."""
+
+
 class DeploymentService:
     def __init__(
         self,
@@ -72,12 +77,20 @@ class DeploymentService:
         k8s_applier=None,
         lock_mgr=None,
         health_prober: 'HealthProberService | None' = None,
+        health_startup_grace: float = 5.0,
+        health_check_interval: float = 2.0,
+        health_required_successes: int = 2,
+        health_verification_attempts: int = 6,
     ):
         self.assets = asset_service
         self.compose_deployer = DockerComposeSSHDeployer(asset_service, transport=ssh_transport)
         self.k8s_deployer = k8s_applier or K8sManifestDeployer(asset_service)
         self.lock_mgr = lock_mgr
         self.health_prober = health_prober
+        self.health_startup_grace = health_startup_grace
+        self.health_check_interval = health_check_interval
+        self.health_required_successes = health_required_successes
+        self.health_verification_attempts = health_verification_attempts
 
     async def create_application(self, session: AsyncSession, data: ApplicationCreate) -> Application:
         app_obj = Application(**data.model_dump())
@@ -157,10 +170,17 @@ class DeploymentService:
         rollback_from_version: int | None = None,
         log_callback=None,
         _record_manual_audit: bool = True,
+        _lock_held: bool = False,
     ) -> DeploymentRelease:
-        lock_ctx = self.lock_mgr.hold(app_id) if self.lock_mgr is not None else nullcontext()
+        lock_ctx = (
+            nullcontext()
+            if _lock_held or self.lock_mgr is None
+            else self.lock_mgr.hold(app_id)
+        )
         async with lock_ctx:
             app_obj = await self._target(session, app_id, data.expected_active_version)
+            if rollback_from_version is not None and not app_obj.healthcheck_url:
+                raise ValueError('当前应用未配置健康检查，禁止执行回滚')
             latest_any = await self._latest_release(session, app_id)
             prev_ok = await self._latest_succeeded_release(session, app_id)
             next_version = (latest_any.version if latest_any else 0) + 1
@@ -199,6 +219,7 @@ class DeploymentService:
                     log_cb=safe_log if log_callback is not None else None,
                 )
             except Exception as exc:
+                failure = _mask_artifact(str(exc), data.secret_vars) or '远程部署未完成，请核对服务状态'
                 status = ReleaseStatus.FAILED
                 failed = DeploymentRelease(
                     app_id=app_id,
@@ -224,11 +245,11 @@ class DeploymentService:
                             target_summary=f'{app_obj.slug} ({app_id})',
                             command_summary=f'{action_label} v{next_version}',
                             succeeded=False,
-                            output=scrub_sensitive_text(str(exc)),
+                            output=failure,
                         )
                     )
                 await session.commit()
-                raise
+                raise DeploymentFailed(failure) from exc
 
             release = DeploymentRelease(
                 app_id=app_id,
@@ -261,25 +282,55 @@ class DeploymentService:
             # The change has been applied. Its immutable history must survive interrupted verification.
             await session.commit()
 
-        if self.health_prober:
-            # The operator may change the probe while the deployment is applying remotely.
-            await session.refresh(app_obj, attribute_names=['active_version', 'healthcheck_url', 'host_id'])
-        if self.health_prober and app_obj.active_version != next_version:
-            await safe_log('已有更新的发布，跳过此版本的健康检查')
-        elif self.health_prober and app_obj.healthcheck_url:
-            await safe_log('部署指令执行完成，正在检查服务状态…')
-            observation = await self.health_prober.observe(session, app_obj)
-            if observation:
-                session.add(ReleaseHealth(release_id=release.id, **observation))
-                await session.commit()
-                label = '通过' if observation['healthy'] else '异常'
-                await safe_log(f'发布后检查{label}：{observation["detail"]}')
+            if self.health_prober:
+                # The operator may change the probe while the deployment is applying remotely.
+                await session.refresh(app_obj, attribute_names=['active_version', 'healthcheck_url', 'host_id'])
+            if self.health_prober and app_obj.active_version != next_version:
+                await safe_log('已有更新的发布，跳过此版本的健康检查')
+            elif self.health_prober and app_obj.healthcheck_url:
+                await self._verify_release(session, app_obj, release, safe_log)
             else:
-                await safe_log('检查期间版本或探测记录已更新，请在应用详情重新巡检')
-        else:
-            await safe_log('部署指令执行完成，未验证服务健康状态')
-        await session.refresh(release)
-        return release
+                await safe_log('部署指令执行完成，未验证服务健康状态')
+            await session.refresh(release)
+            return release
+
+    async def _verify_release(self, session: AsyncSession, app: Application, release: DeploymentRelease, log) -> None:
+        target = (release.version, app.healthcheck_url, app.host_id)
+        changes = select(ApplicationProbeState.changed_at).where(ApplicationProbeState.app_id == app.id)
+        changed_at = await session.scalar(changes)
+        await session.commit()
+        await log('部署指令执行完成，等待服务启动…')
+        await asyncio.sleep(self.health_startup_grace)
+        consecutive = 0
+        for attempt in range(1, self.health_verification_attempts + 1):
+            observation = await self.health_prober.observe(session, app)
+            # observe serializes the sample and publication of its verdict with target changes.
+            current = await session.execute(select(Application.active_version, Application.healthcheck_url,
+                                                   Application.host_id).where(Application.id == app.id).with_for_update(read=True))
+            if current.one_or_none() != target or await session.scalar(changes) != changed_at:
+                await session.commit()
+                await log('版本或探针配置已变化，此版本未标记为稳定')
+                return
+            if observation and observation['healthy'] and 'health=none' in observation['detail']:
+                await session.commit()
+                await log('容器未配置 HEALTHCHECK，只能确认运行状态，服务健康未验证')
+                return
+            consecutive = consecutive + 1 if observation and observation['healthy'] else 0
+            stable = consecutive >= self.health_required_successes
+            last = attempt == self.health_verification_attempts
+            if stable or (last and observation and not observation['healthy']):
+                session.add(ReleaseHealth(release_id=release.id, **observation))
+            # Release row locks before waiting for the next sample or writing to the stream.
+            await session.commit()
+            detail = observation['detail'] if observation else '未获得有效样本'
+            await log(f'启动验证 {consecutive}/{self.health_required_successes}：{detail}')
+            if stable:
+                await log(f'服务健康：v{release.version} 连续 {consecutive} 次检查通过')
+                return
+            if last:
+                await log('发布后检查异常' if observation and not observation['healthy'] else '连续验证不足，服务健康未验证')
+            else:
+                await asyncio.sleep(self.health_check_interval)
 
     async def rollback_release(
         self,
@@ -289,37 +340,53 @@ class DeploymentService:
         operator: str,
         *,
         expected_active_version: int | None = None,
+        confirm_unverified: bool = False,
         log_callback=None,
         _record_manual_audit: bool = True,
     ) -> DeploymentRelease:
-        target = (
-            await session.scalars(
-                select(DeploymentRelease).where(
-                    DeploymentRelease.app_id == app_id,
-                    DeploymentRelease.version == target_version,
+        lock_ctx = self.lock_mgr.hold(app_id) if self.lock_mgr is not None else nullcontext()
+        async with lock_ctx:
+            app = await self._target(session, app_id, expected_active_version)
+            if not (app.healthcheck_url or '').strip():
+                raise ValueError('当前应用未配置健康检查，禁止执行回滚')
+            target = (
+                await session.scalars(
+                    select(DeploymentRelease).where(
+                        DeploymentRelease.app_id == app_id,
+                        DeploymentRelease.version == target_version,
+                    ).execution_options(populate_existing=True)
                 )
+            ).one_or_none()
+            if target is None or target.status != ReleaseStatus.SUCCEEDED:
+                raise LookupError(f'Succeeded release v{target_version} not found for app {app_id}')
+            if target.health is not None and not target.health.healthy:
+                raise ValueError(f'目标版本 v{target_version} 最近发布后检查异常，禁止回滚到该版本')
+            verified_healthy = bool(
+                target.health and target.health.healthy and 'health=none' not in target.health.detail.lower()
             )
-        ).one_or_none()
-        if target is None or target.status != ReleaseStatus.SUCCEEDED:
-            raise LookupError(f'Succeeded release v{target_version} not found for app {app_id}')
+            if not verified_healthy and not confirm_unverified:
+                raise ValueError(f'目标版本 v{target_version} 未验证健康；需明确确认后才能回滚')
+            if app.active_version == target_version:
+                raise ValueError(f'目标版本 v{target_version} 已是当前版本')
 
-        payload = json.loads(self.assets.vault.decrypt(target.encrypted_snapshot))
-        restored = ReleaseCreate(
-            expected_active_version=expected_active_version,
-            artifact_content=payload['artifact_content'],
-            env_vars=payload.get('env_vars', {}),
-            secret_vars=payload.get('secret_vars', {}),
-            note=f'Rollback to v{target_version}',
-        )
-        return await self.deploy_release(
-            session,
-            app_id,
-            restored,
-            operator=operator,
-            rollback_from_version=target_version,
-            log_callback=log_callback,
-            _record_manual_audit=_record_manual_audit,
-        )
+            payload = json.loads(self.assets.vault.decrypt(target.encrypted_snapshot))
+            restored = ReleaseCreate(
+                expected_active_version=app.active_version,
+                artifact_content=payload['artifact_content'],
+                env_vars=payload.get('env_vars', {}),
+                secret_vars=payload.get('secret_vars', {}),
+                note=f'Rollback to v{target_version}',
+            )
+            return await self.deploy_release(
+                session,
+                app_id,
+                restored,
+                operator=operator,
+                rollback_from_version=target_version,
+                log_callback=log_callback,
+                _record_manual_audit=_record_manual_audit,
+                _lock_held=True,
+            )
 
     async def get_recent_deployments_and_diff(
         self,

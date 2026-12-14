@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vu
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../app/api';
 import type { HostRead } from '../features/assets/types';
-import type { MonitorHistory } from '../features/monitor/api';
+import type { MonitorHistory, MonitorHostSummary, MonitorSettings } from '../features/monitor/api';
 import { metrics, reading, timestamp } from '../features/monitor/metrics';
 import MonitorTrends from '../features/monitor/MonitorTrends.vue';
 
@@ -12,10 +12,28 @@ const router = useRouter();
 const hosts = shallowRef<HostRead[]>([]);
 const loadingHosts = ref(true);
 const hostsError = ref('');
+const overview = shallowRef<MonitorHostSummary[]>([]);
+const overviewError = ref('');
+const dashboardLoading = ref(false);
+const settingsDraft = ref<MonitorSettings>();
+const settingsSaving = ref(false);
+const settingsError = ref('');
+const settingsSaved = ref(false);
+const hostIds = computed(() => new Set(hosts.value.map(host => host.id)));
+const detailPanel = ref<HTMLElement>();
+let dashboardTimer: number;
+let dashboardRequest: AbortController | undefined;
+const sortedHosts = computed(() => [...overview.value].sort((a, b) =>
+  b.risk_score - a.risk_score || a.name.localeCompare(b.name, 'zh-CN')));
+const statusText: Record<MonitorHostSummary['status'], string> = {
+  healthy: '正常', risk: '风险', failed: '采集异常', stale: '数据过期', paused: '已暂停',
+  missing: '缺少采样', unmonitored: '未启用',
+};
 const selected = computed(() => {
   if (route.query.hostId !== undefined) return hosts.value.find(h => h.id === route.query.hostId);
   return hosts.value.find(h => h.host_key_fingerprint) ?? hosts.value[0];
 });
+const gauges = metrics.filter(m => !m.key.endsWith('_bps'));
 const ranges = [15, 60, 360, 1440];
 const minutes = ref(60);
 const history = shallowRef<MonitorHistory>();
@@ -31,6 +49,53 @@ let sampleRequest: AbortController | undefined;
 let version = 0;
 let active = true;
 
+async function loadDashboard() {
+  dashboardRequest?.abort();
+  const controller = dashboardRequest = new AbortController();
+  dashboardLoading.value = true;
+  try {
+    const [summary, initial] = await Promise.all([
+      api.getMonitorOverview(controller.signal),
+      settingsDraft.value ? undefined : api.getMonitorSettings(controller.signal),
+    ]);
+    if (controller.signal.aborted) return;
+    overview.value = summary.hosts;
+    if (initial) settingsDraft.value = initial;
+    overviewError.value = '';
+  } catch (error) {
+    if (!controller.signal.aborted) overviewError.value = error instanceof Error ? error.message : '无法加载全局监控数据';
+  } finally {
+    if (!controller.signal.aborted) dashboardLoading.value = false;
+  }
+}
+
+async function saveSettings() {
+  if (!settingsDraft.value || settingsSaving.value) return;
+  settingsSaving.value = true;
+  settingsError.value = '';
+  settingsSaved.value = false;
+  try {
+    const saved = await api.setMonitorSettings(settingsDraft.value);
+    settingsDraft.value = { ...saved };
+    settingsSaved.value = true;
+    await loadDashboard();
+  } catch (error) {
+    settingsError.value = error instanceof Error ? error.message : '保存阈值失败';
+  } finally {
+    settingsSaving.value = false;
+  }
+}
+
+async function openHost(hostId: string) {
+  await chooseHost(hostId);
+  detailPanel.value?.focus({ preventScroll: true });
+  detailPanel.value?.scrollIntoView?.({ block: 'start' });
+}
+
+function formatSample(point: MonitorHostSummary['latest']) {
+  return point ? timestamp(point.sampled_at) : '暂无记录';
+}
+
 async function loadHosts() {
   loadingHosts.value = true;
   hostsError.value = '';
@@ -38,9 +103,6 @@ async function loadHosts() {
     const data = await api.listHosts();
     if (!active) return;
     hosts.value = data;
-    if (route.query.hostId === undefined && selected.value) {
-      void router.replace({ query: { ...route.query, hostId: selected.value.id } });
-    }
   } catch (error) {
     hostsError.value = error instanceof Error ? error.message : '无法加载主机列表';
   } finally {
@@ -49,7 +111,7 @@ async function loadHosts() {
 }
 
 function chooseHost(hostId: string) {
-  void router.push({ query: { ...route.query, hostId } });
+  return router.push({ query: { ...route.query, hostId } });
 }
 
 async function refresh() {
@@ -91,7 +153,7 @@ async function perform(kind: 'sample' | 'toggle') {
   } finally {
     if (version === requestVersion) {
       sampleRequest = undefined;
-      await refresh();
+      await Promise.all([refresh(), loadDashboard()]);
       if (version === requestVersion) action.value = undefined;
     }
   }
@@ -118,9 +180,20 @@ watch(() => history.value?.running ? 3000 : history.value?.enabled ? 15000 : 0, 
   onCleanup(() => window.clearInterval(timer));
 });
 
-onMounted(loadHosts);
+function refreshVisible() {
+  if (!document.hidden && !dashboardLoading.value && !settingsSaving.value) void loadDashboard();
+}
+onMounted(() => {
+  void loadHosts();
+  void loadDashboard();
+  dashboardTimer = window.setInterval(refreshVisible, 30000);
+  document.addEventListener('visibilitychange', refreshVisible);
+});
 onBeforeUnmount(() => {
   active = false;
+  window.clearInterval(dashboardTimer);
+  document.removeEventListener('visibilitychange', refreshVisible);
+  dashboardRequest?.abort();
   version++;
   sampleRequest?.abort();
   currentRequest?.abort();
@@ -134,8 +207,47 @@ onBeforeUnmount(() => {
         <h1>监控大盘</h1>
         <p>查看 Linux 主机近 24 小时的资源变化。打开页面只读取已保存的记录。</p>
       </div>
-      <el-button @click="router.push('/assets')">管理主机资产</el-button>
+      <div class="flex flex-wrap items-center">
+        <button type="button" class="min-h-11 text-sm font-medium text-[var(--accent)]" @click="router.push('/alerts')">查看告警</button>
+        <el-button @click="router.push('/assets')">管理主机资产</el-button>
+      </div>
     </header>
+    <section class="panel overview-panel" aria-labelledby="overview-title">
+      <div class="panel-head">
+        <div><h2 id="overview-title">全部主机</h2><p class="muted text-sm">按风险排序，每 30 秒刷新已采集的数据。</p></div>
+        <el-button :loading="dashboardLoading" @click="loadDashboard">刷新大盘</el-button>
+      </div>
+      <p v-if="overviewError" class="notice" role="alert">{{ overviewError }}</p>
+      <div v-else-if="dashboardLoading && !overview.length" class="empty-state" role="status">正在读取全局监控数据…</div>
+      <div v-else-if="!overview.length" class="empty-state">暂无主机记录。</div>
+      <div v-else class="host-grid">
+        <article v-for="item in sortedHosts" :key="item.id" class="host-row" :data-status="item.status">
+          <div class="host-name"><strong>{{ item.name }}</strong><span class="muted">{{ item.ip }}:{{ item.port }} · {{ item.env.toUpperCase() }}</span></div>
+          <span class="state-pill" :data-status="item.status">{{ statusText[item.status] }}<span v-if="item.running"> · 采样中</span></span>
+          <p class="host-reason">{{ item.reason }}<span v-if="item.consecutive_failures"> · 连续失败 {{ item.consecutive_failures }} 次</span></p>
+          <div class="host-metrics">
+            <span v-for="m in gauges" :key="m.key">{{ m.label }} {{ reading(m.key, item.latest?.[m.key] ?? null) }}</span>
+          </div>
+          <div class="host-foot"><span class="muted">最近 {{ formatSample(item.latest) }}</span>
+            <el-button :disabled="!hostIds.has(item.id)" @click="openHost(item.id)">查看详情</el-button>
+          </div>
+        </article>
+      </div>
+    </section>
+    <details class="panel settings-panel">
+      <summary>监控阈值与失联告警</summary>
+      <p class="muted">资源连续 2 次超限后告警，连续 2 次恢复后解除；连续采集失败达到设置次数后告警。</p>
+      <div v-if="settingsDraft" class="settings-grid" @input="settingsSaved = false">
+        <label>CPU（%）<el-input-number v-model="settingsDraft.cpu_pct" :min="1" :max="100" /></label>
+        <label>内存（%）<el-input-number v-model="settingsDraft.memory_pct" :min="1" :max="100" /></label>
+        <label>根盘（%）<el-input-number v-model="settingsDraft.disk_pct" :min="1" :max="100" /></label>
+        <label>每核负载<el-input-number v-model="settingsDraft.load_per_core" :min="0.1" :max="100" :step="0.1" /></label>
+        <label>连续失败次数<el-input-number v-model="settingsDraft.failure_count" :min="2" :max="20" /></label>
+        <el-button type="primary" :loading="settingsSaving" @click="saveSettings">保存阈值</el-button>
+      </div>
+      <p v-if="settingsSaved" role="status" class="text-[var(--success)]">阈值已保存。</p>
+      <p v-if="settingsError" role="alert" class="text-[var(--danger)]">{{ settingsError }}</p>
+    </details>
     <section v-if="loadingHosts" class="panel empty-state" role="status">正在加载主机列表…</section>
     <section v-else-if="hostsError" class="panel empty-state space-y-3">
       <p role="alert">{{ hostsError }}</p>
@@ -147,7 +259,7 @@ onBeforeUnmount(() => {
       <el-button type="primary" @click="router.push('/assets')">接入主机</el-button>
     </section>
     <template v-else>
-      <section class="panel">
+      <section ref="detailPanel" tabindex="-1" class="panel" aria-label="单机监控详情">
         <div class="panel-head">
           <el-select :model-value="selected?.id" filterable aria-label="选择监控主机" placeholder="选择监控主机"
             style="flex: 1 1 280px; min-width: 0" @change="chooseHost">
@@ -212,11 +324,29 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .monitor .el-button { min-height: 44px }
+.overview-panel { overflow: hidden }
+.host-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); gap: 1px; background: var(--line); max-height: min(52vh, 680px); overflow-y: auto }
+.host-row { min-width: 0; background: var(--surface); padding: 16px 18px; display: grid; gap: 10px; align-content: start }
+.host-name, .host-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; min-width: 0 }
+.host-name strong { overflow-wrap: anywhere }
+.host-name .muted, .host-foot .muted { font-size: .8125rem; overflow-wrap: anywhere }
+.state-pill { justify-self: start; border: 1px solid var(--line); border-radius: 999px; padding: 3px 9px; font-size: .8125rem }
+.state-pill[data-status="risk"], .state-pill[data-status="failed"], .state-pill[data-status="stale"] { color: var(--danger); border-color: var(--danger) }
+.state-pill[data-status="healthy"] { color: var(--success); border-color: var(--success) }
+.host-reason { font-size: .875rem; overflow-wrap: anywhere }
+.host-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; font-size: .8125rem }
+.settings-panel { padding: 16px 20px }
+.settings-panel summary { cursor: pointer; font-weight: 600; min-height: 28px }
+.settings-grid { display: flex; flex-wrap: wrap; align-items: end; gap: 14px; margin-top: 14px }
+.settings-grid label { display: grid; gap: 6px; font-size: .8125rem }
 .notice { background: var(--warning-soft); color: var(--warning); padding: 14px 16px; border-radius: var(--control-radius); font-size: .875rem; overflow-wrap: anywhere }
 .summary { display: grid; gap: 6px; padding: 14px 20px; font-size: .875rem; border-bottom: 1px solid var(--line) }
 @media (max-width: 600px) {
   .segmented { width: 100% }
   .segmented-btn { padding-inline: 6px; font-size: .8125rem }
   .summary { padding-inline: 14px }
+  .host-row { padding: 14px }
+  .host-name, .host-foot { align-items: flex-start; flex-direction: column }
+  .settings-panel { padding-inline: 14px }
 }
 </style>

@@ -10,6 +10,7 @@ import HostDiagnostics from '../features/host-ops/HostDiagnostics.vue';
 
 const hostTools = [
   { path: '/terminal', label: 'SSH 终端' }, { path: '/logs', label: '实时日志' }, { path: '/monitor', label: '监控大盘' },
+  { path: '/projects', label: 'Compose 与文件' },
 ];
 const route = useRoute();
 const router = useRouter();

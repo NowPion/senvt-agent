@@ -67,7 +67,25 @@ export interface IncidentListItem {
   duty_revision?: number;
 }
 
+interface IncidentRelease {
+  version: number;
+  status: 'succeeded' | 'failed' | 'rolled_back';
+  note: string;
+  healthy: boolean | null;
+  created_at: string;
+}
+
 export interface IncidentDetailRead extends IncidentListItem {
+  can_recheck?: boolean;
+  snapshot?: {
+    at: string;
+    version: number | null;
+    container: string | null;
+    probe: { at: string; healthy: boolean | null; detail: string } | null;
+    host: { at: string; cpu_pct: number | null; memory_pct: number | null; disk_pct: number | null; load_per_core: number | null; error: string | null } | null;
+    releases: IncidentRelease[];
+  } | null;
+  related_releases?: IncidentRelease[];
   duty_history?: DutyEvent[];
   user_query: string | null;
   rca: RCAReport | null;

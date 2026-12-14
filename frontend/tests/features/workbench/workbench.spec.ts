@@ -205,15 +205,17 @@ describe('workbench selection and resumption', () => {
     vi.stubGlobal('EventSource', class extends EventTarget { close = close; });
     vi.spyOn(api, 'getIncident').mockImplementation(async (id): Promise<IncidentDetailRead> => ({
       ...incident, id, state: id === 'i1' ? 'Investigating' : 'Escalated', pending_ticket: null,
-      app_id: id === 'i1' ? 'a1' : null,
+      app_id: id === 'i1' ? 'a1' : null, host_id: id === 'i1' ? 'h1' : null,
+      snapshot: id === 'i1' ? { at: timestamp, version: 4, container: 'orders', host: null, probe: null, releases: [] } : null,
+      related_releases: id === 'i1' ? [{ version: 5, status: 'failed', healthy: null, note: '网关变更', created_at: timestamp }] : [],
     }));
-    vi.spyOn(api, 'listReleases').mockResolvedValue([{
-      id: 'r1', app_id: 'a1', version: 5, status: 'failed', rollback_from_version: null,
-      masked_artifact: '', artifact_unified_diff: '', secret_change_flags: {}, operator: 'sre', note: '网关变更', created_at: timestamp,
-    }]);
     const { wrapper, router } = await openPage('/workbench?mode=incidents&incidentId=i1');
     try {
       expect(wrapper.text()).toContain('网关变更');
+      const logs = new URL(wrapper.get<HTMLAnchorElement>('a[href^="/logs?"]').element.href).searchParams;
+      expect(logs.get('container')).toBe('orders');
+      expect(logs.get('from')).toBe('2026-01-01T11:50:00.000Z');
+      expect(logs.get('to')).toBe('2026-01-01T12:10:00.000Z');
       expect(wrapper.find('a[href="/apps?appId=a1"]').exists()).toBe(true);
       await router.push('/workbench?mode=incidents&incidentId=i2');
       await flushPromises();
@@ -225,6 +227,21 @@ describe('workbench selection and resumption', () => {
       await flushPromises();
     } finally { wrapper.unmount(); }
     expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  it('removes the approval action when an external alert recovers while the event stream is paused', async () => {
+    vi.useFakeTimers();
+    const closed = { ...incident, state: 'Resolved' as const, resolved_at: timestamp, pending_ticket: null };
+    vi.mocked(api.listIncidents).mockResolvedValueOnce([incident]).mockResolvedValue([closed]);
+    vi.spyOn(api, 'getIncident').mockResolvedValueOnce(incident).mockResolvedValue(closed);
+    const { wrapper } = await openPage('/workbench?mode=incidents&incidentId=i1');
+    try {
+      expect(wrapper.find('[data-testid="btn-approve-ticket"]').exists()).toBe(true);
+      await vi.advanceTimersByTimeAsync(15000);
+      await flushPromises();
+      expect(wrapper.text()).toContain('已完成');
+      expect(wrapper.find('[data-testid="btn-approve-ticket"]').exists()).toBe(false);
+    } finally { wrapper.unmount(); }
   });
 
   it('does not re-open a stream if detail loading finishes after departure', async () => {

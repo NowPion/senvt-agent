@@ -3,18 +3,18 @@ import os
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
 
 from app.assets.models import EnvironmentType
 from app.assets.schemas import HostCreate
 from app.assets.service import AssetService
 from app.config import Settings
-from app.db import Base, database
+from app.db import Base, database, utcnow
 from app.approvals import models as _approval_models  # noqa: F401
 from app.deployments import models as _deployment_models  # noqa: F401
 from app.incidents import models as _incident_models  # noqa: F401
-from app.deployments.models import DeployTargetType
+from app.deployments.models import DeploymentRelease, DeployTargetType, ReleaseHealth
 from app.deployments.schemas import ApplicationCreate, ReleaseCreate
 from app.deployments.service import DeploymentLockConflictError, DeploymentService
 from app.security.vault import VaultService
@@ -154,6 +154,15 @@ async def deployed_v1_v2_app(db_session, deployment_service, fake_ssh_transport)
         operator='alice',
     )
     return app_obj
+
+
+@pytest.fixture
+async def verified_prior_release(db_session, deployed_v1_v2_app):
+    release_id = await db_session.scalar(select(DeploymentRelease.id).where(
+        DeploymentRelease.app_id == deployed_v1_v2_app.id, DeploymentRelease.version == 1,
+    ))
+    db_session.add(ReleaseHealth(release_id=release_id, healthy=True, checked_at=utcnow(), detail='HTTP 200'))
+    await db_session.commit()
 
 
 @pytest.fixture

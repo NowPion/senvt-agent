@@ -6,7 +6,7 @@ from redis.asyncio import from_url as redis_from_url
 from app.agents.backends import AgentBackends, build_default_backends
 from app.agents.graph import DiagnosisRunner
 from app.api import approvals as approvals_api
-from app.api import automation, databases, logs, monitor, schedules, terminal
+from app.api import alerts, automation, databases, logs, monitor, projects, schedules, system, terminal
 from app.api import apps as apps_api
 from app.api import assets as assets_api
 from app.api import copilot as copilot_api
@@ -57,6 +57,8 @@ def create_app(
     lock_mgr=None,
     agent_backends: AgentBackends | None = None,
     verification_cooldown_seconds: int = 60,
+    release_startup_grace: float = 5,
+    release_check_interval: float = 2,
     enable_background_prober: bool | None = None,
     prober_interval_seconds: int = 60,
     probe_fn: ProbeFn = default_probe,
@@ -78,13 +80,12 @@ def create_app(
 
     vault = VaultService(resolved_master_key)
     asset_service = AssetService(vault)
-    ingest_service = IncidentIngestService(dedup_window_seconds=300)
+    ingest_service = IncidentIngestService()
     notifier_service = AlertNotifierService()
     prober_service = HealthProberService(
         ingest_service=ingest_service,
         probe_fn=probe_fn,
         asset_service=asset_service,
-        notifier=notifier_service,
     )
     deployment_service = DeploymentService(
         asset_service=asset_service,
@@ -92,6 +93,8 @@ def create_app(
         k8s_applier=k8s_applier,
         lock_mgr=lock_mgr,
         health_prober=prober_service,
+        health_startup_grace=release_startup_grace,
+        health_check_interval=release_check_interval,
     )
     approval_service = ApprovalService(signing_key=resolved_signing_key)
     executor = ControlledExecutor(
@@ -133,15 +136,19 @@ def create_app(
         verification_cooldown_seconds=verification_cooldown_seconds,
     )
 
+    run_workers = not (cfg and cfg.external_worker)
     lifespan = application_lifespan(
         engine=engine,
         redis_client=redis_client,
         checkpoint_url=cfg.database_url.get_secret_value() if cfg is not None and checkpointer is None else None,
-        run_prober=is_real_runtime if enable_background_prober is None else enable_background_prober,
+        run_workers=run_workers,
+        run_prober=run_workers and (is_real_runtime if enable_background_prober is None else enable_background_prober),
         interval_seconds=prober_interval_seconds,
     )
     fastapi_app = FastAPI(title='senvt-agent AIOps Platform', version='0.1.0', lifespan=lifespan)
     fastapi_app.add_middleware(LocalConsole)
+    fastapi_app.state.external_worker = not run_workers
+    fastapi_app.state.workers_expected = is_real_runtime
     fastapi_app.state.container = AppContainer(
         session_factory=session_factory,
         asset_service=asset_service,
@@ -173,6 +180,6 @@ def create_app(
     fastapi_app.include_router(approvals_api.router)
     fastapi_app.include_router(overview_api.router)
     fastapi_app.include_router(metrics_api.router)
-    for module in (terminal, logs, monitor, databases, schedules, automation):
+    for module in (terminal, logs, monitor, databases, schedules, automation, alerts, system, projects):
         fastapi_app.include_router(module.router)
     return fastapi_app

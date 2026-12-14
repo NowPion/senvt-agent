@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import type { ReleaseRead } from './types';
 import HealthResult from './HealthResult.vue';
 
-defineProps<{
+const props = defineProps<{
   releases: ReleaseRead[];
   activeVersion: number;
   disabled: boolean;
@@ -12,6 +12,9 @@ defineEmits<{ rollback: [release: ReleaseRead] }>();
 
 const statusLabels = { succeeded: '已下发', failed: '发布失败', rolled_back: '已回滚' };
 const expandedId = ref('');
+const stableVersion = computed(() => props.releases.find((release) =>
+  release.status === 'succeeded' && release.health?.healthy === true,
+)?.version);
 </script>
 
 <template>
@@ -21,12 +24,13 @@ const expandedId = ref('');
         <div class="flex flex-wrap items-center gap-2">
           <strong class="mono text-base">v{{ release.version }}</strong>
           <el-tag v-if="release.version === activeVersion" size="small">当前</el-tag>
+          <el-tag v-if="release.version === stableVersion" size="small" type="success">最近验证健康</el-tag>
           <span :class="{ failed: release.status === 'failed' }">{{ statusLabels[release.status] }}</span>
           <span v-if="release.rollback_from_version" class="muted">恢复自 v{{ release.rollback_from_version }}</span>
         </div>
         <el-button
           v-if="release.status === 'succeeded' && release.version !== activeVersion"
-          :disabled="disabled" @click="$emit('rollback', release)"
+          :disabled="disabled || release.health?.healthy === false" @click="$emit('rollback', release)"
         >回滚到 v{{ release.version }}</el-button>
       </div>
       <p v-if="release.note" class="whitespace-pre-wrap">{{ release.note }}</p>

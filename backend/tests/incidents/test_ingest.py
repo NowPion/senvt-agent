@@ -12,7 +12,7 @@ async def test_alert_storm_appends_to_active_incident_without_spawning_duplicate
     db_session,
     deployed_v1_v2_app,
 ):
-    svc = IncidentIngestService(dedup_window_seconds=300)
+    svc = IncidentIngestService()
     payload = AlertmanagerWebhookPayload.model_validate({
         'status': 'firing',
         'alerts': [
@@ -66,7 +66,7 @@ async def test_concurrent_deliveries_start_one_diagnosis_and_retain_all_alerts(s
 
 @pytest.mark.asyncio
 async def test_native_alert_without_senvt_label_matches_host_by_instance_ip(db_session, sample_prod_host):
-    svc = IncidentIngestService(dedup_window_seconds=300)
+    svc = IncidentIngestService()
     payload = AlertmanagerWebhookPayload.model_validate({
         'status': 'firing',
         'alerts': [
@@ -89,7 +89,7 @@ async def test_builtin_health_prober_triggers_incident_after_two_consecutive_fai
     db_session,
     deployed_v1_v2_app,
 ):
-    ingest_svc = IncidentIngestService(dedup_window_seconds=300)
+    ingest_svc = IncidentIngestService()
 
     async def always_fail(_url: str) -> tuple[bool, str]:
         return False, 'HTTP 502 Bad Gateway'

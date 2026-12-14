@@ -65,6 +65,8 @@
 }
 @media (prefers-reduced-transparency: reduce) { :root { --glass:var(--surface) } }
 html, body { overflow:hidden; overscroll-behavior-y:none }
+*, *::before, *::after { scrollbar-width:none }
+*::-webkit-scrollbar { width:0; height:0 }
 html { background:var(--canvas); -webkit-text-size-adjust:100% }
 body { margin:0; color:var(--ink); font: .9375rem/1.5 var(--font-ui); -webkit-font-smoothing:antialiased; font-variant-numeric:tabular-nums }
 button:not(:disabled), summary, select { cursor:pointer }

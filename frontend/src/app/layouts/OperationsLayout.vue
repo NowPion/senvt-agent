@@ -19,13 +19,16 @@ const sections = [
     { name: 'terminal', label: 'SSH 终端', short: '终端', to: '/terminal' },
     { name: 'logs', label: '实时日志', short: '日志', to: '/logs' },
     { name: 'monitor', label: '监控大盘', short: '监控', to: '/monitor' },
+    { name: 'alerts', label: '告警中心', short: '告警', to: '/alerts' },
     { name: 'databases', label: '数据库管理', short: '数据库', to: '/databases' },
     { name: 'schedules', label: '定时任务', short: '定时', to: '/schedules' },
     { name: 'automation', label: 'AI 自动化', short: '自动化', to: '/automation' },
     { name: 'inspections', label: '巡检中心', short: '巡检', to: '/inspections' },
     { name: 'hosts', label: '主机与容器', short: '主机', to: '/hosts' },
+    { name: 'projects', label: 'Compose 与文件', short: '项目', to: '/projects' },
     { name: 'assets', label: '基础设施', short: '资产', to: '/assets' },
     { name: 'approvals', label: '审批与审计', short: '审批', to: '/approvals' },
+    { name: 'system', label: '系统状态', short: '状态', to: '/system' },
   ] },
 ] as const;
 const moreOpen = ref(false);
@@ -42,15 +45,20 @@ function closeMore() {
   moreButton.value[0]?.focus();
 }
 
-const connected = ref<boolean | null>(null);
+const connection = ref<'checking' | 'online' | 'degraded' | 'offline'>('checking');
+const connectionText = { checking: '检查中', online: '系统就绪', degraded: '未就绪', offline: '连接中断' };
+let checking = false;
 let timer: number;
 async function checkConnection() {
-  if (document.hidden) return;
+  if (document.hidden || checking) return;
+  checking = true;
   try {
-    const res = await fetch('/healthz', { cache: 'no-store', signal: AbortSignal.timeout(4500) });
-    connected.value = res.ok && (await res.json()).status === 'ok';
+    const res = await fetch('/readyz', { cache: 'no-store', signal: AbortSignal.timeout(4500) });
+    connection.value = res.ok && (await res.json()).status === 'ready' ? 'online' : 'degraded';
   } catch {
-    connected.value = false;
+    connection.value = 'offline';
+  } finally {
+    checking = false;
   }
 }
 onMounted(() => {
@@ -97,9 +105,9 @@ onUnmounted(() => {
       </nav>
       <div class="preferences">
         <ThemePicker />
-        <div class="connection" :class="{ online: connected, offline: connected === false }" role="status">
-          {{ connected == null ? '正在连接 API' : connected ? 'API 已连接' : 'API 无法连接' }}
-        </div>
+        <RouterLink class="connection" :class="connection" to="/system" title="查看系统状态">
+          <span role="status" aria-atomic="true">{{ connectionText[connection] }}</span>
+        </RouterLink>
       </div>
     </aside>
     <main id="main" tabindex="0" @focusin="moreOpen = false">
@@ -125,18 +133,21 @@ nav a.selected { background:var(--selection); color:var(--accent); font-weight:6
 .symbol { display:grid; place-items:center; flex:none; font-size:1.125rem; width:28px; height:28px; border-radius:8px; color:white; background:var(--blue) }
 .symbol-apps, .symbol-databases { background:var(--indigo) }
 .symbol-terminal { background:var(--code-bg) }
-.symbol-logs, .symbol-hosts { background:var(--teal) }
+.symbol-logs, .symbol-hosts, .symbol-projects { background:var(--teal) }
 .symbol-monitor { background:var(--green) }
 .symbol-schedules, .symbol-approvals { background:var(--orange) }
 .symbol-automation { background:var(--purple) }
 .symbol-incidents { background:var(--red) }
 .symbol-copilot { background:linear-gradient(130deg,var(--indigo),var(--purple)) }
 .symbol-inspections { background:var(--success) }
-.symbol-assets { background:var(--slate) }
+.symbol-assets, .symbol-system { background:var(--slate) }
+.symbol-alerts { background:var(--red) }
 .preferences { display:flex; flex-direction:column; gap:16px; margin-top:auto; padding-top:24px }
 .connection { gap:9px; padding:0 14px 5px; color:var(--muted); font-size:.8125rem }
 .connection::before { content:''; width:8px; height:8px; border-radius:50%; background:var(--muted); flex:none }
 .online::before { background:var(--green); box-shadow:0 0 0 4px var(--success-soft) }
+.degraded { color:var(--warning) }
+.degraded::before { background:var(--orange) }
 .offline { color:var(--danger) }
 .offline::before { background:var(--red) }
 .more, .short, .backdrop { display:none }
@@ -196,7 +207,7 @@ main:focus-visible { outline-offset:-3px }
   .secondary { padding:0; border:0; margin:0 }
   .secondary .links { display:none; position:absolute; right:0; bottom:calc(100% + 10px); padding:8px; width:min(230px,100%); border-radius:24px; background:var(--surface); max-height:calc(100dvh - var(--dock-space) - env(safe-area-inset-top)); overflow:auto }
   .secondary .links.open { display:grid; width:min(380px,100%); grid-template-columns:repeat(2,minmax(0,1fr)) }
-  .secondary a { flex-direction:row; gap:7px; justify-content:flex-start; font-size:.875rem; padding:9px 8px; color:var(--ink) }
+  .secondary a { flex-direction:row; gap:6px; justify-content:flex-start; font-size:.8125rem; padding:9px 6px; color:var(--ink); min-height:44px; min-width:0; overflow-wrap:anywhere }
   .secondary .short { display:none }
   .secondary .full { display:block }
   .backdrop { display:block; position:fixed; inset:0; z-index:34; background:rgb(10 16 26 / .16); touch-action:none }

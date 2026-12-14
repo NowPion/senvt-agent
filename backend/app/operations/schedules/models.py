@@ -37,3 +37,22 @@ class ScheduleRun(Record):
     finished_at: Mapped[datetime | None]
     report_id: Mapped[UUID | None] = mapped_column(ForeignKey('inspection_runs.id', ondelete='SET NULL'))
     backup_path: Mapped[str | None]
+
+
+class ScheduleBackup(Record):
+    __tablename__ = 'schedule_backups'
+    schedule_id: Mapped[UUID] = mapped_column(ForeignKey('schedules.id', ondelete='CASCADE'), unique=True)
+    database_id: Mapped[UUID | None]
+    database_name: Mapped[str | None]
+    database: Mapped[str | None]
+    target_identity: Mapped[str | None]
+    replica_directory: Mapped[str | None]
+
+
+class ScheduleRunResult(Record):
+    __tablename__ = 'schedule_run_results'
+    run_id: Mapped[UUID] = mapped_column(ForeignKey('schedule_runs.id', ondelete='CASCADE'), unique=True)
+    generated: Mapped[bool]
+    verified: Mapped[bool]
+    replica_verified: Mapped[bool | None]
+    details: Mapped[str]

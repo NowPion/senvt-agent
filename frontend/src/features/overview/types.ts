@@ -17,4 +17,5 @@ export interface Overview {
   hosts: number;
   clusters: number;
   model_enabled: boolean;
+  failed_deliveries: number;
 }

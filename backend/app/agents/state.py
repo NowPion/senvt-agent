@@ -60,6 +60,7 @@ class DiagnosisGraphState(TypedDict, total=False):
     alert_context: dict[str, Any]
     recent_deploy_diffs: list[dict[str, Any]]
     active_version: int | None
+    healthcheck_url: str | None
     round_count: int
     hypotheses: list[str]
     dispatch_specialists: list[str]

@@ -112,6 +112,16 @@ function clearFilter() {
           </ServiceRoster>
         </div>
         <aside class="activity">
+          <section class="panel">
+            <div class="panel-head"><h2>值班保障</h2><RouterLink to="/system">系统状态</RouterLink></div>
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-2 px-5 py-4 text-sm text-[var(--accent)]">
+              <RouterLink to="/monitor">监控大盘</RouterLink>
+              <RouterLink to="/alerts">告警中心</RouterLink>
+              <RouterLink to="/alerts?tab=deliveries" :class="{ 'text-[var(--danger)]': data.failed_deliveries }">
+                {{ data.failed_deliveries ? `${data.failed_deliveries} 条通知失败` : '通知记录' }}
+              </RouterLink>
+            </div>
+          </section>
           <ReleaseFeed :apps="apps" :releases="data.releases" />
           <RouterLink to="/workbench?mode=copilot" class="panel helper">
             <span class="assistant-mark"><AppIcon name="copilot" /></span>

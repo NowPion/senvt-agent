@@ -1,22 +1,29 @@
 from dataclasses import dataclass
-from datetime import timedelta
-from typing import Any
+from datetime import datetime
+from hashlib import sha256
+import json
+from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import desc, func, or_, select
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.assets.models import AssetHost, AssetK8sCluster, EnvironmentType
-from app.db import required, utcnow
+from app.db import Base, required
 from app.deployments.models import Application
-from app.incidents.models import AgentRunTrace, Incident, IncidentState, TERMINAL_STATES
+from app.incidents.evidence import capture
+from app.incidents.models import AgentRunTrace, Incident, IncidentState
+from app.incidents.signals import clean_message, lock_signal, observed, resolve_signal
 
 
 class AlertmanagerAlert(BaseModel):
     model_config = ConfigDict(extra='allow')
-    status: str = 'firing'
-    fingerprint: str | None = None
+    status: str | None = None
+    fingerprint: str | None = Field(default=None, max_length=256)
+    startsAt: AwareDatetime | None = None
+    endsAt: AwareDatetime | None = None
     labels: dict[str, str] = Field(default_factory=dict)
     annotations: dict[str, str] = Field(default_factory=dict)
 
@@ -43,9 +50,49 @@ def _try_uuid(raw: str | None) -> UUID | None:
         return None
 
 
+class AlertClock(Base):
+    """Retain an upstream end watermark even if a resolution arrived before its firing."""
+    __tablename__ = 'alert_clocks'
+    key: Mapped[str] = mapped_column(primary_key=True)
+    started_at: Mapped[datetime | None]
+    ended_at: Mapped[datetime | None]
+
+
+async def _advance_clock(session: AsyncSession, key: str, alert: AlertmanagerAlert,
+                         status: str) -> Literal['ignore', 'accept', 'new']:
+    start = alert.startsAt
+    end = alert.endsAt if status == 'resolved' and alert.endsAt and alert.endsAt.year > 1 else None
+    if not start and status == 'firing':
+        return 'accept'
+    if end and start and end < start:
+        return 'ignore'
+    clock = await session.get(AlertClock, key, populate_existing=True)
+    if clock is None:
+        if not start and not end:
+            return 'accept'
+        clock = AlertClock(key=key)
+        session.add(clock)
+    if ((start and clock.started_at and start < clock.started_at)
+            or (end and clock.started_at and end < clock.started_at)
+            or (status == 'firing' and start and clock.ended_at
+                and (start < clock.ended_at
+                     or (start == clock.ended_at and clock.started_at and start <= clock.started_at)))):
+        return 'ignore'
+    if status == 'resolved':
+        if start and not clock.started_at:
+            clock.started_at = start
+        boundary = end or start or clock.started_at
+        if boundary and (not clock.ended_at or boundary > clock.ended_at):
+            clock.ended_at = boundary
+    else:
+        previous = clock.started_at
+        clock.started_at = start
+        if previous and start > previous:
+            return 'new'
+    return 'accept'
+
+
 class IncidentIngestService:
-    def __init__(self, dedup_window_seconds: int = 300):
-        self.dedup_window_seconds = dedup_window_seconds
 
     async def _match_target(
         self,
@@ -65,12 +112,12 @@ class IncidentIngestService:
         if host_id is not None:
             host = await session.get(AssetHost, host_id)
             if host is not None:
-                return None, host.id, cluster_id, host.env
+                return None, host.id, None, host.env
 
         if cluster_id is not None:
             cluster = await session.get(AssetK8sCluster, cluster_id)
             if cluster is not None:
-                return None, host_id, cluster.id, cluster.env
+                return None, None, cluster.id, cluster.env
 
         # Fallback matching for native Prometheus alerts without senvt_* labels
         instance = labels.get('instance', '')
@@ -97,74 +144,73 @@ class IncidentIngestService:
         source: str = 'alertmanager',
     ) -> list[IngestOutcome]:
         outcomes: list[IngestOutcome] = []
-        now = utcnow()
-        cutoff = now - timedelta(seconds=self.dedup_window_seconds)
-
         for alert in payload.alerts:
-            if alert.status.lower() != 'firing':
+            status = (alert.status or payload.status).lower()
+            if status not in {'firing', 'resolved'}:
                 continue
             app_id, host_id, cluster_id, env = await self._match_target(session, alert.labels)
             target_key = str(app_id or host_id or cluster_id or alert.labels.get('instance') or 'global')
             alertname = alert.labels.get('alertname') or alert.fingerprint or 'Alert'
-            dedup_key = f'{target_key}:{alertname}'
+            legacy_key = f'{target_key}:{alertname}'
+            key = legacy_key
+            if source == 'alertmanager':
+                if alert.fingerprint:
+                    key = 'fp:' + alert.fingerprint
+                else:
+                    labels = json.dumps(alert.labels, sort_keys=True, separators=(',', ':'))
+                    key = 'labels:' + sha256(labels.encode()).hexdigest()
+            await lock_signal(session, source, key)
+            # Include pre-upgrade rows; only adopt a legacy occurrence for the same upstream signal.
+            existing = await session.scalar(select(Incident).where(
+                Incident.source == source, Incident.dedup_key.in_((key, legacy_key)),
+                Incident.state != IncidentState.RESOLVED,
+            ).order_by((Incident.dedup_key == key).desc(), Incident.created_at.desc())
+              .limit(1).with_for_update().execution_options(populate_existing=True))
+            if existing and existing.dedup_key != key:
+                previous = (existing.raw_alerts or [{}])[0]
+                if previous.get('fingerprint') == alert.fingerprint and (alert.fingerprint or previous.get('labels') == alert.labels):
+                    existing.dedup_key = key
+                else:
+                    existing = None
 
-            # Serialize the absent-row case too. A row lock alone cannot protect the first delivery.
-            await session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(dedup_key, 0))))
+            if source == 'alertmanager':
+                outcome = await _advance_clock(session, key, alert, status)
+                if outcome == 'ignore':
+                    await session.commit()
+                    continue
+                if outcome == 'new' and existing:
+                    # A new occurrence must not inherit silence or approvals when a recovery was lost.
+                    await resolve_signal(session, existing, '上游已开始新一轮告警，原告警结束时间未知')
+                    existing = None
 
-            existing = (
-                await session.scalars(
-                    select(Incident)
-                    .where(
-                        Incident.dedup_key == dedup_key,
-                        or_(
-                            Incident.state.notin_(tuple(TERMINAL_STATES)),
-                            Incident.created_at >= cutoff,
-                        ),
-                    )
-                    .order_by(desc(Incident.created_at))
-                    .limit(1)
-                    .execution_options(populate_existing=True)
-                    .with_for_update()
-                )
-            ).one_or_none()
-
-            alert_record: dict[str, Any] = alert.model_dump(mode='json')
-            if existing is not None:
-                existing.alert_count += 1
-                existing.raw_alerts = [*list(existing.raw_alerts or []), alert_record]
+            if status == 'resolved':
+                if existing:
+                    await resolve_signal(session, existing, 'Alertmanager 已确认原告警恢复')
+                    outcomes.append(IngestOutcome(existing.id, False, False))
                 await session.commit()
-                outcomes.append(
-                    IngestOutcome(
-                        incident_id=existing.id,
-                        created_new=False,
-                        should_trigger_diagnosis=False,
-                    )
-                )
                 continue
 
-            title = alert.annotations.get('summary') or f'{alertname} ({target_key})'
-            inc = Incident(
-                title=title,
-                source=source,
-                state=IncidentState.DEDUPLICATING,
-                env=env,
-                dedup_key=dedup_key,
-                app_id=app_id,
-                host_id=host_id,
-                cluster_id=cluster_id,
-                alert_count=1,
-                raw_alerts=[alert_record],
-            )
-            session.add(inc)
-            await session.commit()
-            await session.refresh(inc)
-            outcomes.append(
-                IngestOutcome(
-                    incident_id=inc.id,
-                    created_new=True,
-                    should_trigger_diagnosis=True,
+            record: dict[str, Any] = alert.model_dump(mode='json', exclude_none=True)
+            record['status'] = status
+            new = existing is None
+            if existing is None:
+                title = alert.annotations.get('summary') or f'{alertname} ({target_key})'
+                existing = Incident(
+                    title=clean_message(title), source=source, state=IncidentState.DEDUPLICATING,
+                    env=env, dedup_key=key, app_id=app_id, host_id=host_id, cluster_id=cluster_id,
+                    alert_count=1, raw_alerts=[record],
                 )
-            )
+                session.add(existing)
+                await session.flush()
+            else:
+                existing.alert_count += 1
+                # Keep the opening evidence plus the most recent samples of a long outage.
+                prior = existing.raw_alerts or []
+                existing.raw_alerts = [*prior, record] if len(prior) < 32 else [prior[0], *prior[-30:], record]
+            detail = alert.annotations.get('description') or alert.annotations.get('summary') or existing.title
+            await observed(session, existing, alert.labels.get('severity', 'warning'), detail, new=new)
+            await session.commit()
+            outcomes.append(IngestOutcome(existing.id, new, new))
         return outcomes
 
     async def create_manual_incident(
@@ -205,6 +251,8 @@ class IncidentIngestService:
             user_query=query,
         )
         session.add(inc)
+        await session.flush()
+        await capture(session, inc)
         await session.commit()
         await session.refresh(inc)
         return inc

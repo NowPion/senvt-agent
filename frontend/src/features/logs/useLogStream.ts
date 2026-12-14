@@ -117,6 +117,28 @@ export function useLogStream() {
     }
   }
 
+  async function history(selection: Selection, start: Date, end: Date) {
+    if (running.value) return;
+    reset();
+    const active = new AbortController();
+    controller.value = active;
+    const label = `${selection.label} · ${clock.format(start)} 至 ${clock.format(end)}`;
+    statuses.value = [{ label, status: '正在查询' }];
+    try {
+      const data = await api.logHistory({ source: selection.source, start_at: start.toISOString(), end_at: end.toISOString() }, active.signal);
+      if (active.signal.aborted) return;
+      rows.value = data.lines.map((line): Row => ({ ...line, source: 0, type: 'line', id: ++total, clock: clock.format(new Date(line.time)) }));
+      received.value = total;
+      statuses.value[0].status = data.truncated ? '已达上限，请缩小时间范围' : '查询完成';
+    } catch (error) {
+      if (active.signal.aborted) return;
+      statuses.value[0].status = '查询失败';
+      failure.value = error instanceof Error ? error.message : '历史日志查询失败';
+    } finally {
+      if (active === controller.value) controller.value = undefined;
+    }
+  }
+
   function download() {
     const body = filtered.value.map((row) =>
       `${row.time}\t${statuses.value[row.source].label}\t${row.level.toUpperCase()}\t${row.text}\n`);
@@ -130,5 +152,5 @@ export function useLogStream() {
 
   onBeforeUnmount(stop);
   return { running, paused, received, rows, filtered, statuses, failure, keyword, sourceFilter, level,
-    start, stop, reset, togglePause, clear, download };
+    start, history, stop, reset, togglePause, clear, download };
 }

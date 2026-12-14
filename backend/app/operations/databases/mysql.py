@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import ssl
 from time import monotonic
 
@@ -24,7 +25,8 @@ class MonitorConnection(aiomysql.Connection):
         await super()._process_auth(plugin_name, auth_packet)
 
 
-async def inspect(profile: DatabaseConnection, password: str, *, full: bool) -> Probe:
+@asynccontextmanager
+async def connect(profile: DatabaseConnection, password: str):
     connection = MonitorConnection(
         host=profile.host, port=profile.port, user=profile.username, db=profile.database or None,
         # aiomysql encodes passwords as latin1 independently of the connection charset.
@@ -32,20 +34,25 @@ async def inspect(profile: DatabaseConnection, password: str, *, full: bool) -> 
         connect_timeout=4, charset='utf8mb4', autocommit=True,
         cursorclass=aiomysql.DictCursor, ssl=ssl.create_default_context() if profile.tls else None,
     )
-    start = monotonic()
     try:
         await connection._connect()
         async with connection.cursor() as cursor:
-            await cursor.execute('SELECT VERSION() AS server_version')
-            result = await cursor.fetchone()
-            latency = round((monotonic() - start) * 1000, 2)
-            if not full:
-                return Probe(latency_ms=latency)
-            report = Snapshot(latency_ms=latency, version=version(result['server_version']))
-            await collect(cursor, report)
-            return report
+            yield cursor
     finally:
         connection.close()
+
+
+async def inspect(profile: DatabaseConnection, password: str, *, full: bool) -> Probe:
+    start = monotonic()
+    async with connect(profile, password) as cursor:
+        await cursor.execute('SELECT VERSION() AS server_version')
+        result = await cursor.fetchone()
+        latency = round((monotonic() - start) * 1000, 2)
+        if not full:
+            return Probe(latency_ms=latency)
+        report = Snapshot(latency_ms=latency, version=version(result['server_version']))
+        await collect(cursor, report)
+        return report
 
 
 _STATUS = {

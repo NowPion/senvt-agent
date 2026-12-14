@@ -15,9 +15,6 @@ async def test_e2e_deploy_alert_diagnose_approve_rollback_and_audit(
 ):
     default_backends = build_default_backends(None)
 
-    async def healthy_verifier(_session, _state):
-        return True, 'HTTP 200 OK after rollback'
-
     async def probe_test_deployment(_url):
         return True, 'HTTP 200'
 
@@ -34,9 +31,9 @@ async def test_e2e_deploy_alert_diagnose_approve_rollback_and_audit(
             triage=default_backends.triage,
             specialist=default_backends.specialist,
             planner=default_backends.planner,
-            verifier=healthy_verifier,
         ),
         verification_cooldown_seconds=0,
+        release_startup_grace=0, release_check_interval=0,
     )
 
     async with AsyncClient(transport=ASGITransport(app=test_app), base_url='http://test') as client:
@@ -107,9 +104,16 @@ async def test_e2e_deploy_alert_diagnose_approve_rollback_and_audit(
         assert len(inc_detail['traces']) >= 3
         ticket_id = inc_detail['pending_ticket']['id']
 
-        # 6. Approve ticket -> executes rollback to v1 + verifies recovery -> Resolved + AuditLog recorded
+        # Application health after rollback cannot establish that HighErrorRate has cleared.
         approve_resp = await client.post(f'/api/v1/approvals/{ticket_id}/approve', json={'approver': 'sre-oncall'})
         assert approve_resp.status_code == 200
+        assert approve_resp.json()['incident_state'] == 'Escalated'
+        assert (await client.get(f'/api/v1/incidents/{incident_id}')).json()['resolved_at'] is None
+        recovered = await client.post('/api/v1/webhooks/alertmanager',
+            headers={'Authorization': 'Bearer test-webhook-secret'}, json={'status': 'resolved', 'alerts': [{
+                'fingerprint': 'fp-pay-500', 'labels': {'alertname': 'HighErrorRate', 'senvt_app_id': app_id},
+            }]})
+        assert recovered.status_code == 202
         resolved = (await client.get(f'/api/v1/incidents/{incident_id}')).json()
         assert resolved['state'] == 'Resolved'
 
@@ -139,7 +143,12 @@ async def test_api_approve_returns_409_on_version_drift_and_marks_incident_escal
     fake_ssh_transport,
 ):
     default_backends = build_default_backends(None)
+
+    async def available(_url):
+        return True, 'HTTP 200'
+
     test_app = create_app(
+        probe_fn=available,
         session_factory=session_factory,
         master_key=master_key,
         signing_key='test-signing-key',
@@ -149,6 +158,7 @@ async def test_api_approve_returns_409_on_version_drift_and_marks_incident_escal
         lock_mgr=fake_lock_mgr,
         agent_backends=default_backends,
         verification_cooldown_seconds=0,
+        release_startup_grace=0, release_check_interval=0,
     )
     async with AsyncClient(transport=ASGITransport(app=test_app), base_url='http://test') as client:
         host_id = (await client.post('/api/v1/assets/hosts', json={
@@ -157,6 +167,7 @@ async def test_api_approve_returns_409_on_version_drift_and_marks_incident_escal
         })).json()['id']
         app_id = (await client.post('/api/v1/apps', json={
             'name': 'Drift App', 'slug': 'drift-app', 'env': 'prod',
+            'healthcheck_url': 'https://service.test/health',
             'target_type': 'docker_compose', 'host_id': host_id,
         })).json()['id']
         await client.post(f'/api/v1/apps/{app_id}/releases', json={'artifact_content': 'services:\n  a:\n    image: x:v1\n'})
@@ -250,6 +261,7 @@ async def test_streaming_deploy_endpoint_and_redis_trace_broker_and_prober_immed
         ssh_transport=fake_ssh_transport,
         lock_mgr=fake_lock_mgr,
         verification_cooldown_seconds=0,
+        release_startup_grace=0, release_check_interval=0,
     )
     async with AsyncClient(transport=ASGITransport(app=test_app), base_url='http://test') as client:
         host_id = (await client.post('/api/v1/assets/hosts', json={
@@ -305,6 +317,7 @@ async def test_background_prober_runs_immediate_pass_on_startup_and_tracks_tasks
         prober_interval_seconds=60,
         probe_fn=failing_probe,
         verification_cooldown_seconds=0,
+        release_startup_grace=0, release_check_interval=0,
     )
     async with test_app.router.lifespan_context(test_app):
         await asyncio.sleep(0.05)

@@ -1,6 +1,33 @@
 groups:
   - name: senvt-default-rules
     rules:
+      - alert: SenvtBackendDown
+        expr: up{job="senvt-backend"} == 0 or absent(up{job="senvt-backend"})
+        for: 1m
+        labels:
+          severity: critical
+          route: platform
+        annotations:
+          summary: "控制台后端指标已中断"
+          description: "连续 1 分钟无法采集后端，请检查 API 进程、数据库及 Prometheus 到后端的网络。"
+      - alert: SenvtNotReady
+        expr: senvt_ready{job="senvt-backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          route: platform
+        annotations:
+          summary: "控制台尚未就绪"
+          description: "请从系统状态页检查数据库、Redis 和后台任务心跳。"
+      - alert: SenvtQueueDelayed
+        expr: senvt_overdue_jobs{job="senvt-backend"} > 0
+        for: 5m
+        labels:
+          severity: warning
+          route: platform
+        annotations:
+          summary: "控制台持续有超时未领取的任务"
+          description: "请检查系统状态中的采集、定时任务及通知队列。"
       - alert: TargetDown
         expr: up{job!="senvt-backend"} == 0
         for: 1m

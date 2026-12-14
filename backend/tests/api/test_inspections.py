@@ -39,6 +39,33 @@ async def inspect(client, **payload):
     return (await client.get(f"{BASE}/{report['id']}")).json()
 
 
+async def test_container_without_healthcheck_is_unknown_until_real_failure(
+    client, plane, db_session, sample_prod_host, deployed_v1_v2_app,
+):
+    host = await db_session.get(AssetHost, sample_prod_host.id)
+    host.host_key_fingerprint = 'test-only'
+    app = deployed_v1_v2_app
+    app.healthcheck_url = 'docker://web'
+    await db_session.commit()
+    running = True
+
+    async def state(_session, _host, _container):
+        return running, '容器运行中 (running, health=none)' if running else '容器异常 (running=False, health=none)'
+
+    plane.state.container.prober_service.docker_probe_fn = state
+    base = f'/api/v1/apps/{app.id}'
+    assert (await client.post(base + '/probe-now')).json()['healthy'] is None
+    assert (await client.get('/api/v1/overview')).json()['apps'][0]['health']['healthy'] is None
+    report = await inspect(client, app_ids=[str(app.id)])
+    assert report['counts']['unknown'] == 1 and report['counts']['ok'] == 0
+    assert 'senvt_unverified_applications 1\n' in (await client.get('/metrics')).text
+    running = False
+    assert (await client.post(base + '/probe-now')).json()['healthy'] is False
+    assert 'senvt_unhealthy_applications 1\n' in (await client.get('/metrics')).text
+    history = (await client.get(base + '/health-history')).json()['samples']
+    assert [row['healthy'] for row in history] == [False, None, None]
+
+
 async def test_mixed_checks_preserve_gaps_history_and_manual_probe_semantics(
     client, plane, db_session, sample_prod_host, deployed_v1_v2_app,
 ):

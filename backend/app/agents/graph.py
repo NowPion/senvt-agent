@@ -22,10 +22,31 @@ from app.deployments.models import Application
 from app.deployments.service import DeploymentService
 from app.gateway.executor import ControlledExecutor
 from app.incidents.models import AgentRunTrace, Incident, IncidentState
+from app.incidents.recovery import can_recheck
+from app.incidents.signals import enqueue_resolution
 from app.security.vault import scrub_sensitive_text
 
 logger = logging.getLogger(__name__)
 TracePublisher = Callable[[UUID, dict[str, Any]], Awaitable[None]]
+
+
+class _Stopped(Exception):
+    def __init__(self, state: IncidentState):
+        self.state = state
+
+
+async def _active(session: AsyncSession, incident_id: UUID) -> Incident:
+    # A probe or webhook can resolve this incident while a graph node is awaiting remote work.
+    inc = await session.get(Incident, incident_id, with_for_update=True, populate_existing=True)
+    if inc is None:
+        raise LookupError('未找到故障记录')
+    if inc.state in (IncidentState.RESOLVED, IncidentState.ESCALATED):
+        raise _Stopped(inc.state)
+    if inc.source == 'health_probe' and ':retired:' in (inc.dedup_key or ''):
+        inc.state = IncidentState.ESCALATED
+        await session.commit()
+        raise _Stopped(inc.state)
+    return inc
 
 
 class DiagnosisRunner:
@@ -119,12 +140,10 @@ class DiagnosisRunner:
         *,
         rca_report: dict[str, Any] | None = None,
     ) -> None:
-        inc = await required(session, Incident, incident_id)
+        inc = await _active(session, incident_id)
         inc.state = state
         if rca_report is not None:
             inc.rca_report = rca_report
-        if state == IncidentState.RESOLVED:
-            inc.resolved_at = utcnow()
         await session.commit()
         payload: dict[str, Any] = {'state': state.value}
         if rca_report is not None:
@@ -139,6 +158,7 @@ class DiagnosisRunner:
             round_count = int(state.get('round_count', 0))
             diffs = state.get('recent_deploy_diffs') or []
             active_version = state.get('active_version')
+            healthcheck_url = state.get('healthcheck_url')
 
             async with self.session_factory() as session:
                 await self._set_incident_state(session, incident_id, IncidentState.TRIAGING)
@@ -149,9 +169,13 @@ class DiagnosisRunner:
                         UUID(state['app_id']),
                         lookback_hours=2,
                     )
-                    active_version = await session.scalar(
-                        select(Application.active_version).where(Application.id == UUID(state['app_id']))
-                    )
+                    active_version, healthcheck_url = (
+                        await session.execute(
+                            select(Application.active_version, Application.healthcheck_url).where(
+                                Application.id == UUID(state['app_id'])
+                            )
+                        )
+                    ).one_or_none() or (None, None)
                     diffs = [d.model_dump(mode='json') for d in recent]
                     await self._record_trace(
                         session,
@@ -163,7 +187,11 @@ class DiagnosisRunner:
                         duration_ms=max(1, int((time.perf_counter() - diff_start) * 1000)),
                     )
 
-                releases = {'recent_deploy_diffs': diffs, 'active_version': active_version}
+                releases = {
+                    'recent_deploy_diffs': diffs,
+                    'active_version': active_version,
+                    'healthcheck_url': healthcheck_url,
+                }
                 if round_count >= self.max_rounds:
                     self.last_round_count = round_count
                     await self._record_trace(
@@ -282,6 +310,10 @@ class DiagnosisRunner:
                             raise RuntimeError('诊断期间应用版本发生变化，原方案已失效，请重新核对发布记录')
                     baseline_fp = await self.deployments.get_active_release_fingerprint(session, proposal.action.app_id)
 
+                # create_ticket commits. Publish the matching incident state in the same transaction.
+                incident = await _active(session, incident_id)
+                incident.state = IncidentState.AWAITING_APPROVAL
+                incident.rca_report = rca_dict
                 ticket = await self.approvals.create_ticket(
                     session,
                     incident_id=incident_id,
@@ -291,7 +323,7 @@ class DiagnosisRunner:
                     ttl_minutes=30,
                 )
                 await self._emit(incident_id, 'approval_ticket', {'ticket_id': str(ticket.id)})
-                await self._set_incident_state(session, incident_id, IncidentState.AWAITING_APPROVAL, rca_report=rca_dict)
+                await self._emit(incident_id, 'state', {'state': IncidentState.AWAITING_APPROVAL.value, 'rca': rca_dict})
                 return {
                     'proposal': proposal.model_dump(mode='json'),
                     'pending_ticket_id': str(ticket.id),
@@ -390,8 +422,18 @@ class DiagnosisRunner:
                 await asyncio.sleep(self.verification_cooldown_seconds)
             verifier = self.backends.verifier or recovery_verifier(self.deployments.health_prober, self.deployments.assets)
             async with self.session_factory() as session:
-                healthy, detail = await verifier(session, dict(state))
+                incident = await required(session, Incident, incident_id)
+                if can_recheck(incident):
+                    healthy, detail = await verifier(session, dict(state))
+                else:
+                    healthy, detail = False, '请等待原告警恢复信号，或记录人工确认依据'
+                incident = await _active(session, incident_id)
                 final = IncidentState.RESOLVED if healthy else IncidentState.ESCALATED
+                incident.state = final
+                if healthy:
+                    incident.resolved_at = utcnow()
+                    await enqueue_resolution(session, incident)
+                # Commit state, observation, notification and trace before publishing the verdict.
                 await self._record_trace(
                     session,
                     incident_id,
@@ -399,7 +441,7 @@ class DiagnosisRunner:
                     tool_name='verify_recovery',
                     summary=f'恢复验证通过：{detail}' if healthy else f'未能确认恢复，需人工复核：{detail}',
                 )
-                await self._set_incident_state(session, incident_id, final)
+                await self._emit(incident_id, 'state', {'state': final.value})
             return {'final_state': final.value}
 
         builder.add_node('triage_node', triage_node)
@@ -447,6 +489,12 @@ class DiagnosisRunner:
         return await self._invoke(incident_id, Command(resume=resume.model_dump(mode='json')))
 
     async def _invoke(self, incident_id: UUID, request: DiagnosisGraphState | Command) -> IncidentState:
+        try:
+            return await self._run(incident_id, request)
+        except _Stopped as stopped:
+            return stopped.state
+
+    async def _run(self, incident_id: UUID, request: DiagnosisGraphState | Command) -> IncidentState:
         config = {'configurable': {'thread_id': str(incident_id)}}
         resuming = isinstance(request, Command)
         try:
@@ -456,12 +504,14 @@ class DiagnosisRunner:
                     next_ticket = result.get('pending_ticket_id') if result else None
                     if not next_ticket or next_ticket == request.resume['ticket_id']:
                         raise RuntimeError('找不到有效的审批续跑记录，无法确认执行结果')
+        except _Stopped:
+            raise
         except Exception as exc:
             stage = '审批后处理' if resuming else '诊断流程'
             detail = '超出处理时限' if isinstance(exc, TimeoutError) else scrub_sensitive_text(str(exc))
             reason = f'{stage}异常中断：{detail or type(exc).__name__}'
             async with self.session_factory() as session:
-                incident = await required(session, Incident, incident_id)
+                incident = await _active(session, incident_id)
                 report = dict(incident.rca_report or RCAReport(
                     summary='', root_cause=reason, confidence=0.0, key_evidence=[reason],
                 ).model_dump(mode='json'))

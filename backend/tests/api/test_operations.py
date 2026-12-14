@@ -22,7 +22,8 @@ def control_plane(session_factory, master_key, fake_lock_mgr, fake_ssh_transport
 
     return create_app(session_factory=session_factory, master_key=master_key, signing_key='local-test',
                       webhook_token='local-test', lock_mgr=fake_lock_mgr, ssh_transport=fake_ssh_transport,
-                      probe_fn=unhealthy, verification_cooldown_seconds=0)
+                      probe_fn=unhealthy, verification_cooldown_seconds=0,
+                      release_startup_grace=0, release_check_interval=0)
 
 
 @pytest.fixture
@@ -43,9 +44,31 @@ async def test_release_and_overview_distinguish_applied_from_ready(client, deplo
     assert overview['apps'][0]['health']['healthy'] is False
     assert overview['releases'][0]['version'] == 3
     assert 'masked_artifact' not in overview['releases'][0]
-    rolled = (await client.post(f'/api/v1/apps/{app_id}/rollback', json={'target_version': 1})).json()
+    unverified = await client.post(f'/api/v1/apps/{app_id}/rollback', json={'target_version': 1})
+    assert unverified.status_code == 409 and '未验证健康' in unverified.json()['detail']
+    rolled_response = await client.post(f'/api/v1/apps/{app_id}/rollback', json={'target_version': 1, 'confirm_unverified': True})
+    assert rolled_response.status_code == 200
+    rolled = rolled_response.json()
     assert rolled['health']['healthy'] is False
     assert rolled['version'] == 4
+
+
+async def test_failed_compose_restore_exposes_failure_and_retains_last_applied_version(
+    client, deployed_v1_v2_app, fake_ssh_transport, monkeypatch,
+):
+    async def failing_command(_command, _stdin=None):
+        raise RuntimeError('Compose failed: test-only-value')
+
+    monkeypatch.setattr(fake_ssh_transport, 'run', failing_command)
+    url = f'/api/v1/apps/{deployed_v1_v2_app.id}/releases'
+    result = await client.post(url, json={'artifact_content': 'services: {api: {image: api:v3}}',
+                                          'secret_vars': {'APP_KEY': 'test-only-value'}})
+    assert result.status_code == 502
+    assert '重新下发 v2 失败' in result.json()['detail'] and 'test-only-value' not in result.text
+    assert (await client.get(url)).json()[0]['status'] == 'failed'
+    assert (await client.get('/api/v1/apps')).json()[0]['active_version'] == 2
+    audit = (await client.get('/api/v1/audit-logs')).json()[0]
+    assert not audit['succeeded'] and 'test-only-value' not in audit['output']
 
 
 async def test_preview_is_read_only_and_submission_rejects_a_stale_version(client, deployed_v1_v2_app):

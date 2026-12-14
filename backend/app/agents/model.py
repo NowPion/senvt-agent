@@ -17,6 +17,7 @@ from app.agents.state import RCAReport, RemediationProposal, SpecialistEvidence,
 from app.agents.tools import ROLE_LABELS, datasource_for_state, execute_bounded_tool_loop, invoke_structured
 from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
+from app.gateway.policy import RemediationActionType
 
 
 @dataclass
@@ -155,7 +156,7 @@ class ModelBackend:
                 action=None,
             )
 
-        return await invoke_structured(
+        proposal = await invoke_structured(
             self.llm,
             RemediationProposal,
             [
@@ -164,6 +165,7 @@ class ModelBackend:
                     'title': state.get('title'),
                     'app_id': state.get('app_id'),
                     'active_version': state.get('active_version'),
+                    'healthcheck_url': state.get('healthcheck_url'),
                     'host_id': state.get('host_id'),
                     'cluster_id': state.get('cluster_id'),
                     'recent_deploy_diffs': state.get('recent_deploy_diffs', []),
@@ -173,3 +175,21 @@ class ModelBackend:
             ],
             fallback_factory=_fallback_planner,
         )
+        action = proposal.action
+        if action and action.action_type == RemediationActionType.APP_ROLLBACK_RELEASE:
+            if not (state.get('healthcheck_url') or '').strip():
+                return RemediationProposal(rca=RCAReport(
+                    summary='应用未配置当前健康检查，禁止自动回滚。',
+                    root_cause='缺少当前探针，历史发布健康记录不足以证明现在可以安全回滚。',
+                    confidence=0, key_evidence=evidence_lines[:6],
+                ), requires_mutation=False)
+            version = action.params.get('target_version')
+            if not (action.app_id and str(action.app_id) == state.get('app_id') and type(version) is int
+                    and any(item['version'] == version and version < (state.get('active_version') or 0)
+                            and item['status'] == 'succeeded' and (item.get('health') or {}).get('healthy') is True
+                            for item in state.get('recent_deploy_diffs', []))):
+                return RemediationProposal(rca=RCAReport(
+                    summary='建议的回滚目标缺少同一应用的已验证健康记录，请到发布历史核实。',
+                    root_cause='当前证据不足以确定安全的回滚版本。', confidence=0, key_evidence=evidence_lines[:6],
+                ), requires_mutation=False)
+        return proposal

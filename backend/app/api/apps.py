@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,15 +15,17 @@ from app.assets.models import EnvironmentType
 from app.approvals.models import AuditLog
 from app.gateway.policy import RiskLevel
 from app.security.vault import scrub_sensitive_text
+from app.incidents.signals import retire_probe
 from app.db import utcnow
 from app.deployments.models import (
     Application, ApplicationHealth, ApplicationHealthSample, ApplicationProbeState, DeploymentRelease,
     DeployTargetType, ReleaseStatus,
 )
 from app.deployments.schemas import (
-    ApplicationCreate, HealthcheckChange, ReleaseCreate, ReleaseDiffSummary, ReleasePreview, check_probe_target,
+    ApplicationCreate, HealthcheckChange, ReleaseCreate, ReleaseDiffSummary, ReleaseHealthSummary, ReleasePreview,
+    check_probe_target,
 )
-from app.deployments.service import DeploymentLockConflictError
+from app.deployments.service import DeploymentFailed, DeploymentLockConflictError
 
 router = APIRouter(prefix='/api/v1/apps', tags=['apps'])
 
@@ -45,11 +47,8 @@ class ApplicationRead(BaseModel):
     created_at: datetime
 
 
-class HealthRead(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-    healthy: bool
+class HealthRead(ReleaseHealthSummary):
     detail: str
-    checked_at: datetime
 
 
 class HealthSampleRead(HealthRead):
@@ -85,6 +84,7 @@ class ReleaseRead(BaseModel):
 class RollbackRequest(BaseModel):
     target_version: int
     expected_active_version: int | None = None
+    confirm_unverified: StrictBool = False
     operator: str = 'operator'
 
 
@@ -141,6 +141,8 @@ async def deploy_release(
 ):
     try:
         return await container.deployment_service.deploy_release(session, app_id, body, operator=operator)
+    except DeploymentFailed as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except DeploymentLockConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LookupError as exc:
@@ -217,12 +219,17 @@ async def rollback_release(
             app_id,
             target_version=body.target_version,
             expected_active_version=body.expected_active_version,
+            confirm_unverified=body.confirm_unverified,
             operator=body.operator,
         )
+    except DeploymentFailed as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except DeploymentLockConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.put('/{app_id}/healthcheck', response_model=ApplicationRead)
@@ -241,6 +248,7 @@ async def configure_healthcheck(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if app.healthcheck_url == url:
         return app
+    await retire_probe(session, app_id)
     app.healthcheck_url = url
     state = await session.get(ApplicationProbeState, app_id)
     if state is None:
@@ -301,7 +309,8 @@ async def probe_app_now(
         raise HTTPException(status_code=409, detail='版本或检查记录已更新，请重新核对最新状态')
     await session.commit()
     return {'app_id': str(app_id), 'healthcheck_url': app_obj.healthcheck_url,
-            **(observation or {'healthy': None, 'detail': '未配置健康检查地址，无法验证服务状态'})}
+            **(HealthRead.model_validate(observation).model_dump() if observation else
+               {'healthy': None, 'detail': '未配置健康检查地址，无法验证服务状态'})}
 
 
 @router.delete('/{app_id}', status_code=status.HTTP_204_NO_CONTENT)
@@ -311,9 +320,10 @@ async def delete_app(
 ):
     from app.incidents.models import Incident
 
-    app_obj = await session.get(Application, app_id)
+    app_obj = await session.get(Application, app_id, with_for_update=True)
     if app_obj is None:
         raise HTTPException(status_code=404, detail='Application does not exist')
+    await retire_probe(session, app_id)
     await session.execute(update(Incident).where(Incident.app_id == app_id).values(app_id=None))
     await session.execute(delete(DeploymentRelease).where(DeploymentRelease.app_id == app_id))
     await session.execute(delete(Application).where(Application.id == app_id))

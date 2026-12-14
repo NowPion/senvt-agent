@@ -88,7 +88,11 @@ export const useIncidentStore = defineStore('incidents', () => {
       const active = activeIncident.value;
       if (active && active.id === selectedId.value && !loadingDetail.value) {
         const queued = items.find(item => item.id === active.id);
-        if (queued && (queued.duty_revision ?? 0) > (active.duty_revision ?? 0)) void selectIncident(active.id);
+        const externallyChanged = active.state !== 'Resolved' && (queued?.state === 'Resolved'
+          || (paused[active.state] && (!queued || queued.state !== active.state || queued.alert_count !== active.alert_count)));
+        if (externallyChanged || (queued && (queued.duty_revision ?? 0) > (active.duty_revision ?? 0))) {
+          void selectIncident(active.id);
+        }
       }
     } catch (err) {
       if (version === listVersion) listError.value = err instanceof Error ? err.message : String(err);

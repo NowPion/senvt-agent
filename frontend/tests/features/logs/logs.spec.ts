@@ -43,6 +43,36 @@ afterEach(() => {
 });
 
 describe('实时日志', () => {
+  it('prefills the incident interval without connecting, then filters history using the original target', async () => {
+    const query = vi.spyOn(api, 'logHistory').mockResolvedValue({ lines: [
+      { time: '2025-03-01T10:05:00Z', level: 'error', text: '故障现场' },
+      { time: '2025-03-01T10:06:00Z', level: 'info', text: '其他请求' },
+    ], truncated: true });
+    const { page, click, stream } = await open('/logs?hostId=host-a&container=api&appId=app-a&from=2025-03-01T10:00:00Z&to=2025-03-01T10:20:00Z');
+    try {
+      expect(query).not.toHaveBeenCalled();
+      await click('查询历史');
+      await flushPromises();
+      expect(query.mock.calls[0][0]).toEqual({
+        source: { host_id: 'host-a', fingerprint: 'checked', kind: 'docker', container: 'api', app_id: 'app-a' },
+        start_at: '2025-03-01T10:00:00.000Z', end_at: '2025-03-01T10:20:00.000Z',
+      });
+      expect(stream).not.toHaveBeenCalled();
+      expect(page.text()).toContain('已达上限');
+      await page.get('select[aria-label="日志级别"]').setValue('error');
+      expect(page.text()).toContain('故障现场');
+      expect(page.text()).not.toContain('其他请求');
+    } finally { page.unmount(); }
+  });
+
+  it('does not select the new app target after a container is switched', async () => {
+    const { page } = await open('/logs?hostId=host-a&container=old&appId=app-a&from=2025-03-01T10:00:00Z&to=2025-03-01T10:20:00Z');
+    try {
+      expect(page.text()).toContain('关联已变更');
+      expect(page.findAll('button').find(btn => btn.text() === '查询历史')!.attributes('disabled')).toBeDefined();
+    } finally { page.unmount(); }
+  });
+
   it('preselects only verified links and discards late data after a route change', async () => {
     const { page, router, discover, stream, click, line } = await open('/logs?appId=app-a');
     expect(page.text()).toContain('订单服务');
