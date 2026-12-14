@@ -61,6 +61,6 @@ function download() {
 .handover { display:inline-flex; align-items:center; gap:5px; min-height:44px; color:var(--accent); font-size:.875rem; font-weight:550 }
 .handover:hover:not(:disabled) { text-decoration:underline }
 .handover:disabled { color:var(--muted) }
-.handover svg { font-size:1.125rem }
+.handover .app-icon { font-size:1.125rem }
 textarea { display:block; width:100%; height:clamp(200px,49dvh,580px); padding:15px; border-radius:var(--control-radius); color:var(--ink); background:var(--soft); font-size:1rem; line-height:1.7; resize:vertical }
 </style>

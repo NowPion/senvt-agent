@@ -127,7 +127,7 @@ function diagnosis(item: InspectionItem) {
 .result p { margin-top:5px }
 .result a { display:inline-flex; gap:6px; align-items:center; min-height:30px; color:var(--accent) }
 .result a:hover { text-decoration:underline }
-.result a svg { flex:none }
+.result a .app-icon { flex:none }
 .badge { font-size:.8125rem; border-radius:8px; padding:3px 8px; background:var(--tint); font-weight:600 }
 @media (max-width:767px), (pointer:coarse) {
   .result { padding:10px 16px }

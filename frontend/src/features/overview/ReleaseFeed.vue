@@ -32,7 +32,7 @@ const changes = computed(() => {
 
 <style scoped>
 .empty-state { display:grid; justify-items:center; align-content:center; gap:12px; min-height:144px; padding:24px 16px }
-.empty-state svg { font-size:2.125rem; stroke-width:1.6 }
+.empty-state .app-icon { font-size:2.125rem }
 ol { max-height:560px; overflow:auto; padding:6px 18px }
 li + li { border-top:1px solid var(--line) }
 li a { display:block; padding:14px 0; overflow-wrap:anywhere }

@@ -152,17 +152,17 @@ function submit(event?: KeyboardEvent) {
 .targets label { display:grid; color:var(--muted); font-size:.8125rem; gap:6px; min-width:0 }
 .messages { min-height:16rem; max-height:max(54dvh, 300px); overflow-y:auto }
 .suggestions { display:grid; justify-items:center; max-width:650px; margin:0 auto; padding:16px 0; gap:14px }
-.suggestions > svg { font-size:2.5rem; color:var(--accent); stroke-width:1.55 }
+.suggestions > .app-icon { font-size:2.5rem; color:var(--accent) }
 .suggestions h3 { font-size:1.0625rem; font-weight:630; margin-bottom:6px; text-align:center }
 .prompt { display:flex; align-items:center; gap:12px; padding:16px; text-align:left; text-wrap:balance; background:var(--soft); border-radius:16px; font-size:.875rem; line-height:1.55; transition:background-color .16s }
-.prompt svg { color:var(--accent); font-size:1.25rem; flex:none }
+.prompt .app-icon { color:var(--accent); font-size:1.25rem; flex:none }
 .prompt:hover { background:var(--selection) }
 .messages :deep(.user-message) { margin-left:auto; max-width:86%; width:fit-content; color:white; background:var(--primary-fill); border-radius:20px 20px 5px 20px; padding:10px 16px; white-space:pre-wrap; overflow-wrap:anywhere }
 .composer :deep(.el-input__wrapper) { border-radius:24px; padding-inline:16px; min-height:44px }
 .composer .el-button { min-height:44px }
 @media (max-width:767px) {
   .suggestions { padding:0 }
-  .suggestions > svg { display:none }
+  .suggestions > .app-icon { display:none }
   .suggestions h3 { margin:0; font-size:.9375rem }
   .prompt { padding:12px; min-height:48px }
   .targets { padding-bottom:0 }

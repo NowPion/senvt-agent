@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue';
 import { useRoute } from 'vue-router';
 import { useWorkbenchMode } from '../router/workbench';
 import AppIcon from '../../shared/AppIcon.vue';
+import brandLogo from '../../shared/assets/brand-logo.png';
 import ThemePicker from './ThemePicker.vue';
 
 const route = useRoute();
@@ -77,10 +78,7 @@ onUnmounted(() => {
     <a href="#main" class="skip" @focus="moreOpen = false">跳到主要内容</a>
     <aside class="sidebar">
       <RouterLink to="/" class="brand" aria-label="senvt-agent 首页" @focus="moreOpen = false">
-        <svg viewBox="0 0 36 36" aria-hidden="true" width="36" height="36">
-          <path d="M28 8H13a5 5 0 0 0 0 10h10a5 5 0 0 1 0 10H8" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" />
-          <path d="M20 7 12 19l7 1-4 10 11-14-8-1z" fill="currentColor" stroke="var(--blue)" stroke-width="1.2" stroke-linejoin="round" />
-        </svg>
+        <img class="brand-logo" :src="brandLogo" alt="" aria-hidden="true" width="36" height="36" />
         <span>senvt<span class="brand-detail">-agent</span></span>
       </RouterLink>
       <div v-if="moreOpen" class="backdrop" aria-hidden="true" @click="closeMore" />
@@ -123,7 +121,7 @@ onUnmounted(() => {
 .sidebar { display:flex; flex-direction:column; border-right:1px solid var(--line); background:var(--sidebar); overflow:auto; overscroll-behavior-y:contain; padding:0 14px max(20px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left)) }
 .brand, nav a, .connection, .more { display:flex; align-items:center; gap:12px }
 .brand { gap:10px; margin:32px 10px 6px; font-size:1.3rem; font-weight:730; letter-spacing:-.7px; min-height:44px }
-.brand svg { color:white; background:linear-gradient(160deg,#3da1ff,var(--blue) 72%); box-shadow:0 3px 8px #007aff24; border-radius:10px; flex:none }
+.brand .brand-logo { width:36px; height:36px; box-shadow:0 3px 8px #007aff24; border-radius:10px; flex:none; display:block }
 .brand-detail { font-weight:510 }
 .group-title { margin:30px 14px 6px; color:var(--muted); font-size:.8125rem; font-weight:550 }
 .links { display:grid; gap:4px }
@@ -194,7 +192,7 @@ main:focus-visible { outline-offset:-3px }
   .sidebar { flex-direction:row; align-items:center; justify-content:space-between; overflow:visible; background:none; border:none; padding:calc(7px + env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) 0 max(18px,env(safe-area-inset-left)) }
   .brand { margin:0; font-size:1.0625rem; gap:8px }
   .brand > span { display:inline }
-  .brand svg { width:29px; height:29px; border-radius:8px }
+  .brand .brand-logo { width:29px; height:29px; border-radius:8px }
   .preferences { flex-direction:row-reverse; align-items:center; padding:0; margin:0; gap:14px }
   .connection { flex-direction:row; padding:0; gap:7px }
   main { padding:14px max(16px,env(safe-area-inset-right)) var(--dock-space) max(16px,env(safe-area-inset-left)); scroll-padding-bottom:var(--dock-space) }
@@ -202,7 +200,7 @@ main:focus-visible { outline-offset:-3px }
   nav { position:fixed; z-index:35; inset:auto max(12px,env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left)); max-width:460px; margin:auto; display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); padding:5px; border-radius:38px }
   .primary, .primary .links { display:contents }
   .primary a, .more { display:flex; min-height:54px; width:100%; border-radius:30px; gap:2px; padding:4px 1px; font-weight:580; line-height:1.25 }
-  .more svg { font-size:1.375rem }
+  .more .app-icon { font-size:1.375rem }
   .more.selected, nav a.selected { color:var(--accent); background:var(--selection) }
   .secondary { padding:0; border:0; margin:0 }
   .secondary .links { display:none; position:absolute; right:0; bottom:calc(100% + 10px); padding:8px; width:min(230px,100%); border-radius:24px; background:var(--surface); max-height:calc(100dvh - var(--dock-space) - env(safe-area-inset-top)); overflow:auto }

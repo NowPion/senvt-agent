@@ -147,20 +147,20 @@ function clearFilter() {
 .reload.el-button { width:42px; background:var(--surface); color:var(--accent); box-shadow:var(--panel-shadow); padding:0; font-size:1.22rem }
 .reload:hover { background:var(--selection) }
 .start { padding-inline:18px 21px; font-weight:600; color:white; background:var(--primary-fill); transition:background-color .15s }
-.start svg { font-size:1.2rem; stroke-width:2.3 }
+.start .app-icon { font-size:1.2rem }
 .start:hover { background:var(--primary-hover) }
 .filters { flex-wrap:wrap; margin-bottom:20px }
 .filters .el-input { flex:1; max-width:390px; min-width:190px }
 .filters :deep(.el-input__wrapper) { box-shadow:none; background:var(--fill); min-height:40px; padding-inline:14px }
 .filters :deep(.el-input__wrapper.is-focus) { box-shadow:inset 0 0 0 2px var(--accent); background:var(--surface) }
-.filters .el-input svg { font-size:1.15rem }
+.filters .el-input .app-icon { font-size:1.15rem }
 .filters label { position:relative; color:var(--ink) }
-.filters label svg { position:absolute; right:11px; top:50%; transform:translateY(-50%); pointer-events:none; color:var(--muted) }
+.filters label .app-icon { position:absolute; right:11px; top:50%; transform:translateY(-50%); pointer-events:none; color:var(--muted) }
 .filters select { appearance:none; -webkit-appearance:none; background:var(--surface); box-shadow:var(--panel-shadow); border-radius:var(--control-radius); padding:6px 34px 6px 14px; font-size:.875rem; min-height:40px; font-weight:520 }
 .coverage { margin-left:auto; gap:20px; font-size:.875rem; color:var(--muted) }
 .coverage a { gap:6px; min-height:40px; white-space:nowrap }
 .coverage a:hover { color:var(--accent) }
-.coverage svg { font-size:1.0625rem }
+.coverage .app-icon { font-size:1.0625rem }
 .fetch-error { justify-content:space-between; padding:14px 16px; color:var(--danger); background:var(--danger-soft); border-radius:var(--control-radius); margin-bottom:18px }
 .fetch-error button, .reset { color:var(--accent); font-size:.875rem; flex:none; font-weight:550 }
 .tabs { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:16px; margin-bottom:22px }
@@ -188,10 +188,10 @@ function clearFilter() {
 .priority-2 { background:var(--warning-soft); color:var(--warning) }
 .description, .metadata { display:grid; gap:4px; min-width:0 }
 .description strong { font-weight:600; overflow-wrap:anywhere }
-.description small, .metadata, .task svg { color:var(--muted); font-size:.8125rem; overflow-wrap:anywhere }
+.description small, .metadata, .task .app-icon { color:var(--muted); font-size:.8125rem; overflow-wrap:anywhere }
 .metadata { text-align:right; white-space:nowrap }
 .queue-empty { display:grid; justify-items:center; align-content:center; gap:12px; min-height:144px; padding:24px 16px }
-.queue-empty > svg { font-size:2rem }
+.queue-empty > .app-icon { font-size:2rem }
 .done { width:34px; height:34px; border:2px solid var(--green); color:var(--success); border-radius:50%; font-size:1.5rem }
 .setup { gap:20px; padding:26px 22px }
 .layers { width:64px; height:64px; border-radius:19px; color:var(--accent); font-size:2.25rem; background:var(--selection) }
@@ -203,7 +203,7 @@ function clearFilter() {
 .assistant-mark { width:54px; height:54px; border-radius:18px; background:linear-gradient(135deg,#387dff 5%,#6c5bed 55%,#c357d4); color:white; box-shadow:0 4px 12px #7351de24; font-size:2rem }
 .helper strong { font-weight:650; font-size:1.0625rem }
 .helper span span { margin-top:4px; display:block; color:var(--muted); font-size:.875rem; text-wrap:pretty }
-.helper > svg { margin-left:auto; flex:none; color:var(--muted) }
+.helper > .app-icon { margin-left:auto; flex:none; color:var(--muted) }
 @media (max-width:1120px) {
   .tabs { gap:12px }
   .tabs button { padding:14px 16px }
@@ -236,13 +236,13 @@ function clearFilter() {
   .task { grid-template-columns:1fr auto; gap:6px }
   .description { grid-column:1/-1; grid-row:2 }
   .metadata { display:flex; gap:8px; white-space:normal }
-  .task svg { display:none }
+  .task .app-icon { display:none }
   .setup { padding:18px 16px 10px; align-items:flex-start; gap:14px }
   .setup p { margin-bottom:0 }
   .layers { width:44px; height:44px; font-size:1.5rem; border-radius:13px }
 }
 @media (max-width:390px) {
-  .start svg { display:none }
+  .start .app-icon { display:none }
   .duty .page-head h1 { font-size:1.625rem }
 }
 @media (max-width:359px) {

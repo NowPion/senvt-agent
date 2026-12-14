@@ -60,7 +60,7 @@
 }
 .el-button--danger:not(.is-text,.is-plain,.is-link) { --el-button-bg-color:#c12924; --el-button-border-color:#c12924; --el-button-hover-bg-color:#b1221c; --el-button-hover-border-color:#b1221c }
 .el-button > span { gap:5px }
-.el-button > span > svg { flex:none; font-size:1.125rem }
+.el-button > span > .app-icon { flex:none; font-size:1.125rem }
 .el-button--small { min-height:32px; padding-inline:12px }
 .el-button.is-link { min-height:24px; padding:0 }
 .flex > .el-button + .el-button, .el-dialog__footer > .el-button + .el-button { margin-left:0 }

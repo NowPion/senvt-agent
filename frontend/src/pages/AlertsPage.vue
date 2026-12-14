@@ -200,7 +200,7 @@ function silence(item: AlertItem, event: Event) {
 .actions select { background:var(--soft); color:var(--accent); padding-inline:10px; box-shadow:none }
 .body { display:grid; gap:5px; min-width:0 }
 .title { font-size:1rem; font-weight:620; width:fit-content }
-.title svg { display:inline; vertical-align:-2px; margin-left:4px; color:var(--muted) }
+.title .app-icon { display:inline-block; vertical-align:-2px; margin-left:4px; color:var(--muted) }
 .title:hover { color:var(--accent) }
 .meta,.hint,details { font-size:.8125rem }
 .hint { margin:14px 4px }
