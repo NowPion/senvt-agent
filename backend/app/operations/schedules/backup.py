@@ -95,53 +95,59 @@ def _command(url: URL, name: str) -> tuple[list[str], dict[str, str], str | None
             'postgres:16-alpine', 'pg_dump', *args], env, docker
 
 
-async def _stop(process: asyncio.subprocess.Process, docker: str | None, name: str) -> None:
+async def _stop(process: asyncio.subprocess.Process) -> None:
+    # Cleanup must not replace the timeout, cancellation or I/O error that brought us here.
     if process.returncode is None:
         try:
             process.kill()
         except ProcessLookupError:
             pass
-    await process.wait()
-    if docker:
-        try:
-            cleanup = await asyncio.create_subprocess_exec(
-                docker, 'rm', '--force', name, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            )
-            try:
-                await asyncio.wait_for(cleanup.wait(), timeout=5)
-            except TimeoutError:
-                await _stop(cleanup, None, name)
-        except OSError:
-            logger.warning('无法清理中断的 Docker 备份，请检查 Docker 运行状态')
+        except Exception as exc:
+            logger.warning('终止备份子进程失败 error=%s', type(exc).__name__)
+    try:
+        await asyncio.wait_for(process.wait(), timeout=5)
+    except Exception as exc:
+        logger.warning('回收备份子进程失败 error=%s', type(exc).__name__)
+
+
+async def _remove_container(name: str) -> bool:
+    try:
+        code = await _docker(['rm', '--force', name], timeout=15)
+    except Exception as exc:
+        logger.warning('临时备份容器清理失败 name=%s error=%s', name, type(exc).__name__)
+        return False
+    if code:
+        logger.warning('临时备份容器清理失败 name=%s exit=%s', name, code)
+        return False
+    return True
 
 
 async def _docker(command: list[str], *, input_file: Path | None = None, timeout: int = 120) -> int:
     docker = shutil.which('docker')
     if not docker:
         raise BackupError('需要 Docker 才能完成 PostgreSQL 归档校验和隔离还原演练')
-    process = await asyncio.create_subprocess_exec(
-        docker, *command, stdin=asyncio.subprocess.PIPE if input_file else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        env={k: v for k, v in os.environ.items() if k in {'HOME', 'PATH', 'LANG', 'LC_ALL'} or k.startswith('DOCKER_')},
-    )
+    process = None
     try:
-        if input_file:
-            try:
-                with input_file.open('rb') as archive:
-                    while block := await asyncio.to_thread(archive.read, 1024 * 1024):
-                        process.stdin.write(block)
-                        await process.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
-                process.stdin.close()
-        await asyncio.wait_for(process.wait(), timeout=timeout)
-        return process.returncode or 0
-    except (asyncio.CancelledError, TimeoutError):
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
+        async with asyncio.timeout(timeout):
+            process = await asyncio.create_subprocess_exec(
+                docker, *command, stdin=asyncio.subprocess.PIPE if input_file else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                env={k: v for k, v in os.environ.items() if k in {'HOME', 'PATH', 'LANG', 'LC_ALL'} or k.startswith('DOCKER_')},
+            )
+            if input_file:
+                try:
+                    with input_file.open('rb') as archive:
+                        while block := await asyncio.to_thread(archive.read, 1024 * 1024):
+                            process.stdin.write(block)
+                            await process.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    process.stdin.close()
+            return await process.wait()
+    except (Exception, asyncio.CancelledError):
+        if process is not None:
+            await _stop(process)
         raise
 
 
@@ -153,13 +159,18 @@ async def _verify_archive(path: Path) -> tuple[bool, str]:
         try:
             listed = await asyncio.wait_for(process.wait(), timeout=60)
         except (TimeoutError, asyncio.CancelledError) as exc:
-            await _stop(process, None, '')
+            await _stop(process)
             if isinstance(exc, asyncio.CancelledError):
                 raise
             return False, '归档目录校验超时'
     else:
-        listed = await _docker(['run', '--rm', '--network', 'none', '--log-driver=none', '-i',
-            'postgres:16-alpine', 'pg_restore', '--list'], input_file=path, timeout=60)
+        name = f'senvt-list-{uuid4().hex}'
+        try:
+            listed = await _docker(['run', '--rm', '--name', name, '--network', 'none', '--log-driver=none', '-i',
+                'postgres:16-alpine', 'pg_restore', '--list'], input_file=path, timeout=60)
+        except (Exception, asyncio.CancelledError):
+            await _remove_container(name)
+            raise
     if listed:
         return False, '归档目录校验失败，文件可能损坏或版本不兼容'
     docker = shutil.which('docker')
@@ -191,9 +202,13 @@ async def _verify_archive(path: Path) -> tuple[bool, str]:
               "END LOOP; IF tables = 0 THEN RAISE EXCEPTION 'no readable tables'; END IF; END $$;"
         checked = await _docker(['exec', name, 'psql', '-U', 'postgres', '-d', 'postgres',
             '-v', 'ON_ERROR_STOP=1', '-c', sql], timeout=120)
-        return (checked == 0, '隔离还原及表数据读取核验通过' if checked == 0 else '隔离还原后的关键表读取核验失败')
+        if checked:
+            return False, '隔离还原后的关键表读取核验失败'
     finally:
-        await _docker(['rm', '--force', name], timeout=15)
+        cleaned = await _remove_container(name)
+    if not cleaned:
+        return False, '还原核验已通过，但临时容器清理失败，请检查 Docker 运行状态'
+    return True, '隔离还原及表数据读取核验通过'
 
 
 def _copy_replica(source: Path, directory: str | None) -> bool | None:
@@ -260,8 +275,10 @@ async def _dump_database(url: URL, schedule_id: UUID, retention: int,
             )
             try:
                 result = await asyncio.wait_for(process.wait(), timeout=600)
-            except (asyncio.CancelledError, TimeoutError):
-                await _stop(process, docker, name)
+            except (Exception, asyncio.CancelledError):
+                await _stop(process)
+                if docker:
+                    await _remove_container(name)
                 raise
             stream.seek(0)
             if result or stream.read(5) != b'PGDMP':
