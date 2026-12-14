@@ -31,7 +31,6 @@ class TraceEventBroker:
         if self.redis_client is not None:
             pubsub = self.redis_client.pubsub()
             ch = self._channel(incident_id)
-            await pubsub.subscribe(ch)
 
             async def _next_redis(timeout: float = 15.0) -> dict[str, Any] | None:
                 msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=timeout)
@@ -43,9 +42,12 @@ class TraceEventBroker:
                 return json.loads(raw)
 
             try:
-                yield _next_redis
+                await pubsub.subscribe(ch)
+                try:
+                    yield _next_redis
+                finally:
+                    await pubsub.unsubscribe(ch)
             finally:
-                await pubsub.unsubscribe(ch)
                 await pubsub.aclose()
             return
 

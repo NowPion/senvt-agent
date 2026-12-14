@@ -196,6 +196,32 @@ async def test_api_approve_returns_409_on_version_drift_and_marks_incident_escal
         assert not_found.status_code == 404
 
 
+@pytest.mark.parametrize('failure', ['subscribe', 'unsubscribe', 'cancel', 'none'])
+async def test_trace_broker_closes_pubsub_on_every_exit(failure):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    from uuid import uuid4
+    from app.runtime.events import TraceEventBroker
+
+    sub = AsyncMock()
+    broker = TraceEventBroker(Mock(pubsub=Mock(return_value=sub)))
+    if failure in ('subscribe', 'unsubscribe'):
+        getattr(sub, failure).side_effect = ConnectionError(failure)
+
+    async def consume():
+        async with broker.stream(uuid4()):
+            if failure == 'cancel':
+                raise asyncio.CancelledError
+
+    if failure == 'none':
+        await consume()
+    else:
+        with pytest.raises(asyncio.CancelledError if failure == 'cancel' else ConnectionError):
+            await consume()
+    assert sub.unsubscribe.await_count == int(failure != 'subscribe')
+    sub.aclose.assert_awaited_once_with()
+
+
 @pytest.mark.asyncio
 async def test_streaming_deploy_endpoint_and_redis_trace_broker_and_prober_immediate_tick(
     session_factory,
@@ -298,11 +324,10 @@ async def test_background_prober_runs_immediate_pass_on_startup_and_tracks_tasks
 ):
     import asyncio
 
-    probe_ticks = 0
+    first_probe = asyncio.Event()
 
     async def failing_probe(_url: str) -> tuple[bool, str]:
-        nonlocal probe_ticks
-        probe_ticks += 1
+        first_probe.set()
         return False, 'HTTP 503'
 
     test_app = create_app(
@@ -320,5 +345,5 @@ async def test_background_prober_runs_immediate_pass_on_startup_and_tracks_tasks
         release_startup_grace=0, release_check_interval=0,
     )
     async with test_app.router.lifespan_context(test_app):
-        await asyncio.sleep(0.05)
-        assert probe_ticks >= 1, 'Prober waited 60s instead of running immediate initial check!'
+        # Wait for the first observation, not a fixed database latency. The interval is 60s.
+        await asyncio.wait_for(first_probe.wait(), timeout=3)
