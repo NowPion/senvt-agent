@@ -174,6 +174,11 @@ class K8sManifestDeployer:
         if applied_generation is None or not applied_uid:
             raise RuntimeError(f'Kubernetes {kind}/{name} rollout cannot be confirmed: apply missing generation or UID')
 
+        # Compare server-defaulted templates. A scale change also bumps generation,
+        # but it must not let another rollout of the same UID confirm this release.
+        applied_template = getattr(getattr(applied, 'spec', None), 'template', None)
+        if applied_template is None:
+            raise RuntimeError(f'Kubernetes {kind}/{name} rollout cannot be confirmed: apply missing Pod template')
         declared = doc.get('spec', {}).get('replicas')
         deadline = asyncio.get_running_loop().time() + _ROLLOUT_TIMEOUT
         read = getattr(api, 'read_namespaced_' + method)
@@ -189,7 +194,14 @@ class K8sManifestDeployer:
             if generation is None or status is None:
                 raise RuntimeError(f'Kubernetes {kind}/{name} rollout cannot be confirmed: status is unavailable')
 
-            for condition in getattr(status, 'conditions', None) or ():
+            spec = getattr(obj, 'spec', None)
+            if generation >= applied_generation and getattr(spec, 'template', None) != applied_template:
+                raise RuntimeError(f'Kubernetes {kind}/{name} rollout cannot be confirmed: Pod template changed or missing')
+            observed = getattr(status, 'observed_generation', None)
+            current = generation >= applied_generation and observed == generation
+            # Until the controller catches up, conditions describe the preceding generation.
+            conditions = (getattr(status, 'conditions', None) or ()) if current else ()
+            for condition in conditions:
                 condition_type = getattr(condition, 'type', None)
                 condition_status = str(getattr(condition, 'status', ''))
                 reason = getattr(condition, 'reason', None) or 'failed condition'
@@ -199,11 +211,8 @@ class K8sManifestDeployer:
 
             # An autoscaler may change the live target between polls. Missing status
             # counters mean zero only when the controller also requests zero.
-            live = getattr(getattr(obj, 'spec', None), 'replicas', None)
+            live = getattr(spec, 'replicas', None)
             desired = live if declared is None else declared
-            if desired is None:
-                desired = 1
-            observed = getattr(status, 'observed_generation', None)
             replicas = getattr(status, 'replicas', None)
             updated = getattr(status, 'updated_replicas', None)
             ready = getattr(status, 'ready_replicas', None)
@@ -212,10 +221,10 @@ class K8sManifestDeployer:
                 updated = updated or 0
                 ready = ready or 0
             unavailable = getattr(status, 'unavailable_replicas', 0) or 0
-            available = next((condition for condition in getattr(status, 'conditions', None) or ()
+            available = next((condition for condition in conditions
                               if getattr(condition, 'type', None) == 'Available'), None)
             available_ok = available is None or str(getattr(available, 'status', '')) == 'True'
-            if (generation >= applied_generation and observed == generation and (live is None or live == desired)
+            if (current and live is not None and live == desired
                     and replicas == desired and updated == desired and ready == desired
                     and unavailable == 0 and available_ok):
                 return

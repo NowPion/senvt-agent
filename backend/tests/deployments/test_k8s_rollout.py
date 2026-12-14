@@ -17,7 +17,9 @@ def workload(kind, *, generation=3, observed=3, replicas=2, updated=2, ready=2, 
     status_cls = client.V1DeploymentStatus if kind == 'Deployment' else client.V1StatefulSetStatus
     return SimpleNamespace(
         metadata=client.V1ObjectMeta(generation=generation, uid='orders-uid'),
-        spec=SimpleNamespace(replicas=2),
+        spec=SimpleNamespace(replicas=2, template=client.V1PodTemplateSpec(spec=client.V1PodSpec(
+            containers=[client.V1Container(name='api', image='orders:v3')],
+        ))),
         status=status_cls(observed_generation=observed, replicas=replicas, updated_replicas=updated,
                           ready_replicas=ready, **fields),
     )
@@ -104,6 +106,42 @@ async def test_rollout_uses_live_scale_and_accepts_omitted_zero_counts(monkeypat
     await deployers.K8sManifestDeployer(None)._wait_for_rollout(api, doc, 'workload', obj)
 
 
+@pytest.mark.parametrize('kind', ['Deployment', 'StatefulSet'])
+@pytest.mark.parametrize('change', ['scale', 'image', 'missing_template', 'missing_scale'])
+async def test_rollout_tracks_applied_template_across_generations(monkeypatch, kind, change):
+    monkeypatch.setattr(deployers, '_ROLLOUT_TIMEOUT', 0)
+    applied = workload(kind)
+    live = workload(kind, generation=4, observed=4, replicas=3, ready=3, updated=3)
+    live.spec.replicas = 3
+    if change == 'image':
+        live.spec.template.spec.containers[0].image = 'orders:v4'
+    elif change == 'missing_template':
+        live.spec.template = None
+    elif change == 'missing_scale':
+        live.spec.replicas = None
+        live.status.replicas = live.status.ready_replicas = live.status.updated_replicas = 1
+    doc = {'kind': kind, 'metadata': {'name': 'api', 'namespace': 'orders'}, 'spec': {}}
+    api = SimpleNamespace(read_namespaced_workload=AsyncMock(return_value=live))
+    rollout = deployers.K8sManifestDeployer(None)._wait_for_rollout(api, doc, 'workload', applied)
+    if change == 'scale':
+        await rollout
+    else:
+        with pytest.raises(RuntimeError, match='rollout'):
+            await rollout
+
+
+@pytest.mark.parametrize('kind,reason', [('Progressing', 'ProgressDeadlineExceeded'), ('ReplicaFailure', 'FailedCreate')])
+async def test_rollout_waits_past_stale_failure_but_rejects_current_failure(apply_workload, monkeypatch, kind, reason):
+    monkeypatch.setattr(deployers, '_ROLLOUT_POLL_INTERVAL', 0)
+    condition = client.V1DeploymentCondition(type=kind, status='False' if kind == 'Progressing' else 'True', reason=reason)
+    stale = workload('Deployment', observed=2, conditions=[condition])
+    read = AsyncMock(side_effect=[stale, workload('Deployment')])
+    await apply_workload('Deployment', read)
+    assert read.await_count == 2
+    with pytest.raises(RuntimeError, match=reason):
+        await apply_workload('Deployment', AsyncMock(return_value=workload('Deployment', conditions=[condition])))
+
+
 @pytest.mark.parametrize('applied_uid,live_uid', [
     ('orders-uid', 'replacement-uid'), ('orders-uid', None), (None, 'orders-uid'), (None, None),
 ])
@@ -166,7 +204,10 @@ async def test_apply_waits_until_new_generation_is_ready(apply_workload, monkeyp
     assert ready, 'HTTP verification could start while old Pods still serve traffic'
 
 
-async def test_failed_rollout_cannot_publish_health_from_old_pods(db_session, asset_service, workload_release, monkeypatch):
+@pytest.mark.parametrize('changed_template', [False, True])
+async def test_failed_rollout_cannot_publish_health_from_old_pods(
+    db_session, asset_service, workload_release, monkeypatch, changed_template,
+):
     monkeypatch.setattr(deployers, '_ROLLOUT_TIMEOUT', 0, raising=False)
     cluster = await asset_service.create_k8s_cluster(db_session, K8sClusterCreate(
         name='orders', env=EnvironmentType.PROD, allowed_namespaces=['orders'],
@@ -178,7 +219,11 @@ async def test_failed_rollout_cannot_publish_health_from_old_pods(db_session, as
         name='API', slug='api', env=EnvironmentType.PROD, namespace='orders', cluster_id=cluster.id,
         target_type=DeployTargetType.K8S_MANIFEST, healthcheck_url='https://orders.example/health',
     ))
-    release = workload_release('Deployment', AsyncMock(return_value=workload('Deployment', observed=2)))
+    live = workload('Deployment', observed=2)
+    if changed_template:
+        live = workload('Deployment', generation=4, observed=4)
+        live.spec.template.spec.containers[0].image = 'orders:v4'
+    release = workload_release('Deployment', AsyncMock(return_value=live))
     with pytest.raises(DeploymentFailed, match='rollout'):
         await service.deploy_release(db_session, app.id, release, operator='ops')
     failed, = await service.list_releases(db_session, app.id)
