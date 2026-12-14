@@ -130,10 +130,15 @@ class IncidentIngestService:
         namespace = labels.get('namespace')
         workload = labels.get('deployment') or labels.get('pod') or labels.get('service')
         if workload:
-            apps = list(await session.scalars(select(Application)))
-            for candidate in apps:
-                if (not namespace or candidate.namespace == namespace) and workload.startswith(candidate.slug):
-                    return candidate.id, candidate.host_id, candidate.cluster_id, candidate.env
+            # A pod may match several hyphenated slugs. Only a full match wins a tie.
+            slugs = [workload[:i] for i, char in enumerate(workload[:64]) if char == '-' and i]
+            query = select(Application).where(Application.slug.in_([workload, *slugs]))
+            if namespace:
+                query = query.where(Application.namespace == namespace)
+            matches = list(await session.scalars(query.order_by((Application.slug == workload).desc()).limit(2)))
+            if len(matches) == 1 or (matches and matches[0].slug == workload):
+                app = matches[0]
+                return app.id, app.host_id, app.cluster_id, app.env
 
         return None, None, None, env
 

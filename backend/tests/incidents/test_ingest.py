@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+from app.deployments.models import Application, DeployTargetType
 from app.incidents.ingest import AlertmanagerWebhookPayload, IncidentIngestService
 from app.incidents.models import IncidentState
 from app.incidents.prober import HealthProberService
@@ -62,6 +63,37 @@ async def test_concurrent_deliveries_start_one_diagnosis_and_retain_all_alerts(s
         incident, = await service.list_incidents(session)
         assert incident.alert_count == 5
         assert len(incident.raw_alerts) == 5
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+async def test_workload_match_requires_unique_scoped_candidate(db_session, sample_prod_host, reverse):
+    svc = IncidentIngestService()
+    slugs = ['orders', 'orders-api', 'orders-api-edge']
+    apps = {}
+    for slug in reversed(slugs) if reverse else slugs:
+        apps[slug] = Application(name=slug, slug=slug, env=sample_prod_host.env,
+                                 target_type=DeployTargetType.DOCKER_COMPOSE, host_id=sample_prod_host.id,
+                                 namespace='edge' if slug.endswith('-edge') else 'default')
+        db_session.add(apps[slug])
+        await db_session.flush()
+
+    async def match(workload, namespace='default'):
+        target = await svc._match_target(db_session, {'namespace': namespace, 'pod': workload})
+        return target[0]
+
+    assert await match('orders-api') == apps['orders-api'].id
+    assert await match('orders-api-478bd') is None
+    assert await match('orders-worker') == apps['orders'].id
+    assert await match('orders2') is None
+    assert await match('orders-api-edge-54', 'edge') == apps['orders-api-edge'].id
+    assert await match('orders', 'edge') is None
+    payload = AlertmanagerWebhookPayload.model_validate({'alerts': [{
+        'fingerprint': 'ambiguous', 'labels': {'pod': 'orders-api-478bd', 'namespace': 'default'},
+    }]})
+    first, = await svc.ingest_alertmanager_payload(db_session, payload)
+    second, = await svc.ingest_alertmanager_payload(db_session, payload)
+    assert first.incident_id == second.incident_id and not second.should_trigger_diagnosis
+    assert (await svc.get_incident(db_session, first.incident_id)).app_id is None
 
 
 @pytest.mark.asyncio
