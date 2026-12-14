@@ -19,6 +19,8 @@ const prompts = [
   { icon: 'terminal', label: '查看主机监听端口与高占用进程' },
   { icon: 'apps', label: '分析容器运行状态，列出潜在风险和优化建议' },
 ] as const;
+const historyOpen = ref(true);
+const historyAction = computed(() => historyOpen.value ? '收起历史对话' : '展开历史对话');
 const scrollArea = ref<HTMLElement>();
 const now = ref(Date.now());
 watch(() => active.value?.messages.map((message) => message.proposed_ticket?.status), (_, __, cleanup) => {
@@ -65,32 +67,41 @@ function submit(event?: KeyboardEvent) {
 </script>
 
 <template>
-  <div class="grid items-start gap-4 lg:grid-cols-[minmax(15rem,26%)_minmax(0,1fr)]">
-    <aside class="panel min-w-0 overflow-hidden">
+  <div class="copilot-workspace grid grid-cols-1 items-start gap-4" :class="{ 'history-collapsed': !historyOpen }">
+    <aside class="history panel overflow-hidden">
       <div class="panel-head">
-        <h2>历史对话</h2>
-        <el-button data-testid="btn-new-copilot" @click="newChat"><AppIcon name="plus" />新对话</el-button>
-      </div>
-      <div v-if="listError" role="alert" class="space-y-2 p-4">
-        <p class="text-[var(--danger)]">{{ listError }}</p>
-        <el-button :loading="listing" @click="loadList">刷新列表</el-button>
-      </div>
-      <div v-if="sessions.length" class="max-h-44 overflow-y-auto lg:max-h-[68vh]">
-        <div v-for="session in sessions" :key="session.id" class="session" :class="{ selected: active?.id === session.id }">
-          <button class="min-w-0 flex-1 px-4 py-3 text-left" :aria-current="active?.id === session.id" :disabled="deleting === session.id" @click="select(session.id)">
-            <span class="block truncate font-medium" :title="session.title">{{ session.title }}</span>
-            <time class="muted mt-1 block text-xs">{{ localTime(session.updated_at) }}</time>
+        <h2>
+          <button type="button" class="history-toggle" :aria-label="historyAction" :title="historyAction"
+            aria-controls="copilot-history" :aria-expanded="historyOpen" @click="historyOpen = !historyOpen">
+            <AppIcon name="right" /><span class="action-label">历史对话</span>
           </button>
-          <el-popconfirm title="删除这段对话及其消息？" confirm-button-text="删除" cancel-button-text="保留" @confirm="remove(session.id)">
-            <template #reference>
-              <el-button text size="small" :aria-label="`删除对话 ${session.title}`" :loading="deleting === session.id" :disabled="!!deleting || busy">删除</el-button>
-            </template>
-          </el-popconfirm>
-        </div>
+        </h2>
+        <el-button data-testid="btn-new-copilot" aria-label="新对话" title="新对话" @click="newChat">
+          <AppIcon name="plus" /><span class="action-label">新对话</span>
+        </el-button>
       </div>
-      <p v-else-if="!listError" class="empty-state">{{ listing ? '正在加载对话…' : '暂无历史对话，发送消息后会保存在这里。' }}</p>
+      <div v-show="historyOpen" id="copilot-history" class="history-content">
+        <div v-if="listError" role="alert" class="space-y-2 p-4">
+          <p class="text-[var(--danger)]">{{ listError }}</p>
+          <el-button :loading="listing" @click="loadList">刷新列表</el-button>
+        </div>
+        <div v-if="sessions.length">
+          <div v-for="session in sessions" :key="session.id" class="session" :class="{ selected: active?.id === session.id }">
+            <button class="min-w-0 flex-1 px-4 py-3 text-left" :aria-current="active?.id === session.id" :disabled="deleting === session.id" @click="select(session.id)">
+              <span class="block truncate font-medium" :title="session.title">{{ session.title }}</span>
+              <time class="muted mt-1 block text-xs">{{ localTime(session.updated_at) }}</time>
+            </button>
+            <el-popconfirm title="删除这段对话及其消息？" confirm-button-text="删除" cancel-button-text="保留" @confirm="remove(session.id)">
+              <template #reference>
+                <el-button text size="small" :aria-label="`删除对话 ${session.title}`" :loading="deleting === session.id" :disabled="!!deleting || busy">删除</el-button>
+              </template>
+            </el-popconfirm>
+          </div>
+        </div>
+        <p v-else-if="!listError" class="empty-state">{{ listing ? '正在加载对话…' : '暂无历史对话，发送消息后会保存在这里。' }}</p>
+      </div>
     </aside>
-    <section class="panel min-w-0 overflow-hidden">
+    <section class="conversation panel">
       <div class="panel-head flex-wrap gap-2">
         <h2 class="min-w-0 [overflow-wrap:anywhere]">{{ active?.title || (loading || failedId ? '运维对话' : '新对话') }}</h2>
         <el-button v-if="active" :disabled="busy" @click="open(active.id)">刷新对话</el-button>
@@ -118,7 +129,7 @@ function submit(event?: KeyboardEvent) {
         <div v-else-if="!active?.messages.length && !failedId && !sending" class="suggestions">
           <AppIcon name="copilot" />
           <h3>选择巡检问题，编辑后发送</h3>
-          <div class="grid gap-3 sm:grid-cols-2">
+          <div class="grid w-full gap-3 sm:grid-cols-2">
             <button v-for="prompt in prompts" :key="prompt.label" class="prompt" @click="draft = prompt.label">
               <AppIcon :name="prompt.icon" />{{ prompt.label }}
             </button>
@@ -144,24 +155,55 @@ function submit(event?: KeyboardEvent) {
 </template>
 
 <style scoped>
+.history .panel-head { gap:8px; padding-inline:16px }
+.history-toggle { display:flex; align-items:center; gap:6px; min-height:var(--el-component-size); border-radius:var(--control-radius) }
+.history-toggle .app-icon, .history-toggle:hover { color:var(--accent) }
+.history-toggle[aria-expanded="true"] .app-icon { transform:rotate(90deg) }
+.history-collapsed .history .panel-head { border-bottom:none }
+.history-content { max-height:11rem; overflow-y:auto; overflow-wrap:anywhere }
 .session { display:flex; align-items:center; margin:6px; padding-right:4px; border-radius:var(--control-radius) }
 .session:hover { background:var(--soft) }
 .session.selected { background:var(--selection); color:var(--accent) }
 .session > button:first-child { border-radius:inherit }
 .session > button:first-child:focus-visible { outline-offset:-2px }
+.targets, .composer { overflow-wrap:anywhere }
 .targets label { display:grid; color:var(--muted); font-size:.8125rem; gap:6px; min-width:0 }
 .messages { min-height:16rem; max-height:max(54dvh, 300px); overflow-y:auto }
-.suggestions { display:grid; justify-items:center; max-width:650px; margin:0 auto; padding:16px 0; gap:14px }
+.messages:has(.suggestions) { max-height:none }
+.suggestions { display:grid; align-content:center; justify-items:center; min-height:100%; max-width:48rem; margin:0 auto; gap:14px }
 .suggestions > .app-icon { font-size:2.5rem; color:var(--accent) }
 .suggestions h3 { font-size:1.0625rem; font-weight:630; margin-bottom:6px; text-align:center }
-.prompt { display:flex; align-items:center; gap:12px; padding:16px; text-align:left; text-wrap:balance; background:var(--soft); border-radius:16px; font-size:.875rem; line-height:1.55; transition:background-color .16s }
+.prompt { display:flex; align-items:center; gap:12px; min-height:4.5rem; padding:16px; text-align:left; text-wrap:balance; background:var(--soft); border-radius:16px; font-size:.875rem; line-height:1.55; transition:background-color .16s }
 .prompt .app-icon { color:var(--accent); font-size:1.25rem; flex:none }
 .prompt:hover { background:var(--selection) }
 .messages :deep(.user-message) { margin-left:auto; max-width:86%; width:fit-content; color:white; background:var(--primary-fill); border-radius:20px 20px 5px 20px; padding:10px 16px; white-space:pre-wrap; overflow-wrap:anywhere }
+.composer { border-top:1px solid var(--line) }
 .composer :deep(.el-input__wrapper) { border-radius:24px; padding-inline:16px; min-height:44px }
 .composer .el-button { min-height:44px }
-@media (max-width:767px) {
-  .suggestions { padding:0 }
+@media (min-width:1024px) {
+  .copilot-workspace { grid-template-columns:clamp(15rem,26%,21rem) minmax(0,1fr) }
+  .copilot-workspace.history-collapsed { grid-template-columns:4rem minmax(0,1fr) }
+  .history-toggle[aria-expanded="true"] .app-icon { transform:rotate(180deg) }
+  .history-content { max-height:68dvh }
+  .history-collapsed .history .panel-head { flex-direction:column; padding:12px 8px }
+  .history-collapsed .action-label { display:none }
+  .history-collapsed .history-toggle, .history-collapsed .history .panel-head > .el-button { width:44px; padding:0; justify-content:center }
+  .history-collapsed .history-toggle:hover { background:var(--soft) }
+}
+@media (min-width:1024px) and (min-height:640px) {
+  /* Match the desktop shell's reserved space for the sticky heading and page padding. */
+  .copilot-workspace { --chat-height:calc(100dvh - var(--top-inset, 2rem) - 9rem) }
+  .history { display:flex; flex-direction:column; max-height:var(--chat-height) }
+  .history .panel-head { flex:none }
+  .history-content { min-height:0; max-height:none }
+  .conversation {
+    display:grid; height:var(--chat-height); overflow:auto;
+    grid-template-columns:minmax(0,1fr); grid-template-rows:auto auto minmax(8rem,1fr) auto;
+  }
+  .messages { min-height:0; max-height:none }
+}
+@media (max-width:767px), (max-height:740px) {
+  .suggestions { gap:10px }
   .suggestions > .app-icon { display:none }
   .suggestions h3 { margin:0; font-size:.9375rem }
   .prompt { padding:12px; min-height:48px }

@@ -27,13 +27,13 @@ const incident: IncidentDetailRead = {
   },
 };
 
-async function openPage(url: string) {
+async function openPage(url: string, attachTo?: HTMLElement) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/workbench', component: IncidentWorkbenchPage }],
   });
   await router.push(url);
-  const wrapper = mount(IncidentWorkbenchPage, { global: { plugins: [createPinia(), router, ElementPlus] } });
+  const wrapper = mount(IncidentWorkbenchPage, { attachTo, global: { plugins: [createPinia(), router, ElementPlus] } });
   await flushPromises();
   return { wrapper, router };
 }
@@ -113,6 +113,68 @@ describe('workbench selection and resumption', () => {
       await flushPromises();
       expect(submit).toHaveBeenCalledWith({ query: '排查 502', app_id: 'a2', host_id: null, cluster_id: 'c1' });
       expect(wrapper.text()).toContain('服务不可用');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('collapses and restores history without resetting the active chat, draft or reading position', async () => {
+    const load = vi.spyOn(api, 'getCopilotSession').mockResolvedValue({
+      ...session, messages: [{
+        id: 'm1', session_id: 's1', role: 'assistant', content: '磁盘可用空间充足', tool_runs: [],
+        proposed_ticket: null, duration_ms: 10, created_at: timestamp,
+      }],
+    });
+    const { wrapper, router } = await openPage('/workbench?mode=copilot&sessionId=s1', document.body);
+    try {
+      const toggle = wrapper.find('button[aria-label="收起历史对话"]');
+      expect(toggle.exists()).toBe(true);
+      const history = wrapper.get(`#${toggle.attributes('aria-controls')}`);
+      expect(toggle.attributes('aria-expanded')).toBe('true');
+      expect(history.isVisible()).toBe(true);
+      await wrapper.get(chatInput).setValue('再看一下日志');
+      wrapper.get<HTMLElement>('.messages').element.scrollTop = 72;
+
+      await toggle.trigger('click');
+      expect(history.isVisible()).toBe(false);
+      expect(toggle.attributes('aria-expanded')).toBe('false');
+      expect(wrapper.get('[data-testid="copilot-message"]').text()).toContain('磁盘可用空间充足');
+      expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe('再看一下日志');
+
+      await wrapper.get('button[aria-label="展开历史对话"]').trigger('click');
+      expect(toggle.attributes('aria-expanded')).toBe('true');
+      expect(history.isVisible()).toBe(true);
+      expect(history.get('[aria-current="true"]').text()).toContain(session.title);
+      expect(wrapper.get<HTMLElement>('.messages').element.scrollTop).toBe(72);
+      expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe('再看一下日志');
+      expect(router.currentRoute.value.query.sessionId).toBe('s1');
+      expect(load).toHaveBeenCalledOnce();
+    } finally { wrapper.unmount(); }
+  });
+
+  it('keeps new chat and editable suggestions available with history collapsed', async () => {
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
+    const create = vi.spyOn(api, 'createCopilotSession').mockResolvedValue(session);
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockRejectedValue(new Error('unexpected send'));
+    const { wrapper, router } = await openPage('/workbench?mode=copilot&sessionId=s1', document.body);
+    try {
+      const toggle = wrapper.find('button[aria-label="收起历史对话"]');
+      expect(toggle.exists()).toBe(true);
+      await toggle.trigger('click');
+      const newChat = wrapper.get('[data-testid="btn-new-copilot"]');
+      expect(newChat.isVisible()).toBe(true);
+      await newChat.trigger('click');
+      await flushPromises();
+      expect(router.currentRoute.value.query).toEqual({ mode: 'copilot', new: '1' });
+      expect(toggle.attributes('aria-expanded')).toBe('false');
+      const prompts = wrapper.findAll('.suggestions button');
+      expect(prompts).toHaveLength(4);
+      for (const prompt of prompts) {
+        await prompt.trigger('click');
+        expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe(prompt.text());
+      }
+      await wrapper.get(chatInput).setValue('先查看磁盘');
+      expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe('先查看磁盘');
+      expect(create).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
     } finally { wrapper.unmount(); }
   });
 
