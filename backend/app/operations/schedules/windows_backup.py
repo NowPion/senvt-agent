@@ -75,6 +75,9 @@ async def with_subprocesses[T](operation: Callable[[], Coroutine[Any, Any, T]]) 
     stop: Future[None] = Future()
 
     async def run() -> T:
+        # Claim startup atomically, even if the pool has already dequeued a cancelled job.
+        if not stop.set_running_or_notify_cancel():
+            raise asyncio.CancelledError
         task = asyncio.create_task(operation())
         cancelled = asyncio.wrap_future(stop)
         await asyncio.wait((task, cancelled), return_when=asyncio.FIRST_COMPLETED)
@@ -89,7 +92,9 @@ async def with_subprocesses[T](operation: Callable[[], Coroutine[Any, Any, T]]) 
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
-        if not stop.done():
+        if stop.cancel():
+            worker.cancel()  # No operation to clean up. Don't wait for a free pool thread.
+        else:
             stop.set_result(None)
         # Wait without propagating cleanup errors in place of the caller's cancellation.
         while not worker.done():
