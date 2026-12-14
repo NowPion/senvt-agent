@@ -37,7 +37,9 @@ class HostOpsService:
         self.deployments = deployment_service
         self.executor_factory = executor_factory
 
-    async def _run_batch(self, session: AsyncSession, host_id: UUID, commands: list[str]) -> list[tuple[int, str]]:
+    async def _run_batch(
+        self, session: AsyncSession, host_id: UUID, commands: list[str], *, stdout_only_for: str | None = None,
+    ) -> list[tuple[int, str]]:
         if self.executor_factory is not None:
             runner = self.executor_factory(host_id)
             return list(await asyncio.gather(*(runner(cmd) for cmd in commands)))
@@ -51,7 +53,9 @@ class HostOpsService:
         async with ssh_connection(host, creds) as conn:
             async def _one(cmd: str) -> tuple[int, str]:
                 res = await conn.run(cmd, timeout=15)
-                out = (res.stdout or '') + ('\n' + res.stderr if res.stderr else '')
+                out = res.stdout or ''
+                if cmd != stdout_only_for and res.stderr:
+                    out += '\n' + res.stderr
                 return (res.exit_status if res.exit_status is not None else 0), out
 
             return list(await asyncio.gather(*(_one(c) for c in commands)))
@@ -59,10 +63,11 @@ class HostOpsService:
     async def collect_vitals(self, session: AsyncSession, host: AssetHost) -> Vitals:
         if not host.host_key_fingerprint:
             raise ValueError('请先在基础设施完成主机连通探测')
-        commands = ['cat /proc/loadavg', 'getconf _NPROCESSORS_ONLN', 'cat /proc/meminfo', 'df -Pk /']
+        df_cmd = 'df -Pk /'
+        commands = ['cat /proc/loadavg', 'getconf _NPROCESSORS_ONLN', 'cat /proc/meminfo', df_cmd]
         if (host.capabilities or {}).get('has_docker'):
             commands.append("docker ps -a --format '{{.Names}}|{{.State}}|{{.Status}}'")
-        return parse_vitals(await self._run_batch(session, host.id, commands))
+        return parse_vitals(await self._run_batch(session, host.id, commands, stdout_only_for=df_cmd))
 
     async def get_live_snapshot(self, session: AsyncSession, host_id: UUID) -> HostLiveSnapshot:
         host = await required(session, AssetHost, host_id)
@@ -77,21 +82,23 @@ class HostOpsService:
 
         ps_fmt = '{{.ID}}||{{.Names}}||{{.Image}}||{{.State}}||{{.Status}}||{{.Ports}}||{{.Label "com.docker.compose.project"}}||{{.Label "com.docker.compose.project.working_dir"}}'
         stats_fmt = '{{.Name}}||{{.CPUPerc}}||{{.MemUsage}}||{{.MemPerc}}||{{.NetIO}}||{{.PIDs}}'
+        df_cmd = 'LC_ALL=C df -Ph /'
         commands = [
             'hostname',
             'uname -sr',
             'LC_ALL=C uptime',
             'LC_ALL=C free -m',
-            'LC_ALL=C df -Ph /',
+            df_cmd,
             'getconf _NPROCESSORS_ONLN',
             f"docker ps -a --format '{ps_fmt}'",
             f"docker stats --no-stream --format '{stats_fmt}'",
             'ss -tulnp',
             'ps aux --sort=-%mem',
         ]
-        results = await self._run_batch(session, host_id, commands)
+        results = await self._run_batch(session, host_id, commands, stdout_only_for=df_cmd)
         host_out = f"{results[0][1].strip()}\n{results[1][1].strip()}"
-        metrics = parse_live_metrics(host_out, results[2][1], results[3][1], results[4][1], results[5][1])
+        df_out = results[4][1] if results[4][0] == 0 else ''
+        metrics = parse_live_metrics(host_out, results[2][1], results[3][1], df_out, results[5][1])
 
         ps_out = results[6][1] if results[6][0] == 0 else ''
         stats_out = results[7][1] if results[7][0] == 0 else ''
