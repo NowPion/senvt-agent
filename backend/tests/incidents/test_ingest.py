@@ -1,7 +1,14 @@
 import asyncio
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 
+from app.api.webhooks import router as webhook_router
+from app.assets.models import EnvironmentType
+from app.assets.schemas import HostCreate, K8sClusterCreate
 from app.deployments.models import Application, DeployTargetType
 from app.incidents.ingest import AlertmanagerWebhookPayload, IncidentIngestService
 from app.incidents.models import IncidentState
@@ -94,6 +101,158 @@ async def test_workload_match_requires_unique_scoped_candidate(db_session, sampl
     second, = await svc.ingest_alertmanager_payload(db_session, payload)
     assert first.incident_id == second.incident_id and not second.should_trigger_diagnosis
     assert (await svc.get_incident(db_session, first.incident_id)).app_id is None
+
+
+@pytest.fixture
+async def stage_cluster(db_session, asset_service):
+    return await asset_service.create_k8s_cluster(db_session, K8sClusterCreate(
+        name='stage-west', env=EnvironmentType.STAGING, allowed_namespaces=['default', 'edge'],
+        diagnostic_kubeconfig='test-only',
+    ))
+
+
+def _k8s_app(slug, cluster, namespace='default'):
+    return Application(name=slug, slug=slug, target_type=DeployTargetType.K8S_MANIFEST,
+                       cluster_id=cluster.id, env=cluster.env, namespace=namespace)
+
+
+@pytest.mark.parametrize('pod, expected_app', [
+    ('db-0', None),  # Only the unrelated Compose deployment matches this name.
+    ('orders-api-478bd', None),
+    ('orders-api', 'orders-api'),
+])
+async def test_native_cluster_webhook_persists_target_and_diagnoses_once(
+    session_factory, db_session, stage_cluster, sample_prod_host, pod, expected_app,
+):
+    orders_api = _k8s_app('orders-api', stage_cluster)
+    db_session.add_all([
+        Application(name='db', slug='db-0', target_type=DeployTargetType.DOCKER_COMPOSE,
+                    host_id=sample_prod_host.id, env=EnvironmentType.PROD, namespace='default'),
+        _k8s_app('orders', stage_cluster), orders_api,
+    ])
+    await db_session.commit()
+    labels = {'alertname': 'PodDown', 'cluster': 'stage-west', 'namespace': 'default', 'pod': pod}
+    if pod != 'db-0':
+        labels['instance'] = f'{sample_prod_host.ip}:8080'
+
+    diagnoses = []
+    app = FastAPI()
+    app.include_router(webhook_router)
+    app.state.container = SimpleNamespace(
+        session_factory=session_factory, ingest_service=IncidentIngestService(), webhook_token=uuid4().hex,
+        diagnosis_runner=SimpleNamespace(run_diagnosis=diagnoses.append),
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+        for first in (True, False):
+            response = await client.post('/api/v1/webhooks/alertmanager', json={'alerts': [{'labels': labels}]},
+                                         headers={'X-Senvt-Webhook-Token': app.state.container.webhook_token})
+            assert response.status_code == 202
+            result, = response.json()['incidents']
+            assert result['created_new'] is first
+            assert result['triggered_diagnosis'] is first
+
+    incident, = await app.state.container.ingest_service.list_incidents(db_session)
+    assert diagnoses == [incident.id]
+    assert result['incident_id'] == str(incident.id)
+    assert incident.alert_count == 2
+    assert (incident.app_id, incident.host_id, incident.cluster_id, incident.env) == (
+        orders_api.id if expected_app else None, None, stage_cluster.id, EnvironmentType.STAGING,
+    )
+
+
+async def test_cluster_scopes_candidates_before_exact_or_prefix_matching(db_session, asset_service, stage_cluster):
+    east = await asset_service.create_k8s_cluster(db_session, K8sClusterCreate(
+        name='stage-east', env=EnvironmentType.STAGING, diagnostic_kubeconfig='test-only',
+    ))
+    local = _k8s_app('orders', stage_cluster)
+    wrong_type = _k8s_app('orders-legacy', stage_cluster)
+    wrong_type.target_type = DeployTargetType.DOCKER_COMPOSE
+    db_session.add_all([local, _k8s_app('orders-api', east), _k8s_app('orders-edge', stage_cluster, 'edge'),
+                        wrong_type, _k8s_app('other', east)])
+    await db_session.flush()
+    service = IncidentIngestService()
+    labels = {'cluster': 'stage-west', 'namespace': 'default'}
+    for workload in ('orders-api', 'orders-edge', 'orders-legacy', 'orders-api-478bd'):
+        assert await service._match_target(db_session, {**labels, 'pod': workload}) == (
+            local.id, None, stage_cluster.id, EnvironmentType.STAGING,
+        )
+    for extra in ({'service': 'other'}, {'deployment': 'orders', 'namespace': 'edge'}, {}):
+        assert await service._match_target(db_session, {**labels, **extra}) == (
+            None, None, stage_cluster.id, EnvironmentType.STAGING,
+        )
+
+
+@pytest.mark.parametrize('duplicate', [False, True])
+async def test_unverified_cluster_never_falls_back_to_global_assets(
+    db_session, asset_service, stage_cluster, sample_prod_host, duplicate,
+):
+    if duplicate:
+        await asset_service.create_k8s_cluster(db_session, K8sClusterCreate(
+            name='stage-west', env=EnvironmentType.DEV, diagnostic_kubeconfig='test-only',
+        ))
+    db_session.add(_k8s_app('orders', stage_cluster))
+    await db_session.flush()
+    labels = {'cluster': 'stage-west' if duplicate else 'missing', 'namespace': 'default',
+              'deployment': 'orders', 'env': 'staging'}
+    for extra in ({}, {'instance': f'{sample_prod_host.ip}:9100'}):
+        assert await IncidentIngestService()._match_target(db_session, {**labels, **extra}) == (
+            None, None, None, EnvironmentType.PROD,
+        )
+
+
+async def test_unlabelled_pod_retains_only_a_cluster_shared_by_all_candidates(
+    db_session, asset_service, stage_cluster, sample_prod_host,
+):
+    service = IncidentIngestService()
+    east = await asset_service.create_k8s_cluster(db_session, K8sClusterCreate(
+        name='stage-east', env=EnvironmentType.STAGING, diagnostic_kubeconfig='test-only',
+    ))
+    orders = _k8s_app('orders', stage_cluster)
+    db_session.add(orders)
+    await db_session.flush()
+    labels = {'pod': 'orders-api-east-478bd', 'namespace': 'default'}
+    assert await service._match_target(db_session, {**labels, 'instance': f'{sample_prod_host.ip}:9100'}) == (
+        orders.id, None, stage_cluster.id, EnvironmentType.STAGING,
+    )
+    db_session.add(_k8s_app('orders-api', stage_cluster))
+    await db_session.flush()
+    assert await service._match_target(db_session, labels) == (None, None, stage_cluster.id, EnvironmentType.STAGING)
+    db_session.add(_k8s_app('orders-api-east', east))
+    await db_session.flush()
+    assert await service._match_target(db_session, labels) == (None, None, None, EnvironmentType.PROD)
+
+
+async def test_explicit_ids_take_precedence_over_native_labels(db_session, stage_cluster, sample_prod_host):
+    service = IncidentIngestService()
+    app = _k8s_app('orders', stage_cluster)
+    db_session.add(app)
+    await db_session.flush()
+    labels = {'cluster': 'unknown', 'instance': sample_prod_host.ip, 'senvt_cluster_id': str(stage_cluster.id)}
+    assert await service._match_target(db_session, labels) == (None, None, stage_cluster.id, EnvironmentType.STAGING)
+    labels['senvt_host_id'] = str(sample_prod_host.id)
+    assert await service._match_target(db_session, labels) == (None, sample_prod_host.id, None, EnvironmentType.PROD)
+    labels['senvt_app_id'] = str(app.id)
+    assert await service._match_target(db_session, labels) == (app.id, None, stage_cluster.id, EnvironmentType.STAGING)
+
+
+@pytest.mark.parametrize('instance', ['[2001:db8::15]:9100', '2001:db8::15', '[2001:db8::15]'])
+async def test_native_ipv6_instance_preserves_the_entire_address(db_session, asset_service, instance):
+    host = await asset_service.create_host(db_session, HostCreate(
+        name='ipv6', ip='2001:db8::15', username='ops', auth_type='password', secret_material='test-only',
+        env=EnvironmentType.DEV,
+    ))
+    assert await IncidentIngestService()._match_target(db_session, {'instance': instance}) == (
+        None, host.id, None, EnvironmentType.DEV,
+    )
+
+
+async def test_native_instance_does_not_choose_between_hosts_sharing_an_ip(db_session, asset_service, sample_prod_host):
+    await asset_service.create_host(db_session, HostCreate(
+        name='other', ip=sample_prod_host.ip, username='ops', auth_type='password', secret_material='test-only',
+        env=EnvironmentType.STAGING,
+    ))
+    labels = {'instance': f'{sample_prod_host.ip}:9100'}
+    assert await IncidentIngestService()._match_target(db_session, labels) == (None, None, None, EnvironmentType.PROD)
 
 
 @pytest.mark.asyncio

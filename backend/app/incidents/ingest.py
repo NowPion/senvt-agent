@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 import json
+import re
 from typing import Any, Literal
 from uuid import UUID
 
@@ -12,7 +13,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.assets.models import AssetHost, AssetK8sCluster, EnvironmentType
 from app.db import Base, required
-from app.deployments.models import Application
+from app.deployments.models import Application, DeployTargetType
 from app.incidents.evidence import capture
 from app.incidents.models import AgentRunTrace, Incident, IncidentState
 from app.incidents.signals import clean_message, lock_signal, observed, resolve_signal
@@ -48,6 +49,14 @@ def _try_uuid(raw: str | None) -> UUID | None:
         return UUID(raw)
     except ValueError:
         return None
+
+
+def _instance_host(instance: str) -> str | None:
+    if instance.startswith('['):
+        endpoint = re.fullmatch(r'\[([^\]]+)\](?::[0-9]+)?', instance)
+        return endpoint[1] if endpoint else None
+    # Only a single colon separates a hostname or IPv4 address from its port.
+    return instance.partition(':')[0] if instance.count(':') == 1 else instance
 
 
 class AlertClock(Base):
@@ -102,7 +111,7 @@ class IncidentIngestService:
         app_id = _try_uuid(labels.get('senvt_app_id'))
         host_id = _try_uuid(labels.get('senvt_host_id'))
         cluster_id = _try_uuid(labels.get('senvt_cluster_id'))
-        env = EnvironmentType.PROD
+        unbound = (None, None, None, EnvironmentType.PROD)
 
         if app_id is not None:
             app_obj = await session.get(Application, app_id)
@@ -119,28 +128,50 @@ class IncidentIngestService:
             if cluster is not None:
                 return None, None, cluster.id, cluster.env
 
-        # Fallback matching for native Prometheus alerts without senvt_* labels
-        instance = labels.get('instance', '')
-        if instance:
-            ip = instance.split(':')[0]
-            host = (await session.scalars(select(AssetHost).where(AssetHost.ip == ip).limit(1))).one_or_none()
-            if host is not None:
-                return None, host.id, None, host.env
+        # A supplied cluster is a scope, even if we cannot identify it safely.
+        cluster = None
+        if cluster_name := labels.get('cluster'):
+            clusters = (await session.scalars(select(AssetK8sCluster).where(
+                AssetK8sCluster.name == cluster_name,
+            ).limit(2))).all()
+            if len(clusters) != 1:
+                return unbound
+            cluster = clusters[0]
 
         namespace = labels.get('namespace')
         workload = labels.get('deployment') or labels.get('pod') or labels.get('service')
         if workload:
-            # A pod may match several hyphenated slugs. Only a full match wins a tie.
+            # Slugs are unique and at most 63 characters. Check every possible prefix
+            # so agreement on a cluster cannot depend on the order of the first two rows.
             slugs = [workload[:i] for i, char in enumerate(workload[:64]) if char == '-' and i]
             query = select(Application).where(Application.slug.in_([workload, *slugs]))
             if namespace:
                 query = query.where(Application.namespace == namespace)
-            matches = list(await session.scalars(query.order_by((Application.slug == workload).desc()).limit(2)))
+            if cluster is not None:
+                query = query.where(Application.cluster_id == cluster.id,
+                                    Application.target_type == DeployTargetType.K8S_MANIFEST)
+            matches = (await session.scalars(query.order_by((Application.slug == workload).desc()))).all()
             if len(matches) == 1 or (matches and matches[0].slug == workload):
                 app = matches[0]
+                if cluster is not None:
+                    return app.id, None, cluster.id, cluster.env
                 return app.id, app.host_id, app.cluster_id, app.env
+            if matches and cluster is None:
+                shared_id = matches[0].cluster_id
+                if shared_id is None or not all(app.target_type == DeployTargetType.K8S_MANIFEST
+                                                and app.cluster_id == shared_id for app in matches):
+                    return unbound
+                cluster = await session.get(AssetK8sCluster, shared_id)
 
-        return None, None, None, env
+        if cluster is not None:
+            return None, None, cluster.id, cluster.env
+
+        # The scrape endpoint may be a collector rather than the workload itself.
+        if ip := _instance_host(labels.get('instance', '')):
+            hosts = (await session.scalars(select(AssetHost).where(AssetHost.ip == ip).limit(2))).all()
+            if len(hosts) == 1:
+                return None, hosts[0].id, None, hosts[0].env
+        return unbound
 
     async def ingest_alertmanager_payload(
         self,
