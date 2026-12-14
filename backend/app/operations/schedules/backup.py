@@ -222,20 +222,28 @@ def _copy_replica(source: Path, directory: str | None) -> bool | None:
     temporary = destination.with_suffix('.partial')
     if destination.exists() or destination.is_symlink():
         return False
+    owned = False
     try:
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with source.open('rb') as input_stream, os.fdopen(fd, 'wb') as output_stream:
+        with source.open('rb') as input_stream, open(
+            temporary, 'xb', opener=lambda path, flags: os.open(path, flags, 0o600),
+        ) as output_stream:
+            owned = True
             shutil.copyfileobj(input_stream, output_stream)
             output_stream.flush()
             os.fsync(output_stream.fileno())
         if _digest(source) != _digest(temporary):
-            temporary.unlink(missing_ok=True)
             return False
         temporary.replace(destination)
+        owned = False
         return _digest(source) == _digest(destination)
     except OSError:
-        temporary.unlink(missing_ok=True)
         return False
+    finally:
+        if owned:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning('清理异地副本临时文件失败 error=%s', type(exc).__name__)
 
 
 def _digest(path: Path) -> str:
