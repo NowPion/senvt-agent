@@ -27,7 +27,7 @@ async def test_rotation_counts_only_fully_verified_archives(tmp_path, monkeypatc
         passed = failure != 'restore' or path.read_bytes() != b'PGDMP-B'
         return passed, '校验结果'
 
-    def copy(source, directory):
+    def copy(source, directory, stop):
         return failure != 'replica' or source.read_bytes() != b'PGDMP-B'
 
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)

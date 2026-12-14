@@ -556,7 +556,6 @@ async def test_backup_history_tracks_published_archive_on_interruption(
     monkeypatch.setattr(backup.shutil, 'which', lambda _: 'pg_dump')
     caller = asyncio.get_running_loop()
     reached = asyncio.Event()
-    original_to_thread = asyncio.to_thread
 
     async def block():
         caller.call_soon_threadsafe(reached.set)
@@ -582,14 +581,14 @@ async def test_backup_history_tracks_published_archive_on_interruption(
             await block()
         return True, '隔离还原通过'
 
-    async def to_thread(fn, *args, **kwargs):
-        if fn is backup._copy_replica and phase == 'replica':
-            await block()
-        return await original_to_thread(fn, *args, **kwargs)
+    def copy(source, directory, stop):
+        caller.call_soon_threadsafe(reached.set)
+        assert stop.wait(3)
+        return False
 
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
     monkeypatch.setattr(backup, '_verify_archive', verify)
-    monkeypatch.setattr(backup.asyncio, 'to_thread', to_thread)
+    monkeypatch.setattr(backup, '_copy_replica', copy)
     task = (await client.post(BASE, json={
         'name': '跨阶段中断', 'kind': 'backup', 'enabled': False, 'rule': INTERVAL, 'retention': 2,
         'backup': {'replica_directory': str(tmp_path) if phase == 'replica' else None},

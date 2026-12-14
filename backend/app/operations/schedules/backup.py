@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 import logging
@@ -9,6 +9,8 @@ import re
 import shutil
 import stat
 import sys
+from threading import Event
+from typing import BinaryIO
 from uuid import UUID, uuid4
 
 from sqlalchemy.engine import URL
@@ -216,7 +218,34 @@ def _private_opener(path: str, flags: int) -> int:
     return os.open(path, flags, 0o600)
 
 
-def _copy_replica(source: Path, directory: str | None) -> bool | None:
+async def _replicate(source: Path, directory: str) -> bool | None:
+    # Cancelling to_thread alone leaves a running copy free to publish later.
+    stop = Event()
+    worker = asyncio.create_task(asyncio.to_thread(_copy_replica, source, directory, stop))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        stop.set()
+        try:
+            await asyncio.wait_for(worker, timeout=5)
+        except Exception as exc:
+            logger.warning('等待异地副本清理失败 error=%s', type(exc).__name__)
+        raise
+
+
+def _blocks(stream: BinaryIO, stop: Event | None) -> Iterator[bytes]:
+    while True:
+        if stop is not None and stop.is_set():
+            raise InterruptedError
+        block = stream.read(1024 * 1024)
+        if not block:
+            return
+        yield block
+
+
+def _copy_replica(source: Path, directory: str | None, stop: Event | None = None) -> bool | None:
+    if stop is not None and stop.is_set():
+        return False
     target = directory or os.getenv('SENVT_BACKUP_REPLICA_DIR')
     if not target:
         return None
@@ -233,14 +262,17 @@ def _copy_replica(source: Path, directory: str | None) -> bool | None:
             temporary, 'xb', opener=_private_opener,
         ) as output_stream:
             owned = True
-            shutil.copyfileobj(input_stream, output_stream)
+            for block in _blocks(input_stream, stop):
+                output_stream.write(block)
             output_stream.flush()
             os.fsync(output_stream.fileno())
-        if _digest(source) != _digest(temporary):
+        if _digest(source, stop) != _digest(temporary, stop):
+            return False
+        if stop is not None and stop.is_set():
             return False
         temporary.replace(destination)
         owned = False
-        return _digest(source) == _digest(destination)
+        return _digest(source, stop) == _digest(destination, stop)
     except OSError:
         return False
     finally:
@@ -251,10 +283,10 @@ def _copy_replica(source: Path, directory: str | None) -> bool | None:
                 logger.warning('清理异地副本临时文件失败 error=%s', type(exc).__name__)
 
 
-def _digest(path: Path) -> str:
+def _digest(path: Path, stop: Event | None = None) -> str:
     digest = sha256()
     with path.open('rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
+        for block in _blocks(stream, stop):
             digest.update(block)
     return digest.hexdigest()
 
@@ -354,7 +386,7 @@ async def _dump_database(url: URL, schedule_id: UUID, retention: int, replica_di
         if on_progress:
             on_progress(BackupResult(str(destination), True, True, False,
                                      '本地归档已生成，隔离还原通过，异地副本核验未完成'))
-        replica_verified = await asyncio.to_thread(_copy_replica, destination, replica_directory)
+        replica_verified = await _replicate(destination, replica_directory)
         if replica_verified is False:
             details = '隔离还原通过，但异地副本复制或 SHA-256 校验失败'
     if verified and replica_verified is not False:
