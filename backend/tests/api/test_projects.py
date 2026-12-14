@@ -54,7 +54,9 @@ async def test_project_sftp_is_explicit_version_checked_and_restorable(project, 
     listing = await client.post(path + '/files', json=target)
     assert [f['name'] for f in listing.json()['files']] == ['hidden.conf', 'web.conf']
     read = {**target, 'name': 'web.conf'}
+    original_bytes = (folder / 'web.conf').read_bytes()
     original = (await client.post(path + '/read', json=read)).json()
+    assert original['content'].encode('utf-8') == original_bytes
     change = {**read, 'content': 'worker_processes 4;', 'confirmed': True, 'expected': original['digest']}
     assert (await client.put(path + '/files', json={**change, 'confirmed': False})).status_code == 422
     result = await client.put(path + '/files', json=change)
@@ -64,7 +66,7 @@ async def test_project_sftp_is_explicit_version_checked_and_restorable(project, 
     current = (await client.post(path + '/read', json=read)).json()
     restore = {**read, 'restore_id': current['history'][0]['id'], 'expected': current['digest'], 'confirmed': True}
     assert (await client.put(path + '/files', json=restore)).status_code == 200
-    assert (folder / 'web.conf').read_text() == original['content']
+    assert (folder / 'web.conf').read_bytes() == original_bytes
     upload = {**change, 'name': 'new.toml', 'content': 'workers = 5', 'expected': None}
     assert (await client.put(path + '/files', json=upload)).status_code == 200
     assert (await client.put(path + '/files', json=upload)).status_code == 409
