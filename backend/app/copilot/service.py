@@ -379,10 +379,7 @@ class CopilotService:
                 messages.append(ai_msg)
                 raw_calls = getattr(ai_msg, 'tool_calls', None) or []
                 if not raw_calls:
-                    raw_content = getattr(ai_msg, 'content', '')
-                    if isinstance(raw_content, list):
-                        raw_content = ''.join(str(p.get('text', p) if isinstance(p, dict) else p) for p in raw_content)
-                    last_text = str(raw_content or '').strip()
+                    last_text = ai_msg.text.strip()
                     break
 
                 for call in raw_calls:
@@ -427,8 +424,7 @@ class CopilotService:
                     *messages,
                     HumanMessage(content='请基于以上工具采集到的真实结果，直接用简洁清晰的简体中文回复用户。'),
                 ])
-                raw_c = getattr(final_msg, 'content', '')
-                last_text = str(raw_c).strip() or '已完成工具采集，请展开上方工具输出查看详情。'
+                last_text = final_msg.text.strip() or '已完成工具采集，请展开上方工具输出查看详情。'
             reply_text = last_text
         else:
             # Offline / key-free fast fallback: run real docker_ps_inspect + host_overview_stats when bound to a host

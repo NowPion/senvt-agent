@@ -164,6 +164,9 @@ async def test_copilot_finishes_with_paired_results_at_tool_limit(
             requested = [call['id'] for m in messages if isinstance(m, AIMessage) for call in m.tool_calls]
             results = [m.tool_call_id for m in messages if isinstance(m, ToolMessage)]
             assert results == requested
+            if batch == 4:
+                return AIMessage(content=[{'type': 'reasoning', 'summary': '内部元数据'},
+                                          {'type': 'text', 'text': '已完成'}, '汇总'])
             return AIMessage(content='已完成汇总')
 
     async def fake_ssh(_cmd):
@@ -249,7 +252,10 @@ async def test_copilot_multi_turn_tool_calls_and_inline_custom_command_approval(
                         {'id': 'tc-2', 'name': 'host_http_probe', 'args': {'port': 80, 'path': '/'}},
                     ],
                 )
-            return AIMessage(content='容器 caddy 运行正常，本机 80 端口返回 HTTP 200 OK。')
+            return AIMessage(content=[
+                {'type': 'reasoning', 'summary': '内部元数据'},
+                {'type': 'text', 'text': '容器 caddy 运行正常，本机 80 端口返回 HTTP 200 OK。'},
+            ])
 
     llm_singleton = ScriptedCopilotLLM()
     copilot = CopilotService(
@@ -264,7 +270,7 @@ async def test_copilot_multi_turn_tool_calls_and_inline_custom_command_approval(
 
     sess = await copilot.create_session(db_session, host_id=sample_prod_host.id)
     turn1 = await copilot.send_message(db_session, sess.id, '检查容器和 80 端口是否正常')
-    assert 'HTTP 200 OK' in turn1.content
+    assert turn1.content == '容器 caddy 运行正常，本机 80 端口返回 HTTP 200 OK。'
     assert len(turn1.tool_runs) == 2
     assert any('HTTP/1.1 200 OK' in r.output for r in turn1.tool_runs)
 
