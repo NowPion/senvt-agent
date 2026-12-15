@@ -18,7 +18,7 @@ from app.operations.databases.access import DatabaseReader
 from app.operations.databases.models import DatabaseConnection
 
 
-DATABASE_GUIDE = ('查看业务记录需要先选择只读数据库。请在「数据库管理」登记 MySQL 或 PostgreSQL 连接，填写库名或为 MySQL 同步库名，'
+DATABASE_GUIDE = ('查看业务记录需要先选择只读数据库。请在「数据库管理」登记 MySQL 或 PostgreSQL 连接，填写默认库名或同步库名，'
                   '再在对话顶部选择要查询的库，说明要查的表和排序字段，例如“按创建时间查看订单表最新 10 条记录”。'
                   '容器日志无法确认表内数据。')
 
@@ -61,7 +61,7 @@ class DatabaseTurn:
         if profile is None:
             raise HTTPException(404, '数据库连接已删除，请刷新并重新选择')
         if database_name is not None or profile.available_databases is not None:
-            if profile.engine != 'mysql' or database_name not in (profile.available_databases or []):
+            if profile.engine not in ('mysql', 'postgresql') or database_name not in (profile.available_databases or []):
                 raise HTTPException(422, '所选库不在此连接的同步列表中，请同步库名并重新选择')
             # The chat commits its messages in this session. Never flush a turn's selection as the default.
             session.expunge(profile)

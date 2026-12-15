@@ -74,7 +74,11 @@ async def test_postgres_on_isolated_test_database(client, db_session):
                 username=url.username, password=url.password, tls=False)
     profile = (await client.post(BASE, json=body)).json()
     target = f"{BASE}/{profile['id']}"
-    assert (await client.post(f'{target}/sync-databases')).status_code == 422
+    synced = await client.post(f'{target}/sync-databases')
+    assert synced.status_code == 200
+    names = synced.json()['available_databases']
+    assert url.database in names and not {'template0', 'template1'}.intersection(names)
+    assert synced.json()['database'] == url.database
     test = await client.post(f'{target}/test')
     assert test.status_code == 200 and test.json()['latency_ms'] >= 0
     result = await client.post(f'{target}/status')

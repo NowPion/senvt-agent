@@ -1,4 +1,3 @@
-from hashlib import sha256
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -13,7 +12,7 @@ from app.operations.databases.models import DatabaseConnection
 from app.operations.schedules.models import Schedule, ScheduleBackup, ScheduleRun, ScheduleRunResult
 from app.operations.schedules.rules import next_time
 from app.operations.schedules.schemas import BackupRead, RunRead, ScheduleInput, SchedulePage, ScheduleRead, Switch
-from app.operations.schedules.service import ACTIVE, RUN_ORDER, new_run
+from app.operations.schedules.service import ACTIVE, RUN_ORDER, backup_identity, new_run
 
 
 class ScheduleRoute(APIRoute):
@@ -67,6 +66,8 @@ async def _configure(session: AsyncSession, task: Schedule, body: ScheduleInput)
         database = await session.get(DatabaseConnection, body.backup.database_id) if body.backup.database_id else None
         if body.backup.database_id and (database is None or database.engine != 'postgresql'):
             raise HTTPException(422, '请选择仍可用的 PostgreSQL 连接')
+        if database is not None and database.ssh:
+            raise HTTPException(422, '本机备份不支持 SSH 内网或容器连接，请选择直连 PostgreSQL')
         config = await session.scalar(select(ScheduleBackup).where(ScheduleBackup.schedule_id == task.id))
         if config is None:
             config = ScheduleBackup(schedule_id=task.id)
@@ -74,9 +75,7 @@ async def _configure(session: AsyncSession, task: Schedule, body: ScheduleInput)
         config.database_id = body.backup.database_id
         config.database_name = database.name if database else None
         config.database = database.database if database else None
-        config.target_identity = sha256('\0'.join(str(getattr(database, key)) for key in
-                                                 ('engine', 'host', 'port', 'username', 'database', 'tls'))
-                                        .encode()).hexdigest() if database else None
+        config.target_identity = backup_identity(database) if database else None
         config.replica_directory = body.backup.replica_directory
 
 

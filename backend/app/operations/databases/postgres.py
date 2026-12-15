@@ -1,30 +1,56 @@
-from contextlib import asynccontextmanager
-import ssl
+import asyncio
+from contextlib import asynccontextmanager, AsyncExitStack
 from time import monotonic
 
 import asyncpg
 
 from .models import CatalogItem, DatabaseConnection, Probe, Session, SlowQuery, Snapshot, label, sql_operation, version
+from .ssh import DatabaseSSHRoute
+from .tls import tls_target
+
+
+class _SocketLoop:
+    """Keep asyncpg's SSLRequest/start_tls and route even CancelRequest through SSH."""
+
+    def __init__(self, open_socket, host: str, port: int):
+        self._loop = asyncio.get_running_loop()
+        self._open_socket = open_socket
+        self._address = (host, port)
+
+    def __getattr__(self, name):
+        return getattr(self._loop, name)
+
+    async def create_connection(self, protocol_factory, host, port, **kwargs):
+        if (host, port) != self._address or 'sock' in kwargs:
+            raise ValueError('Unexpected PostgreSQL endpoint')
+        if kwargs.get('ssl'):
+            kwargs['server_hostname'] = host
+        return await self._loop.create_connection(protocol_factory, sock=await self._open_socket(), **kwargs)
 
 
 @asynccontextmanager
-async def connect(profile: DatabaseConnection, password: str):
-    context = ssl.create_default_context() if profile.tls else False
-    connection = await asyncpg.connect(
-        host=profile.host, port=profile.port, user=profile.username, password=password,
-        database=profile.database, ssl=context, timeout=4, command_timeout=4,
-        server_settings={'application_name': 'senvt-monitor', 'default_transaction_read_only': 'on',
-                         'search_path': 'pg_catalog', 'statement_timeout': '3000'},
-    )
-    try:
-        yield connection
-    finally:
-        await connection.close(timeout=1)
+async def connect(profile: DatabaseConnection, password: str, *, ssh: DatabaseSSHRoute | None = None):
+    host, context = await asyncio.to_thread(tls_target, profile, ssh)
+    async with AsyncExitStack() as stack:
+        loop = None
+        if ssh:
+            open_socket = await stack.enter_async_context(ssh.tunnel(profile))
+            loop = _SocketLoop(open_socket, host, profile.port)
+        connection = await asyncpg.connect(
+            host=host, port=profile.port, user=profile.username, password=password, loop=loop,
+            database=profile.database, ssl=context or False, timeout=4, command_timeout=4,
+            server_settings={'application_name': 'senvt-monitor', 'default_transaction_read_only': 'on',
+                             'search_path': 'pg_catalog', 'statement_timeout': '3000'},
+        )
+        try:
+            yield connection
+        finally:
+            await connection.close(timeout=1)
 
 
-async def inspect(profile: DatabaseConnection, password: str, *, full: bool) -> Probe:
+async def inspect(profile: DatabaseConnection, password: str, *, full: bool, ssh: DatabaseSSHRoute | None = None) -> Probe:
     start = monotonic()
-    async with connect(profile, password) as connection:
+    async with connect(profile, password, ssh=ssh) as connection:
         server = await connection.fetchval('SHOW server_version')
         latency = round((monotonic() - start) * 1000, 2)
         if not full:

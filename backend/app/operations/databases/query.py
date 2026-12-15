@@ -92,24 +92,35 @@ _MY_SYSTEM_DATABASES = {'mysql', 'information_schema', 'performance_schema', 'sy
 
 
 async def database_names(profile: DatabaseConnection, password: str, *, ssh: DatabaseSSHRoute | None = None) -> list[str]:
-    async with mysql.connect(profile, password, ssh=ssh) as cursor:
-        await cursor.execute('''
-            SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA
-            WHERE SCHEMA_NAME NOT IN ('sys','mysql','information_schema','performance_schema')
-            ORDER BY SCHEMA_NAME LIMIT 201
-        ''')
-        rows = await cursor.fetchall()
+    if profile.engine == 'postgresql':
+        async with postgres.connect(profile, password, ssh=ssh) as conn:
+            rows = await conn.fetch('''
+                SELECT datname AS name FROM pg_database
+                WHERE datallowconn AND NOT datistemplate AND has_database_privilege(oid, 'CONNECT')
+                ORDER BY datname LIMIT 201
+            ''')
+    elif profile.engine == 'mysql':
+        async with mysql.connect(profile, password, ssh=ssh) as cursor:
+            await cursor.execute('''
+                SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA
+                WHERE SCHEMA_NAME NOT IN ('sys','mysql','information_schema','performance_schema')
+                ORDER BY SCHEMA_NAME LIMIT 201
+            ''')
+            rows = await cursor.fetchall()
+    else:
+        raise HTTPException(422, '仅 MySQL 和 PostgreSQL 连接支持同步库名')
     if len(rows) > 200:
         raise HTTPException(422, '可见数据库超过 200 个，请缩小只读账号的授权范围后重试')
     names = _DATABASE_NAMES.validate_python([row['name'] for row in rows])
-    return sorted({name for name in names if name.lower() not in _MY_SYSTEM_DATABASES and scrub_sensitive_text(name) == name})
+    return sorted({name for name in names if scrub_sensitive_text(name) == name
+                   and (profile.engine != 'mysql' or name.lower() not in _MY_SYSTEM_DATABASES)})
 
 
 async def read(profile: DatabaseConnection, password: str, body: Search | Table, *, ssh: DatabaseSSHRoute | None = None) -> dict:
     if profile.engine not in ('postgresql', 'mysql') or not profile.database:
         raise HTTPException(422, '只读查询需要指定 MySQL 或 PostgreSQL 数据库名')
     if profile.engine == 'postgresql':
-        async with postgres.connect(profile, password) as conn, conn.transaction(readonly=True):
+        async with postgres.connect(profile, password, ssh=ssh) as conn, conn.transaction(readonly=True):
             return await _run(conn.fetch, body, pg=True)
     if isinstance(body, Table) and body.schema_name != profile.database:
         raise HTTPException(422, '只能查询当前选定的 MySQL 数据库')

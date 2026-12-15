@@ -54,7 +54,9 @@ def populate_info(report: Snapshot, info: dict):
                 break
 
 
-async def inspect(profile: DatabaseConnection, password: str, *, full: bool) -> Probe:
+async def inspect(profile: DatabaseConnection, password: str, *, full: bool, ssh=None) -> Probe:
+    if ssh or profile.ssh:
+        raise ValueError('Redis SSH route not available')
     client = Redis(host=profile.host, port=profile.port, username=profile.username or None, password=password or None,
                    db=int(profile.database), socket_connect_timeout=4, socket_timeout=3, max_connections=1,
                    ssl=profile.tls, ssl_check_hostname=profile.tls, ssl_cert_reqs='required',

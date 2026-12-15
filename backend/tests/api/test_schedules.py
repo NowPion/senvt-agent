@@ -201,6 +201,55 @@ async def test_backup_accepts_managed_postgres_id_and_fails_closed_after_profile
     assert password not in str(page)
 
 
+@pytest.mark.parametrize(('route', 'trigger'), [('container', 'timer'), ('address', 'manual')])
+async def test_backup_keeps_legacy_identity_but_never_dumps_an_ssh_route(
+    client, plane, db_session, sample_prod_host, monkeypatch, route, trigger,
+):
+    from hashlib import sha256
+    from sqlalchemy import select
+    from app.assets.models import AssetHost
+    from app.operations.databases.models import DatabaseSSH
+
+    host = await db_session.get(AssetHost, sample_prod_host.id)
+    host.host_key_fingerprint = 'verified'
+    await db_session.commit()
+    fields = dict(name='业务库', engine='postgresql', host='pg-server', port=5432,
+                  username='backup_user', database='orders', tls=True)
+    profile = (await client.post('/api/v1/databases', json=fields)).json()
+    body = dict(name='业务库备份', enabled=True, kind='backup', rule=INTERVAL, retention=2,
+                backup={'database_id': profile['id']})
+    created = await client.post(BASE, json=body)
+    assert created.status_code == 201
+    task_id = UUID(created.json()['id'])
+    config = await db_session.scalar(select(ScheduleBackup).where(ScheduleBackup.schedule_id == task_id))
+    legacy = sha256(b'\0'.join([b'postgresql', b'pg-server', b'5432', b'backup_user', b'orders', b'True'])).hexdigest()
+    assert config.target_identity == legacy
+    calls = []
+
+    async def dump(url, *_args, **_kwargs):
+        calls.append(url.database)
+        return backup.BackupResult('test.dump', True, True, None, 'ok')
+
+    monkeypatch.setattr('app.operations.schedules.service.dump_database', dump)
+    assert (await client.post(f'{BASE}/{task_id}/run')).status_code == 202
+    assert await run_once(plane.state.container, 'backup') and calls == ['orders']
+    # Simulate a route change without changing any of the six legacy fingerprint fields.
+    db_session.add(DatabaseSSH(profile_id=UUID(profile['id']), host_id=host.id, target=route))
+    await db_session.commit()
+    for result in [await client.post(BASE, json=body), await client.put(f'{BASE}/{task_id}', json=body)]:
+        assert result.status_code == 422 and 'SSH' in result.text
+    if trigger == 'manual':
+        assert (await client.post(f'{BASE}/{task_id}/run')).status_code == 202
+    else:
+        scheduled = await db_session.get(Schedule, task_id)
+        scheduled.next_run_at = utcnow() - timedelta(seconds=1)
+        await db_session.commit()
+    assert await run_once(plane.state.container, 'backup')
+    run = (await client.get(BASE)).json()['runs'][0]
+    assert run['trigger'] == trigger and run['status'] == 'failed' and 'SSH' in run['message']
+    assert calls == ['orders']
+
+
 async def test_timer_run_is_claimed_once_and_uses_edited_targets(client, plane, db_session, sample_prod_host):
     body = {**inspection(sample_prod_host), 'enabled': True}
     task = (await client.post(BASE, json=body)).json()

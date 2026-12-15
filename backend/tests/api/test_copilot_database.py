@@ -141,6 +141,29 @@ async def test_only_bounded_queries_on_selected_profile_can_return_rows(chat, or
     assert 'private-marker' not in str([m.content for m in model.requests[-1] if isinstance(m, ToolMessage)])
 
 
+async def test_postgres_synced_catalog_scopes_real_queries_and_history(chat, orders):
+    client, model, path, _ = chat
+    profile, table = orders
+    url = make_url(Settings().test_database_url.get_secret_value())
+    endpoint = f'/api/v1/databases/{profile}'
+    msg = {'content': '查业务表', 'database_id': profile, 'database_name': url.database}
+    assert (await client.post(path + '/messages', json=msg)).status_code == 422
+    synced = await client.post(endpoint + '/sync-databases')
+    assert synced.status_code == 200 and url.database in synced.json()['available_databases']
+    for invalid in [None, '', 'template0', 'template1']:
+        assert (await client.post(path + '/messages', json={**msg, 'database_name': invalid})).status_code == 422
+    assert not model.requests
+    model.calls = [('database_query_rows', {**table, 'columns': ['id'], 'order': 'id'})]
+    result = await client.post(path + '/messages', json=msg)
+    assert result.status_code == 200 and result.json()['query_results'][0]['rows']
+    if 'postgres' in synced.json()['available_databases']:
+        model.calls = [('database_list_tables', {'search': 'orders'})]
+        other = await client.post(path + '/messages', json={**msg, 'database_name': 'postgres', 'content': '列出表'})
+        assert other.status_code == 200 and other.json()['tool_runs'][0]['succeeded']
+        assert '查业务表' not in str(model.requests[-1]) and table['schema_name'] not in str(model.requests[-1])
+    assert (await client.get('/api/v1/databases')).json()[0]['database'] == url.database
+
+
 @pytest.mark.parametrize('default', ['', 'shop'])
 async def test_synced_mysql_names_scope_queries_and_history_without_mutating_default(chat, monkeypatch, default):
     client, model, path, _ = chat

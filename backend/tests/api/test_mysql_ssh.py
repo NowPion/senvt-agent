@@ -109,7 +109,9 @@ async def test_target_must_be_an_explicit_verified_mysql_route(console, sample_p
                 {'target': 'container'}, dict(route, target='container', network='not a name')]:
         resp = await client.post(BASE, json={**DIRECT, 'ssh': bad})
         assert resp.status_code == 422 and 'private-marker' not in resp.text
-    for fields in [{'engine': 'redis', 'database': '0'}, {'engine': 'postgresql'}, {'host': '169.254.169.254'},
+    pg = await client.post(BASE, json={**DIRECT, 'engine': 'postgresql', 'ssh': route})
+    assert pg.status_code == 409 and 'SSH' in pg.text
+    for fields in [{'engine': 'redis', 'database': '0'}, {'host': '169.254.169.254'},
                    {'host': '0.0.0.0'}, {'host': '224.0.0.1'}, {'host': '::'}, {'host': '255.255.255.255'}]:
         resp = await client.post(BASE, json={**DIRECT, **fields, 'ssh': route})
         assert resp.status_code == 422
@@ -279,6 +281,78 @@ async def test_registered_route_shared_by_probes_queries_and_copilot(console, ta
     assert remote.targets == [('172.18.0.5', 3306)] * 5 + [('172.18.0.9', 3306)]
     assert len(remote.commands) == remote.closed == 6
     assert driver.count('START TRANSACTION READ ONLY') == 4
+
+
+@pytest.mark.parametrize('mode', ['address', 'container'])
+async def test_postgres_ssh_probes_catalog_queries_and_cancellation(console, target, remote, monkeypatch, mode, db_session):
+    from sqlalchemy.engine import make_url
+    from app.config import Settings
+    from app.operations.databases import postgres
+    from app.operations.databases.ssh import DatabaseSSHRoute
+
+    client, container = console
+    url = make_url(Settings().test_database_url.get_secret_value())
+    assert url.database.endswith('_test')
+    destination = '172.18.0.5' if mode == 'container' else 'pg.internal.invalid'
+
+    async def forward(host, port):
+        remote.targets.append((host, port))
+        assert (host, port) == (destination, 5432)
+        return await asyncio.open_connection(url.host, url.port or 5432)
+
+    monkeypatch.setattr(remote, 'open_connection', forward)
+    body = dict(target, engine='postgresql', ssh=dict(target['ssh'], target=mode),
+                host=target['host'] if mode == 'container' else destination, port=5432, tls=False,
+                database=url.database, username=url.username, password=url.password)
+    saved = await client.post(BASE, json=body)
+    assert saved.status_code == 201
+    profile_id = saved.json()['id']
+    for action, payload in [('test', None), ('status', None), ('sync-databases', None), ('tables', {'search': 'database_connections'})]:
+        result = await client.post(f'{BASE}/{profile_id}/{action}', json=payload)
+        assert result.status_code == 200
+        if action == 'sync-databases':
+            assert url.database in result.json()['available_databases']
+    assert result.json()['tables'] and remote.closed == len(remote.targets) == 4
+    profile = await db_session.get(DatabaseConnection, UUID(profile_id))
+    ssh = await DatabaseSSHRoute.load(db_session, profile, container.asset_service)
+    async with postgres.connect(profile, url.password, ssh=ssh) as conn:
+        assert await conn.fetchval('SHOW transaction_read_only') == 'on'
+        with pytest.raises(TimeoutError):
+            await conn.fetchval('SELECT pg_sleep(2)', timeout=0.15)
+        assert await conn.fetchval('SELECT 1', timeout=1.5) == 1
+    assert remote.closed == 5 and remote.targets == [(destination, 5432)] * 6
+    assert len(remote.commands) == (5 if mode == 'container' else 0)
+
+
+async def test_postgres_sslrequest_uses_bound_name_on_the_tunnel(console, target, remote, monkeypatch, pin_dir):
+    client, _ = console
+    saved = await client.post(BASE, json=dict(target, engine='postgresql', port=5432))
+    assert saved.status_code == 201
+    profile_id = saved.json()['id']
+    directory = pin_dir.parent / 'database-tls'
+    directory.mkdir()
+    pin = dict(_pin(target), port=5432, engine='postgresql', server_name='sql.test')
+    (directory / f'{profile_id}.json').write_text(json.dumps(pin), encoding='utf-8')
+    names = []
+
+    async def handshake(host, port):
+        assert (host, port) == ('172.18.0.5', 5432)
+        a, b = socket.socketpair()
+        remote.sockets.append(b)
+        b.setblocking(False)
+        b.send(b'S')
+        return await asyncio.open_connection(sock=a)
+
+    async def upgrade(transport, protocol, context, *, server_hostname, **kwargs):
+        assert context.check_hostname and context.cert_store_stats()['x509'] == 1
+        names.append(server_hostname)
+        raise ssl.SSLCertVerificationError('private-marker')
+
+    monkeypatch.setattr(remote, 'open_connection', handshake)
+    monkeypatch.setattr(asyncio.get_running_loop(), 'start_tls', upgrade)
+    response = await client.post(f'{BASE}/{profile_id}/test')
+    assert response.status_code == 502 and 'TLS' in response.text and 'private-marker' not in response.text
+    assert names == ['sql.test'] and remote.closed == 1
 
 
 async def test_address_route_delegates_hostname_to_ssh_host(console, target, remote, driver):

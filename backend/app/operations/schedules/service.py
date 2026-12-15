@@ -150,6 +150,12 @@ async def _finish(services: AppContainer, task: ScheduleRead, key: UUID, status:
         await _prune_history(session, task.kind)
 
 
+def backup_identity(profile: DatabaseConnection) -> str:
+    # Keep the six-field identity used by existing direct backup schedules.
+    fields = ('engine', 'host', 'port', 'username', 'database', 'tls')
+    return sha256('\0'.join(str(getattr(profile, key)) for key in fields).encode()).hexdigest()
+
+
 async def _backup_target(services: AppContainer, task: ScheduleRead) -> tuple[URL, str | None]:
     async with services.session_factory() as session:
         config = await session.scalar(select(ScheduleBackup).where(ScheduleBackup.schedule_id == task.id))
@@ -162,9 +168,9 @@ async def _backup_target(services: AppContainer, task: ScheduleRead) -> tuple[UR
         profile = await session.get(DatabaseConnection, config.database_id)
         if profile is None:
             raise BackupError(f'选定的 PostgreSQL 数据库“{config.database or config.database_name or "未知数据库"}”的连接已删除，请重新选择')
-        fingerprint = sha256('\0'.join(str(getattr(profile, field)) for field in
-            ('engine', 'host', 'port', 'username', 'database', 'tls')).encode()).hexdigest()
-        if profile.engine != 'postgresql' or not config.target_identity or fingerprint != config.target_identity:
+        if profile.ssh:
+            raise BackupError('本机备份不支持 SSH 内网或容器连接，请重新选择直连 PostgreSQL')
+        if profile.engine != 'postgresql' or not config.target_identity or backup_identity(profile) != config.target_identity:
             raise BackupError('选定的数据库目标或账号已改变，请重新确认备份任务目标')
         try:
             password = services.asset_service.vault.decrypt(profile.encrypted_password) if profile.has_password else None
