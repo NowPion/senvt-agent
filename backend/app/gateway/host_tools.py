@@ -1,9 +1,11 @@
+import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import PurePosixPath
 import re
 import shlex
 from uuid import UUID
 
+import asyncssh
 from langchain_core.tools import BaseTool, StructuredTool
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +13,7 @@ from app.assets.models import AssetHost
 from app.assets.service import AssetService
 from app.integrations.ssh import ssh_connection
 from app.db import required
+from app.gateway.container_diagnostics import MAX_WIRE_BYTES, build_container_diagnostics
 from app.gateway.policy import PolicyEngine, RiskLevel, sanitize_and_wrap_tool_output
 
 SSHRunner = Callable[[str], Awaitable[str]]
@@ -64,6 +67,31 @@ class HostReadonlyToolset:
 
     async def _run_on_host(self, session: AsyncSession, host_id: UUID, command: str) -> str:
         return sanitize_and_wrap_tool_output(await self._exec_raw(session, host_id, command))
+
+    def build_container_tools(self, session: AsyncSession, host_id: UUID) -> list[BaseTool]:
+        """Opt-in diagnostics for an authorized Copilot host, separate from the L0 catalog."""
+        async def run(command: str) -> str:
+            if self.runner_factory is not None:
+                return await self.runner_factory(host_id)(command)
+            host = await required(session, AssetHost, host_id)
+            creds = await self.assets.get_decrypted_host_credentials(session, host_id)
+            async with ssh_connection(host, creds) as conn:
+                # Never merge daemon errors with diagnostics or buffer unlimited stdout.
+                async with conn.create_process(
+                    command, encoding=None, stdin=asyncssh.DEVNULL, stderr=asyncssh.DEVNULL,
+                ) as process:
+                    try:
+                        await process.stdout.readexactly(MAX_WIRE_BYTES + 1)
+                    except asyncio.IncompleteReadError as eof:
+                        data = eof.partial
+                    else:
+                        raise ValueError('Container response too large')
+                    await process.wait_closed()
+                    if process.exit_status != 0:
+                        raise RuntimeError('Container command failed')
+                    return data.decode('utf-8')
+
+        return build_container_diagnostics(run)
 
     def build_tools(self, session: AsyncSession, host_id: UUID) -> list[BaseTool]:
         async def host_overview_stats() -> str:

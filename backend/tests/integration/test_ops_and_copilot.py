@@ -518,7 +518,7 @@ async def test_v2_api_routes_smoke(session_factory, master_key):
         webhook_token='tok',
         enable_background_prober=False,
     )
-    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1:5173') as client:
         # Copilot session create/list/delete
         resp = await client.post('/api/v1/copilot/sessions', json={'title': '快速巡检'})
         assert resp.status_code == 201

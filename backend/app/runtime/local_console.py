@@ -6,7 +6,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 
 _LOCAL = {'localhost', '127.0.0.1', '::1'}
-_PERSONAL = {'terminal', 'logs', 'databases', 'schedules', 'monitor', 'automation', 'alerts', 'system', 'projects'}
+_PERSONAL = {'terminal', 'logs', 'databases', 'copilot', 'schedules', 'monitor', 'automation', 'alerts', 'system', 'projects'}
 
 
 def _allowed(scope: Scope, personal: bool) -> bool:

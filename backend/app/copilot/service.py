@@ -354,6 +354,7 @@ class CopilotService:
         host_env = EnvironmentType.DEV
         host_context_desc = '当前会话未绑定主机。'
         tools: list[BaseTool] = []
+        container_tools: set[str] = set()
         created_ticket_ids: list[UUID] = []
 
         if chat_session.host_id is not None:
@@ -362,6 +363,12 @@ class CopilotService:
                 host_env = host_obj.env
                 host_context_desc = f'目标主机：{host_obj.name} ({host_obj.ip}:{host_obj.port}, 环境={host_obj.env.value}, 用户={host_obj.username})'
                 tools.extend(self.host_toolset.build_tools(session, host_obj.id))
+                if host_obj.host_key_fingerprint:
+                    diagnostics = self.host_toolset.build_container_tools(session, host_obj.id)
+                    container_tools.update(tool.name for tool in diagnostics)
+                    tools.extend(diagnostics)
+                    host_context_desc += ('\n容器诊断可查看进程、应用目录、非敏感配置、应用日志和文件系统用量。'
+                                          '文件相关工具需要容器内的 Python 3，失败时说明限制，不要尝试任意命令。')
 
         if self.mcp_registry is not None:
             ds_row = await resolve_incident_datasource(
@@ -415,9 +422,11 @@ class CopilotService:
                     break
                 seen_ids.update(ids)
 
-                if invalid_calls:
-                    # LangChain also serializes invalid calls. Rebuild without raw args, parser errors or provider metadata.
-                    ai_msg = AIMessage(content='', tool_calls=raw_calls, invalid_tool_calls=[
+                if invalid_calls or any(c['name'] in container_tools or c['name'] not in tool_map for c in raw_calls):
+                    # Keep IDs paired without replaying unverified paths or parser errors.
+                    replay = [{**call, 'args': call['args'] if call['name'] in tool_map and call['name'] not in container_tools else {}}
+                              for call in raw_calls]
+                    ai_msg = AIMessage(content='', tool_calls=replay, invalid_tool_calls=[
                         {'id': call['id'], 'name': call.get('name') or 'invalid_tool', 'args': '{}', 'error': None}
                         for call in invalid_calls
                     ])
@@ -449,7 +458,7 @@ class CopilotService:
                     tool_runs.append(
                         ToolRunItem(
                             tool_name=tname,
-                            args=targs,
+                            args={} if tobj is None or (tname in container_tools and not ok) else targs,
                             output=scrub_sensitive_text(_unwrap_tool_output(out))[:4000],
                             duration_ms=t_ms,
                             succeeded=ok,
