@@ -39,6 +39,28 @@ describe('工作台对话正文', () => {
     expect(view.get('a').attributes('rel')).toContain('noreferrer');
   });
 
+  it('renders each query as a keyboard-scrollable text table with ordering and result limits', () => {
+    const result = {
+      source: '订单库', schema_name: 'public', table: 'orders', columns: ['<em>编号</em>', '备注', '状态'],
+      rows: [['<img src=x>', '**原文**', null], ['2', '', '0']], order: 'created_at', descending: true, more: true, truncated: true,
+    };
+    const view = renderMessage('查询摘要', { query_results: [
+      result, { ...result, table: 'items', rows: [], order: 'id', descending: false, more: false, truncated: false },
+    ] });
+    const tables = view.findAll('[tabindex="0"] table');
+    expect(tables).toHaveLength(2);
+    expect(tables[0].findAll('th').map(cell => cell.text())).toEqual(['<em>编号</em>', '备注', '状态']);
+    expect(tables[0].findAll('td').map(cell => cell.text())).toEqual(['<img src=x>', '**原文**', 'NULL', '2', '', '0']);
+    expect(view.find('img, em').exists()).toBe(false);
+    expect(view.text()).toContain('订单库');
+    expect(view.text()).toContain('public.orders');
+    expect(view.text()).toMatch(/created_at.*降序/);
+    expect(view.text()).toMatch(/id.*升序/);
+    expect(view.text()).toContain('截断');
+    expect(view.text()).toContain('更多');
+    expect(view.text()).toContain('暂无记录');
+  });
+
   it('distinguishes assistant prose from user input and raw tool output', async () => {
     const literal = '## 原文 **保留** <code>log</code>';
     const user = renderMessage(literal, { role: 'user' });

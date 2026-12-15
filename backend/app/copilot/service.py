@@ -4,6 +4,7 @@ import time
 from typing import Any
 from uuid import UUID
 
+from fastapi import HTTPException
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_openai import ChatOpenAI
@@ -20,6 +21,7 @@ from app.approvals.service import ApprovalService, StructuredActionPayload
 from app.assets.models import AssetHost, EnvironmentType
 from app.assets.service import AssetService
 from app.config import Settings
+from app.copilot.database import DATABASE_GUIDE, DatabaseTurn, QueryResult, needs_database
 from app.copilot.models import CopilotMessage, CopilotSession
 from app.db import required, utcnow
 from app.deployments.models import Application
@@ -40,6 +42,7 @@ COPILOT_SYSTEM_PROMPT = f"""你是 senvt-agent 极速智能运维助手（Ops Co
 4. 当用户要求执行变更操作（例如重启容器、重载 Caddy/Nginx、清理无用镜像、重启 systemd 服务、回滚应用版本或执行任意运维命令）时，调用 `propose_remediation_action` 工具生成一张**人工审批工单卡片**；绝对不要假装已经执行了变更。
 5. 如果没有配置目标主机，提示用户在会话顶部选择一台已连通的服务器。
 6. 本轮就要回答用户提出的每一项问题。采集结束后先给出结论和关键数据，明确哪些尚未核实。不要只回复检查计划或要求用户追问才给结果。
+7. 本轮未选择只读数据库。查表、业务记录或统计需要用户在「数据库管理」登记连接并在对话顶部选择。不能用日志、数据目录、主机命令或审批代替数据库查询，也不要查找凭据。
 {UNTRUSTED_DATA_RULE}"""
 
 
@@ -103,6 +106,7 @@ class CopilotMessageRead(BaseModel):
     role: str
     content: str
     tool_runs: list[ToolRunItem] = Field(default_factory=list)
+    query_results: list[QueryResult] = Field(default_factory=list)
     proposed_ticket: ProposedTicketRead | None = None
     duration_ms: int = 0
     created_at: datetime
@@ -110,6 +114,21 @@ class CopilotMessageRead(BaseModel):
 
 class CopilotSessionDetailRead(CopilotSessionRead):
     messages: list[CopilotMessageRead] = Field(default_factory=list)
+
+
+def _history_for_target(recent: list[CopilotMessage], database_id: UUID | None) -> list[CopilotMessage]:
+    """Keep complete turns for the current selection, newest first, including the new question."""
+    selected = str(database_id) if database_id else None
+    end = 0
+    for index, message in enumerate(recent):
+        if message.role == 'user':
+            # User messages carry the selection even for clarifications with no tool calls.
+            if (message.tool_runs or [{}])[0].get('database_id') != selected:
+                break
+            end = index + 1
+        elif message.tool_runs and message.tool_runs[0].get('args', {}).get('database_id') != selected:
+            break
+    return recent[:end]
 
 
 class CopilotService:
@@ -220,7 +239,7 @@ class CopilotService:
             session_id=msg.session_id,
             role=msg.role,
             content=msg.content,
-            tool_runs=[ToolRunItem.model_validate(r) for r in (msg.tool_runs or [])],
+            tool_runs=[ToolRunItem.model_validate(r) for r in (msg.tool_runs or [])] if msg.role == 'assistant' else [],
             proposed_ticket=proposed,
             duration_ms=msg.duration_ms,
             created_at=msg.created_at,
@@ -324,8 +343,11 @@ class CopilotService:
         *,
         host_id: UUID | None = None,
         app_id: UUID | None = None,
+        database_id: UUID | None = None,
     ) -> CopilotMessageRead:
         chat_session = await required(session, CopilotSession, session_id)
+        database = (await DatabaseTurn.select(session, database_id, self.assets.vault)
+                    if database_id is not None else None)
         if host_id is not None:
             chat_session.host_id = host_id
         if app_id is not None:
@@ -339,16 +361,11 @@ class CopilotService:
             chat_session.title = clean_text[:36]
         chat_session.updated_at = utcnow()
 
-        user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=[])
+        # The existing JSON field is unused on questions. Keep the target here even if the model never replies.
+        context = [{'database_id': str(database_id)}] if database else []
+        user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=context)
         session.add(user_msg)
         await session.commit()
-
-        history = await session.scalars(
-            select(CopilotMessage)
-            .where(CopilotMessage.session_id == session_id)
-            .order_by(CopilotMessage.created_at.desc())
-            .limit(12)
-        )
 
         started = time.perf_counter()
         host_env = EnvironmentType.DEV
@@ -357,7 +374,10 @@ class CopilotService:
         container_tools: set[str] = set()
         created_ticket_ids: list[UUID] = []
 
-        if chat_session.host_id is not None:
+        guide = not database and needs_database(clean_text)
+        if database:
+            tools = database.tools()
+        elif not guide and chat_session.host_id is not None:
             host_obj = await session.get(AssetHost, chat_session.host_id)
             if host_obj is not None:
                 host_env = host_obj.env
@@ -370,7 +390,7 @@ class CopilotService:
                     host_context_desc += ('\n容器诊断可查看进程、应用目录、非敏感配置、应用日志和文件系统用量。'
                                           '文件相关工具需要容器内的 Python 3，失败时说明限制，不要尝试任意命令。')
 
-        if self.mcp_registry is not None:
+        if not database and not guide and self.mcp_registry is not None:
             ds_row = await resolve_incident_datasource(
                 session,
                 app_id=chat_session.app_id,
@@ -380,18 +400,27 @@ class CopilotService:
             if ds_row is not None:
                 tools.extend(await self.mcp_registry.get_prometheus_readonly_tools(session, ds_row.id))
 
-        if chat_session.host_id is not None or chat_session.app_id is not None:
+        if not database and not guide and (chat_session.host_id is not None or chat_session.app_id is not None):
             tools.append(self._build_propose_action_tool(session, chat_session, host_env, created_ticket_ids))
 
         tool_runs: list[ToolRunItem] = []
         reply_text = ''
-        llm = self.build_llm()
+        llm = None if guide else self.build_llm()
 
-        if llm is not None:
-            messages: list[Any] = [
-                SystemMessage(content=f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'),
-            ]
-            for h in reversed(history.all()):
+        if guide:
+            reply_text = DATABASE_GUIDE
+        elif database and llm is None:
+            reply_text = '未配置模型，本轮未查询数据库。可在「数据库管理」中手动进行只读查询。'
+        elif llm is not None:
+            prompt = database.prompt() if database else f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'
+            messages: list[Any] = [SystemMessage(content=prompt)]
+            history = await session.scalars(
+                select(CopilotMessage)
+                .where(CopilotMessage.session_id == session_id, CopilotMessage.created_at < user_msg.created_at)
+                .order_by(CopilotMessage.created_at.desc())
+                .limit(11)
+            )
+            for h in reversed(_history_for_target([user_msg, *history], database_id)):
                 if h.role == 'user':
                     messages.append(HumanMessage(content=h.content))
                 else:
@@ -408,7 +437,14 @@ class CopilotService:
             last_text = ''
 
             while calls_used < self.max_tool_calls:
-                ai_msg = await bound.ainvoke(messages)
+                try:
+                    ai_msg = await bound.ainvoke(messages)
+                except (OpenAIError, TimeoutError):
+                    if not database or not tool_runs:
+                        raise
+                    # A completed read must survive a model outage during the next step.
+                    last_text = database.fallback() if database.results else '模型未能完成总结，请展开工具记录查看查询情况。'
+                    break
                 raw_calls = getattr(ai_msg, 'tool_calls', None) or []
                 invalid_calls = getattr(ai_msg, 'invalid_tool_calls', None) or []
                 if not raw_calls and not invalid_calls:
@@ -422,10 +458,16 @@ class CopilotService:
                     break
                 seen_ids.update(ids)
 
-                if invalid_calls or any(c['name'] in container_tools or c['name'] not in tool_map for c in raw_calls):
-                    # Keep IDs paired without replaying unverified paths or parser errors.
-                    replay = [{**call, 'args': call['args'] if call['name'] in tool_map and call['name'] not in container_tools else {}}
-                              for call in raw_calls]
+                if invalid_calls or database or any(c['name'] in container_tools or c['name'] not in tool_map for c in raw_calls):
+                    # Keep IDs paired without replaying raw filters, unverified paths or parser errors.
+                    replay = []
+                    for call in raw_calls:
+                        tool = tool_map.get(call['name'])
+                        if database:
+                            args = database.audit(tool, call['args'], for_model=True)
+                        else:
+                            args = call['args'] if tool and tool.name not in container_tools else {}
+                        replay.append({**call, 'args': args})
                     ai_msg = AIMessage(content='', tool_calls=replay, invalid_tool_calls=[
                         {'id': call['id'], 'name': call.get('name') or 'invalid_tool', 'args': '{}', 'error': None}
                         for call in invalid_calls
@@ -452,13 +494,23 @@ class CopilotService:
                             out = res if tname == 'propose_remediation_action' else _ensure_wrapped_tool_output(res)
                             ok = True
                         except Exception as exc:
-                            out = sanitize_and_wrap_tool_output(f'工具执行失败：{exc}')
+                            if database:
+                                reason = exc.detail if isinstance(exc, HTTPException) else '请核对表名、字段、筛选条件或查询范围'
+                            else:
+                                reason = str(exc)
+                            out = sanitize_and_wrap_tool_output(f'工具执行失败：{reason}')
                             ok = False
                     t_ms = max(1, int((time.perf_counter() - t_start) * 1000))
+                    if database:
+                        audit_args = database.audit(tobj, targs)
+                    elif tobj is None or (tname in container_tools and not ok):
+                        audit_args = {}
+                    else:
+                        audit_args = targs
                     tool_runs.append(
                         ToolRunItem(
                             tool_name=tname,
-                            args={} if tobj is None or (tname in container_tools and not ok) else targs,
+                            args=audit_args,
                             output=scrub_sensitive_text(_unwrap_tool_output(out))[:4000],
                             duration_ms=t_ms,
                             succeeded=ok,
@@ -531,7 +583,11 @@ class CopilotService:
         session.add(assistant_msg)
         await session.commit()
         await session.refresh(assistant_msg)
-        return await self._enrich_message(session, assistant_msg)
+        reply = await self._enrich_message(session, assistant_msg)
+        # Rows are transient. Only the redacted tool summaries belong in chat history.
+        if database:
+            reply.query_results = database.results
+        return reply
 
     async def approve_inline_ticket(
         self,

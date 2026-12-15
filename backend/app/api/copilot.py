@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +28,7 @@ class SendCopilotMessageRequest(BaseModel):
     content: str
     host_id: UUID | None = None
     app_id: UUID | None = None
+    database_id: UUID | None = None
 
 
 class InlineTicketDecisionRequest(BaseModel):
@@ -86,9 +87,11 @@ async def delete_copilot_session(
 async def send_copilot_message(
     session_id: UUID,
     body: SendCopilotMessageRequest,
+    response: Response,
     session: AsyncSession = Depends(get_session),
     container: AppContainer = Depends(get_container),
 ):
+    response.headers['Cache-Control'] = 'no-store'
     try:
         return await container.copilot_service.send_message(
             session,
@@ -96,6 +99,7 @@ async def send_copilot_message(
             body.content,
             host_id=body.host_id,
             app_id=body.app_id,
+            database_id=body.database_id,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

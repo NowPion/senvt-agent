@@ -20,6 +20,25 @@ const failed = computed(() => props.message.tool_runs.filter((run) => !run.succe
         <strong>运维助手</strong><time>{{ localTime(message.created_at) }}</time><span>{{ formatDuration(message.duration_ms) }}</span>
       </div>
       <AssistantReply v-if="message.content" :content="message.content" />
+      <section v-for="(result, index) in message.query_results" :key="index" class="min-w-0 space-y-1 text-sm">
+        <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <strong>{{ result.source }} · {{ result.schema_name ? `${result.schema_name}.` : '' }}{{ result.table }}</strong>
+          <span v-if="result.order" class="muted">按 {{ result.order }} {{ result.descending ? '降序' : '升序' }}</span>
+          <span v-if="result.more" class="muted">还有更多记录</span>
+          <span v-if="result.truncated" class="text-[var(--warning)]">结果已截断</span>
+        </div>
+        <div class="query-scroll" role="region" tabindex="0" :aria-label="`${result.source} ${result.table} 查询明细`">
+          <table>
+            <thead><tr><th v-for="(column, i) in result.columns" :key="i" scope="col">{{ column }}</th></tr></thead>
+            <tbody>
+              <tr v-for="(row, r) in result.rows" :key="r">
+                <td v-for="(cell, c) in row" :key="c"><span v-if="cell === null" class="muted italic">NULL</span><template v-else>{{ cell }}</template></td>
+              </tr>
+              <tr v-if="!result.rows.length"><td :colspan="result.columns.length || 1" class="muted">暂无记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
       <div v-if="message.tool_runs.length" class="space-y-2">
         <button data-testid="btn-toggle-tool-runs" class="py-1 text-left text-sm text-[var(--accent)]" :aria-expanded="expanded" @click="expanded = !expanded">
           {{ expanded ? '收起原文' : '查看原始输出' }} · {{ message.tool_runs.length }} 项工具调用
@@ -56,3 +75,12 @@ const failed = computed(() => props.message.tool_runs.filter((run) => !run.succe
     </template>
   </article>
 </template>
+
+<style scoped>
+.query-scroll { max-width:100%; overflow-x:auto; overscroll-behavior-x:contain; border:1px solid var(--line); border-radius:var(--control-radius) }
+.query-scroll:focus-visible { outline-offset:-3px }
+table { min-width:100%; border-collapse:collapse; text-align:left }
+th, td { min-width:6em; max-width:28em; padding:8px 12px; vertical-align:top; overflow-wrap:anywhere; white-space:pre-wrap }
+th { background:var(--soft); font-weight:620 }
+td { border-top:1px solid var(--line) }
+</style>

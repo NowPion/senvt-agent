@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
-import { flushPromises, mount } from '@vue/test-utils';
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import ElementPlus from 'element-plus';
 import { api } from '../../../src/app/api';
 import IncidentWorkbenchPage from '../../../src/pages/IncidentWorkbenchPage.vue';
 import { useIncidentStore } from '../../../src/features/incidents/store';
 import type { IncidentDetailRead } from '../../../src/features/incidents/types';
-import type { CopilotSessionDetailRead } from '../../../src/features/copilot/types';
+import type { CopilotMessageRead, CopilotSessionDetailRead } from '../../../src/features/copilot/types';
+import type { HostRead } from '../../../src/features/assets/types';
+import type { ApplicationRead } from '../../../src/features/applications/types';
+import type { DatabaseProfile } from '../../../src/features/databases/api';
 
 const chatInput = 'input[data-testid="copilot-input"], [data-testid="copilot-input"] input';
 const investigationInput = 'input[data-testid="investigation-input"], [data-testid="investigation-input"] input';
@@ -16,6 +19,28 @@ const session: CopilotSessionDetailRead = {
   id: 's1', title: '检查容量', host_id: 'h1', app_id: null, cluster_id: null,
   created_at: timestamp, updated_at: timestamp, messages: [],
 };
+const databaseSelect = 'select[aria-label="只读数据库"]';
+const database: DatabaseProfile = {
+  id: 'db1', name: 'orders-db', engine: 'postgresql', database: 'orders', host: 'db.test', port: 5432,
+  username: 'reader', tls: true, has_password: true,
+};
+const host: HostRead = {
+  id: 'h1', name: 'node', ip: '10.0.1.10', port: 22, env: 'prod', host_key_fingerprint: 'test',
+  capabilities: null, username: 'ops', auth_type: 'password', use_sudo: false, secret_masked: '******',
+};
+const app: ApplicationRead = {
+  id: 'a1', name: '订单', slug: 'orders', env: 'prod', target_type: 'docker_compose', host_id: 'h1',
+  cluster_id: null, registry_id: null, datasource_id: 'db1', namespace: 'default', healthcheck_url: 'docker://orders-db',
+  active_version: 1, created_at: timestamp,
+};
+function reply(id: string, value?: string): CopilotMessageRead {
+  return {
+    id, session_id: 's1', role: 'assistant', content: `摘要 ${id}`, created_at: timestamp,
+    tool_runs: [], proposed_ticket: null, duration_ms: 10,
+    query_results: value ? [{ source: '订单库', schema_name: 'public', table: 'orders', columns: ['id'],
+      rows: [[value]], order: 'id', descending: true, more: false, truncated: false }] : undefined,
+  };
+}
 const incident: IncidentDetailRead = {
   id: 'i1', title: '网关不可用', state: 'AwaitingApproval', env: 'prod', source: 'manual',
   created_at: timestamp, resolved_at: null, user_query: null, alert_count: 0,
@@ -38,10 +63,17 @@ async function openPage(url: string, attachTo?: HTMLElement) {
   return { wrapper, router };
 }
 
+async function ask(wrapper: VueWrapper, text: string) {
+  await wrapper.get(chatInput).setValue(text);
+  await wrapper.get(chatInput).trigger('keydown', { key: 'Enter' });
+  await flushPromises();
+}
+
 beforeEach(() => {
   setActivePinia(createPinia());
   vi.spyOn(api, 'listApps').mockResolvedValue([]);
   vi.spyOn(api, 'listHosts').mockResolvedValue([]);
+  vi.spyOn(api, 'listDatabases').mockResolvedValue([]);
   vi.spyOn(api, 'listK8sClusters').mockResolvedValue([]);
   vi.spyOn(api, 'listIncidents').mockResolvedValue([]);
   vi.spyOn(api, 'listCopilotSessions').mockResolvedValue([session]);
@@ -51,6 +83,199 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe('copilot read-only database scope', () => {
+  beforeEach(() => {
+    vi.mocked(api.listHosts).mockResolvedValue([host, { ...host, id: 'h2' }]);
+    vi.mocked(api.listApps).mockResolvedValue([app]);
+    vi.mocked(api.listDatabases).mockResolvedValue([database]);
+  });
+
+  it('offers only named SQL databases and never selects one from a link, container or session', async () => {
+    vi.mocked(api.listDatabases).mockResolvedValue([
+      database, { ...database, id: 'db2', name: '账单', engine: 'mysql', database: 'bills' },
+      { ...database, id: 'cache', engine: 'redis', database: '0' }, { ...database, id: 'blank', database: '  ' },
+    ]);
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, app_id: 'a1', messages: [reply('m1', '历史明细')] });
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1&database_id=db1');
+    try {
+      expect(wrapper.text()).toContain('摘要 m1');
+      expect(wrapper.text()).not.toContain('历史明细');
+      expect(wrapper.find('a[href="/databases"]').exists()).toBe(true);
+      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      expect(selector.element.value).toBe('');
+      expect(Array.from(selector.element.options, item => item.value)).toEqual(['', 'db1', 'db2']);
+      expect(selector.text()).toMatch(/orders-db.*orders.*PostgreSQL.*容器同名/);
+      expect(selector.text()).toMatch(/账单.*bills.*MySQL/);
+      expect(selector.text()).not.toContain('db.test');
+      await selector.setValue('db1');
+      expect(wrapper.text()).toMatch(/只读.*筛选.*计数.*最新记录/);
+      expect(wrapper.text()).toMatch(/10 列.*20 行.*明细.*本页/);
+      expect(wrapper.text()).toMatch(/清除.*恢复.*主机.*应用/);
+    } finally { wrapper.unmount(); }
+  });
+
+  it('scopes only message POSTs and keeps each live result through automatic sync, never manual refresh', async () => {
+    const created = { ...session, app_id: 'a1' };
+    const create = vi.spyOn(api, 'createCopilotSession').mockResolvedValue(created);
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValueOnce(reply('one', '第一条'))
+      .mockResolvedValueOnce(reply('two', '第二条')).mockResolvedValue(reply('three'));
+    // The first snapshot lags the POST. Subsequent GETs must never supply the detail cells.
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValueOnce(created).mockResolvedValue({
+      ...created, messages: [reply('one', '历史明细'), reply('two'), reply('three')],
+    });
+    const { wrapper, router } = await openPage('/workbench?mode=copilot&new=1');
+    try {
+      wrapper.findAllComponents({ name: 'ElSelect' })[1].vm.$emit('change', 'a1');
+      await wrapper.get(databaseSelect).setValue('db1');
+      await ask(wrapper, '最新记录');
+      const target = { host_id: 'h1', app_id: 'a1' };
+      expect(create).toHaveBeenCalledWith({ title: '新运维对话', ...target });
+      expect(router.currentRoute.value.query).toEqual({ mode: 'copilot', sessionId: 's1' });
+      expect(send).toHaveBeenNthCalledWith(1, 's1', { content: '最新记录', ...target, database_id: 'db1' });
+      expect(wrapper.get('td').text()).toBe('第一条');
+      await ask(wrapper, '再查一次');
+      expect(send).toHaveBeenNthCalledWith(2, 's1', { content: '再查一次', ...target, database_id: 'db1' });
+      await wrapper.get('button[aria-label="清除数据库"]').trigger('click');
+      await ask(wrapper, '查看日志');
+      expect(send).toHaveBeenNthCalledWith(3, 's1', { content: '查看日志', ...target });
+      const messages = wrapper.findAll('[data-testid="copilot-message"]');
+      expect(messages.map(item => item.findAll('td').map(cell => cell.text()))).toEqual([['第一条'], ['第二条'], []]);
+      await wrapper.get(databaseSelect).setValue('db1');
+      await wrapper.get('.conversation .panel-head button').trigger('click');
+      await flushPromises();
+      expect(wrapper.get<HTMLSelectElement>(databaseSelect).element.value).toBe('');
+      expect(wrapper.find('table').exists()).toBe(false);
+      expect(wrapper.text()).toContain('摘要 two');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('retains an explicit database through sync when an empty host is normalized to null', async () => {
+    const empty = { ...session, host_id: null };
+    vi.spyOn(api, 'createCopilotSession').mockResolvedValue(empty);
+    vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('one', '临时明细'));
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...empty, messages: [reply('one')] });
+    const { wrapper } = await openPage('/workbench?mode=copilot&new=1');
+    try {
+      const machine = wrapper.getComponent({ name: 'ElSelect' });
+      await machine.setValue('h1');
+      await machine.setValue('');
+      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      await selector.setValue('db1');
+      await ask(wrapper, '查订单');
+      expect(wrapper.get('td').text()).toBe('临时明细');
+      expect(selector.element.value).toBe('db1');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('clears the connection on host, same-host app, and new chat changes', async () => {
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      const [machine, application] = wrapper.findAllComponents({ name: 'ElSelect' });
+      await selector.setValue('db1');
+      await machine.setValue('h2');
+      expect(selector.element.value).toBe('');
+      await machine.setValue('h1');
+      await selector.setValue('db1');
+      application.vm.$emit('change', 'a1');
+      await flushPromises();
+      expect(selector.element.value).toBe('');
+      await selector.setValue('db1');
+      await wrapper.get('[data-testid="btn-new-copilot"]').trigger('click');
+      await flushPromises();
+      expect(selector.element.value).toBe('');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('discards delayed sync after switching sessions, including when revisiting the original', async () => {
+    let finish!: (value: CopilotSessionDetailRead) => void;
+    const delayed = new Promise<CopilotSessionDetailRead>(resolve => { finish = resolve; });
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValueOnce(session).mockReturnValueOnce(delayed)
+      .mockImplementation(async id => ({ ...session, id, messages: id === 's1' ? [reply('one')] : [] }));
+    vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('one', '临时明细'));
+    const { wrapper, router } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      await wrapper.get(databaseSelect).setValue('db1');
+      await ask(wrapper, '最新记录');
+      expect(wrapper.text()).toContain('临时明细');
+      await router.push('/workbench?mode=copilot&sessionId=s2');
+      await flushPromises();
+      expect(wrapper.get<HTMLSelectElement>(databaseSelect).element.value).toBe('');
+      finish({ ...session, messages: [reply('one')] });
+      await flushPromises();
+      expect(wrapper.text()).not.toContain('摘要 one');
+      await router.push('/workbench?mode=copilot&sessionId=s1');
+      await flushPromises();
+      expect(wrapper.text()).toContain('摘要 one');
+      expect(wrapper.find('table').exists()).toBe(false);
+    } finally { wrapper.unmount(); }
+  });
+
+  it('ignores late connection checks after navigation and clears a binding changed by automatic sync', async () => {
+    let finish!: (profiles: DatabaseProfile[]) => void;
+    vi.mocked(api.listDatabases).mockResolvedValueOnce([database])
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValueOnce(session).mockResolvedValueOnce({ ...session, id: 's2' })
+      .mockResolvedValue({ ...session, id: 's2', host_id: 'h2' });
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue({ ...reply('two'), session_id: 's2' });
+    const { wrapper, router } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      await selector.setValue('db1');
+      await ask(wrapper, '查订单');
+      await router.push('/workbench?mode=copilot&sessionId=s2');
+      await flushPromises();
+      await selector.setValue('db1');
+      finish([]);
+      await flushPromises();
+      expect(send).not.toHaveBeenCalled();
+      expect(selector.element.value).toBe('db1');
+      await ask(wrapper, '计数');
+      expect(send).toHaveBeenCalledWith('s2', { content: '计数', database_id: 'db1', host_id: 'h1', app_id: null });
+      expect(selector.element.value).toBe('');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('stops before sending if a registered id now points to a different database', async () => {
+    vi.mocked(api.listDatabases).mockResolvedValueOnce([database]).mockResolvedValue([{ ...database, database: 'other' }]);
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('one'));
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      await selector.setValue('db1');
+      await ask(wrapper, '查订单');
+      expect(send).not.toHaveBeenCalled();
+      expect(selector.element.value).toBe('');
+      expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe('查订单');
+      expect(wrapper.text()).toContain('未发送');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('allows host questions while the database list loads or fails and offers a retry and an empty state', async () => {
+    let fail!: () => void;
+    vi.mocked(api.listDatabases).mockReturnValueOnce(new Promise((_, reject) => { fail = () => reject(new Error('offline')); }))
+      .mockResolvedValue([]);
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('one'));
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      expect(wrapper.text()).toContain('正在加载数据库');
+      await ask(wrapper, '查看进程');
+      fail();
+      await flushPromises();
+      expect(wrapper.text()).toContain('数据库列表加载失败');
+      await ask(wrapper, '查看内存');
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenLastCalledWith('s1', { content: '查看内存', host_id: 'h1', app_id: null });
+      await wrapper.get('button[aria-label="重试加载数据库"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.text()).toContain('暂无可用数据库');
+    } finally { wrapper.unmount(); }
+  });
 });
 
 describe('workbench selection and resumption', () => {
@@ -78,8 +303,7 @@ describe('workbench selection and resumption', () => {
   });
 
   it('keeps inspection evidence editable and blocks submitting an unavailable host', async () => {
-    vi.mocked(api.listHosts).mockResolvedValue([{ id: 'h1', name: 'node', ip: '10.0.1.10', port: 22, env: 'prod',
-      host_key_fingerprint: 'test', capabilities: null, username: 'ops', auth_type: 'password', use_sudo: false, secret_masked: '******' }]);
+    vi.mocked(api.listHosts).mockResolvedValue([host]);
     const submit = vi.spyOn(api, 'investigateManually').mockRejectedValue(new Error('offline'));
     const { wrapper, router } = await openPage('/workbench?mode=incidents&new=1&hostId=removed&prompt=disk');
     try {
@@ -166,7 +390,8 @@ describe('workbench selection and resumption', () => {
       expect(router.currentRoute.value.query).toEqual({ mode: 'copilot', new: '1' });
       expect(toggle.attributes('aria-expanded')).toBe('false');
       const prompts = wrapper.findAll('.suggestions button');
-      expect(prompts).toHaveLength(4);
+      expect(prompts.some(item => /应用.*进程.*日志/.test(item.text()))).toBe(true);
+      expect(prompts.some(item => /查询.*最新.*记录/.test(item.text()))).toBe(true);
       for (const prompt of prompts) {
         await prompt.trigger('click');
         expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe(prompt.text());

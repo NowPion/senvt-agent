@@ -44,6 +44,10 @@ class Condition(Request):
     value: str = Field(default='', max_length=200, pattern=r'^[^\x00]*$')
 
 
+class Count(Table):
+    condition: Condition | None = None
+
+
 class Query(Table):
     columns: list[Name] = Field(min_length=1, max_length=20)
     condition: Condition | None = None
@@ -118,22 +122,20 @@ async def _run(fetch: Callable[..., Awaitable], body: Search | Table, *, pg: boo
         index['columns'].append(row['col'])
         if row['pk']:
             primary.append(row['col'])
-    if not isinstance(body, Query):
+    if not isinstance(body, (Count, Query)):
         return {'columns': columns, 'indexes': list(indexes.values()), 'primary_key': primary}
     allowed = {c['name']: c['type'] for c in columns if not c['restricted']}
-    requested = set(body.columns)
-    if len(requested) != len(body.columns):
-        raise HTTPException(422, '查询字段不能重复')
-    if body.order:
-        requested.add(body.order)
+    requested = set()
+    if isinstance(body, Query):
+        requested.update(body.columns)
+        if len(requested) != len(body.columns):
+            raise HTTPException(422, '查询字段不能重复')
+        if body.order:
+            requested.add(body.order)
     if body.condition:
         requested.add(body.condition.field)
     if not requested <= allowed.keys():
         raise HTTPException(422, '不支持读取、筛选或排序所选字段，请核对权限和字段类型')
-    order = [body.order] if body.order else []
-    order.extend(name for name in primary if name in allowed and name not in order)
-    if not order:
-        order = [body.columns[0]]
     quote = '"' if pg else '`'
     cast = 'text' if pg else 'char'
 
@@ -143,7 +145,9 @@ async def _run(fetch: Callable[..., Awaitable], body: Search | Table, *, pg: boo
     def display(name):
         return f'CAST({identifier(name)} AS {cast})'
 
-    select = ', '.join(f'LEFT({display(name)}, 513) AS c{i}' for i, name in enumerate(body.columns))
+    select = 'COUNT(*) AS total' if isinstance(body, Count) else ', '.join(
+        f'LEFT({display(name)}, 513) AS c{i}' for i, name in enumerate(body.columns)
+    )
     statement = f'SELECT {select} FROM {identifier(body.schema_name)}.{identifier(body.table)}'
     params = []
     if cond := body.condition:
@@ -172,7 +176,15 @@ async def _run(fetch: Callable[..., Awaitable], body: Search | Table, *, pg: boo
                     marker = f'CAST({marker}::text AS {kind})'
             clause = f'{field} {_OPS[cond.op]} {marker}'
         statement += f' WHERE {clause}'
+    if isinstance(body, Count):
+        return {'count': (await fetch(statement, *params))[0]['total']}
+    order = [body.order] if body.order else []
+    order.extend(name for name in primary if name in allowed and name not in order)
+    if not order:
+        order = [body.columns[0]]
     direction = 'DESC' if body.descending else 'ASC'
+    if pg and body.descending:
+        direction += ' NULLS LAST'
     statement += ' ORDER BY ' + ', '.join(f'{identifier(col)} {direction}' for col in order)
     statement += f' LIMIT {body.limit + 1} OFFSET {body.offset}'
     result = {'statement': statement, 'plan': [], 'rows': [], 'more': False, 'truncated': False}

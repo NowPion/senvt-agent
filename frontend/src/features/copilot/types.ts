@@ -32,11 +32,24 @@ export interface CopilotSessionRead {
   updated_at: string;
 }
 
+export interface CopilotQueryResult {
+  source: string;
+  schema_name: string;
+  table: string;
+  columns: string[];
+  rows: (string | null)[][];
+  order: string;
+  descending: boolean;
+  more: boolean;
+  truncated: boolean;
+}
+
 export interface CopilotMessageRead {
   id: string;
   session_id: string;
   role: 'user' | 'assistant';
   content: string;
+  query_results?: CopilotQueryResult[];
   tool_runs: ToolRunItem[];
   proposed_ticket: ProposedTicketRead | null;
   duration_ms: number;

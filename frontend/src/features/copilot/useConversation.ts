@@ -1,6 +1,27 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { api } from '../../app/api';
-import type { CopilotSessionDetailRead, CopilotSessionRead, ProposedTicketRead } from './types';
+import type { DatabaseProfile } from '../databases/api';
+import type { CopilotMessageRead, CopilotSessionDetailRead, CopilotSessionRead, ProposedTicketRead } from './types';
+
+function sameDatabase(before?: DatabaseProfile, after?: DatabaseProfile) {
+  return before && after && before.id === after.id && before.name === after.name && before.engine === after.engine &&
+    before.database === after.database && before.host === after.host && before.port === after.port &&
+    before.username === after.username && before.tls === after.tls;
+}
+
+// Never take rows from history. Only an automatic sync can carry this page's POST results forward.
+function sessionMessages(detail: CopilotSessionDetailRead, live: CopilotMessageRead[] = []) {
+  const pending = new Map(live.filter(message => message.session_id === detail.id && message.query_results?.length)
+    .map(message => [message.id, message]));
+  const messages = detail.messages.map(({ query_results, ...message }) => {
+    const posted = pending.get(message.id);
+    pending.delete(message.id);
+    return posted && message.role === 'assistant' && message.session_id === detail.id
+      ? { ...message, query_results: posted.query_results } : message;
+  });
+  // The GET snapshot can still lag behind the last reply.
+  return [...messages, ...pending.values()];
+}
 
 export interface ChatLink {
   sessionId: string;
@@ -15,6 +36,10 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const draft = ref('');
   const hostId = ref<string | null>(null);
   const appId = ref<string | null>(null);
+  const databaseId = ref('');
+  const databases = shallowRef<DatabaseProfile[]>([]);
+  const databaseState = ref<'loading' | 'ready' | 'failed'>('loading');
+  watch([() => hostId.value || null, () => appId.value || null], () => { databaseId.value = ''; }, { flush: 'sync' });
   const listError = ref('');
   const error = ref('');
   const listing = ref(false);
@@ -35,6 +60,16 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   let disposed = false;
   let createdId = '';
 
+  // Initial loading is independent of the chat. A pre-send check belongs to one selection only.
+  async function loadDatabases(version?: number) {
+    if (version === undefined) databaseState.value = 'loading';
+    const profiles = await api.listDatabases().catch(() => null);
+    if (disposed || (version !== undefined && version !== selection)) return;
+    databases.value = profiles?.filter(({ id, engine, database }) =>
+      id?.trim() && (engine === 'mysql' || engine === 'postgresql') && database?.trim()) ?? [];
+    databaseState.value = profiles ? 'ready' : 'failed';
+  }
+
   async function loadList() {
     const version = ++listVersion;
     listing.value = true;
@@ -49,14 +84,20 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     }
   }
 
-  async function open(id: string) {
+  async function open(id: string, sync = false) {
     const version = ++selection;
+    if (!sync) {
+      databaseId.value = '';
+      if (active.value) active.value.messages = sessionMessages(active.value);
+    }
     loading.value = true;
     error.value = failedId.value = '';
     try {
       const detail = await api.getCopilotSession(id);
       if (version !== selection) return;
-      active.value = detail;
+      if (detail.id !== id) throw new Error('对话不匹配，请重新选择。');
+      const live = sync && active.value?.id === id ? active.value.messages : [];
+      active.value = { ...detail, messages: sessionMessages(detail, live) };
       hostId.value = detail.host_id;
       appId.value = detail.app_id;
     } catch (err) {
@@ -74,8 +115,10 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     loading.value = sending.value = false;
     deciding.value = failedId.value = error.value = draft.value = '';
     hostId.value = appId.value = null;
+    databaseId.value = '';
   }
 
+  void loadDatabases();
   const initialList = loadList();
   watch([() => link.sessionId, () => link.hostId, () => link.prompt, () => link.fresh], async ([id, host, prompt, fresh]) => {
     // A just-created session is already loaded. Replacing its draft URL must not resend it.
@@ -137,9 +180,20 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     if (!text || busy.value || failedId.value) return;
     const version = selection;
     const target = { host_id: hostId.value || null, app_id: appId.value || null };
+    const connection = databaseId.value;
     sending.value = true;
     error.value = '';
     try {
+      if (connection) {
+        const selected = databases.value.find(item => item.id === connection);
+        await loadDatabases(version);
+        if (version !== selection) return;
+        if (connection !== databaseId.value || !sameDatabase(selected, databases.value.find(item => item.id === connection))) {
+          databaseId.value = '';
+          error.value = '无法确认原数据库连接，消息未发送。请核对后重新选择。';
+          return;
+        }
+      }
       if (!active.value || requiresNewSession.value) {
         const created = await api.createCopilotSession({ title: '新运维对话', ...target });
         if (version !== selection) return;
@@ -148,13 +202,16 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
         navigate(created.id, true);
       }
       const id = active.value.id;
-      const answer = await api.sendCopilotMessage(id, { content: text, ...target });
+      const answer = await api.sendCopilotMessage(id, {
+        content: text, ...target, ...(connection && { database_id: connection }),
+      });
       if (version !== selection) return;
+      if (answer.session_id !== id) throw new Error('回复与当前对话不匹配。');
       draft.value = '';
       active.value.messages.push(answer);
       sending.value = false;
       void loadList();
-      await open(id);
+      await open(id, true);
     } catch (err) {
       if (version !== selection) return;
       error.value = `未确认发送结果，请先刷新对话再决定是否重试。${err instanceof Error ? err.message : String(err)}`;
@@ -201,7 +258,8 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   }
 
   return {
-    sessions, active, draft, hostId, appId, listError, error, listing, loading, failedId, deleting, sending, deciding,
+    sessions, active, draft, hostId, appId, databaseId, databases, databaseState, loadDatabases,
+    listError, error, listing, loading, failedId, deleting, sending, deciding,
     busy, requiresNewSession, loadList, open, newChat, remove, send, decide,
   };
 }

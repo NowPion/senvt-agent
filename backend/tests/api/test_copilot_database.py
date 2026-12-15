@@ -1,0 +1,242 @@
+from contextlib import asynccontextmanager
+from uuid import uuid4
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.utils.function_calling import convert_to_openai_tool
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
+
+from app.config import Settings
+from app.main import create_app
+from app.operations.databases import mysql
+
+
+BASE = '/api/v1/copilot/sessions'
+
+
+class Model:
+    def __init__(self):
+        self.tools = {}
+        self.calls = []
+        self.requests = []
+
+    def bind_tools(self, tools):
+        self.tools = {tool.name: convert_to_openai_tool(tool) for tool in tools}
+        return self
+
+    async def ainvoke(self, messages):
+        self.requests.append(list(messages))
+        if not self.calls:
+            return AIMessage(content='已完成查询。')
+        name, args = self.calls.pop(0)
+        return AIMessage(content='', tool_calls=[{'id': str(uuid4()), 'name': name, 'args': args}])
+
+
+@pytest.fixture
+async def chat(session_factory, master_key):
+    app = create_app(session_factory=session_factory, master_key=master_key, signing_key='test', webhook_token='test')
+    model = Model()
+    app.state.container.copilot_service.llm_factory = lambda: model
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
+        created = await client.post(BASE, json={})
+        yield client, model, f"{BASE}/{created.json()['id']}", app
+
+
+@pytest.fixture
+async def orders(chat, db_session):
+    client, *_ = chat
+    url = make_url(Settings().test_database_url.get_secret_value())
+    schema = await db_session.scalar(text('SELECT current_schema()'))
+    assert url.database.endswith('_test') and schema.startswith('test_')
+    await db_session.execute(text('CREATE TABLE orders (id integer primary key, status text, created_at timestamp, '
+                                  'notes varchar(100), password text)'))
+    await db_session.execute(text("""INSERT INTO orders VALUES
+        (1,'shipped','2026-01-01','first','not-visible'),
+        (2,'shipped','2026-02-01','receipt-217','not-visible'),
+        (3,'shipped',NULL,'unknown','not-visible'),
+        (4,'draft','2026-03-01',NULL,'not-visible')"""))
+    await db_session.commit()
+    response = await client.post('/api/v1/databases', json={
+        'name': '订单只读库', 'host': url.host, 'port': url.port or 5432, 'tls': False,
+        'database': url.database, 'username': url.username, 'password': url.password, 'engine': 'postgresql',
+    })
+    assert response.status_code == 201
+    return response.json()['id'], {'schema_name': schema, 'table': 'orders'}
+
+
+async def test_selected_database_queries_real_rows_but_keeps_values_out_of_model_and_history(chat, orders, sample_prod_host):
+    client, model, path, _ = chat
+    profile, table = orders
+    condition = {'field': 'status', 'op': 'eq', 'value': 'shipped'}
+    model.calls = [('database_list_tables', {'search': 'orders'}), ('database_describe_table', table),
+                   ('database_count_rows', {**table, 'condition': condition}),
+                   ('database_query_rows', {**table, 'columns': ['id', 'notes'], 'condition': condition,
+                                            'order': 'created_at', 'limit': 1})]
+    response = await client.post(path + '/messages', json={'database_id': profile, 'host_id': str(sample_prod_host.id),
+                                                           'content': '查看已发货订单总数和最新一条记录'})
+    assert response.status_code == 200
+    assert set(model.tools) == {'database_list_tables', 'database_describe_table', 'database_query_rows', 'database_count_rows'}
+    assert response.headers['cache-control'] == 'no-store'
+    message = response.json()
+    assert len(message['tool_runs']) == 4 and all(run['succeeded'] for run in message['tool_runs'])
+    assert message['query_results'] == [{**table, 'source': '订单只读库', 'columns': ['id', 'notes'], 'rows': [['2', 'receipt-217']],
+                                       'order': 'created_at', 'descending': True, 'more': True, 'truncated': False}]
+    outputs = [m.content for m in model.requests[-1] if isinstance(m, ToolMessage)]
+    assert 'orders' in outputs[0] and 'created_at' in outputs[1] and 'password' not in outputs[1]
+    assert '3' in outputs[2] and 'created_at' in outputs[3]
+    assert all('<untrusted_tool_output>' in item for item in outputs)
+    assert 'receipt-217' not in str(model.requests) and 'not-visible' not in response.text
+    assert not message['proposed_ticket']
+    stored = await client.get(path)
+    assert 'receipt-217' not in stored.text and 'shipped' not in stored.text and 'not-visible' not in stored.text
+    audit = stored.json()['messages'][-1]['tool_runs'][-1]
+    assert audit['args']['database_id'] == profile and audit['args']['table'] == 'orders'
+    assert audit['args']['order'] == 'created_at' and audit['args']['limit'] == 1
+    assert audit['duration_ms'] > 0 and audit['succeeded']
+    model.tools.clear()
+    await client.post(path + '/messages', json={'content': '查看系统状态'})
+    assert not any(name.startswith('database_') for name in model.tools)
+    assert 'receipt-217' not in str(model.requests)
+
+
+async def test_no_database_binding_guides_user_instead_of_reading_host_files(chat, sample_prod_host):
+    client, model, path, _ = chat
+    response = await client.post(path + '/messages', json={'host_id': str(sample_prod_host.id),
+                                                           'content': '查看容器 dong-mysql 中的 最新数据'})
+    assert response.status_code == 200
+    assert '数据库管理' in response.json()['content'] and '选择' in response.json()['content']
+    assert not response.json()['tool_runs'] and not model.requests
+    await client.post(path + '/messages', json={'content': '查看 dong-mysql 容器的最新日志和进程'})
+    assert 'docker_logs_stats' in model.tools
+
+
+async def test_reject_deleted_incomplete_or_nonrelational_sources_before_model_or_message(chat):
+    client, model, path, _ = chat
+    for engine, database in [('mysql', ''), ('redis', '0')]:
+        saved = await client.post('/api/v1/databases', json={'name': engine, 'engine': engine, 'host': 'db.test',
+                                                             'port': 6000, 'username': 'reader', 'database': database})
+        res = await client.post(path + '/messages', json={'database_id': saved.json()['id'], 'content': '列出表'})
+        assert res.status_code == 422
+    missing = await client.post(path + '/messages', json={'database_id': str(uuid4()), 'content': '列出表'})
+    assert missing.status_code == 404
+    assert not model.requests and (await client.get(path)).json()['messages'] == []
+
+
+@pytest.mark.parametrize('change', [
+    {'columns': ['password']}, {'order': 'password'}, {'columns': ['id'] * 11}, {'limit': 21}, {'order': None},
+    {'condition': {'field': 'password', 'op': 'eq', 'value': 'private-marker'}},
+    {'database_id': str(uuid4())}, {'sql': 'private-marker'}, {'offset': 1}, {'explain': True},
+])
+async def test_only_bounded_queries_on_selected_profile_can_return_rows(chat, orders, change):
+    client, model, path, _ = chat
+    profile, table = orders
+    model.calls = [('database_query_rows', {**table, 'columns': ['id'], 'order': 'created_at', **change})]
+    response = await client.post(path + '/messages', json={'database_id': profile, 'content': '查看订单'})
+    assert response.status_code == 200
+    body = response.json()
+    assert not body['tool_runs'][0]['succeeded'] and not body['query_results']
+    assert 'private-marker' not in response.text and 'not-visible' not in response.text
+    assert 'private-marker' not in str([m.content for m in model.requests[-1] if isinstance(m, ToolMessage)])
+
+
+async def test_mysql_uses_registered_database_readonly_transaction_and_redacts_cells(chat, monkeypatch):
+    client, model, path, _ = chat
+    profile = (await client.post('/api/v1/databases', json={'name': 'dong-mysql', 'engine': 'mysql', 'host': 'db.test',
+                                   'username': 'reader', 'database': 'shop', 'port': 3306})).json()
+    statements = []
+
+    class Cursor:
+        async def execute(self, sql, params=None):
+            statements.append((sql, params))
+
+        async def fetchall(self):
+            statement = statements[-1][0]
+            if 'information_schema.COLUMNS' in statement:
+                return [{'name': 'id', 'kind': 'int'}, {'name': 'notes', 'kind': 'varchar'}]
+            if 'information_schema.STATISTICS' in statement:
+                return [{'name': 'PRIMARY', 'pk': True, 'is_unique': True, 'col': 'id'}]
+            return [{'c0': '5', 'c1': 'token=hidden-value'}]
+
+    @asynccontextmanager
+    async def connect(profile, password):
+        assert profile.database == 'shop' and profile.engine == 'mysql'
+        yield Cursor()
+
+    monkeypatch.setattr(mysql, 'connect', connect)
+    model.calls = [('database_query_rows', dict(schema_name='shop', table='orders', columns=['id', 'notes'], order='id'))]
+    res = await client.post(path + '/messages', json={'database_id': profile['id'], 'content': '按编号倒序查看订单'})
+    assert res.status_code == 200 and 'hidden-value' not in res.text
+    assert res.json()['query_results'][0]['rows'] == [['5', 'token=[REDACTED]']]
+    assert statements[1][0] == 'START TRANSACTION READ ONLY'
+    assert 'FROM `shop`.`orders`' in statements[-1][0] and 'ORDER BY `id` DESC' in statements[-1][0]
+
+
+async def test_model_timeout_after_read_keeps_table_and_audit(chat, orders, monkeypatch):
+    client, model, path, _ = chat
+    profile, table = orders
+    model.calls = [('database_query_rows', {**table, 'columns': ['notes'], 'order': 'created_at', 'limit': 2})]
+    call = model.ainvoke
+
+    async def timeout_after_read(messages):
+        if not model.calls:
+            raise TimeoutError()
+        return await call(messages)
+
+    monkeypatch.setattr(model, 'ainvoke', timeout_after_read)
+    res = await client.post(path + '/messages', json={'database_id': profile, 'content': '查最近两条订单备注'})
+    assert res.status_code == 200
+    assert res.json()['query_results'][0]['rows'] == [[None], ['receipt-217']]
+    assert '2 行' in res.json()['content']
+    history = await client.get(path)
+    assert 'receipt-217' not in history.text and history.json()['messages'][-1]['tool_runs'][0]['succeeded']
+
+
+async def test_count_rejects_restricted_filter_and_keeps_private_parameters_out_of_audit(chat, orders):
+    client, model, path, _ = chat
+    profile, table = orders
+    model.calls = [('database_count_rows', {**table, 'condition': {'field': 'password', 'op': 'eq', 'value': 'private-marker'}})]
+    res = await client.post(path + '/messages', json={'database_id': profile, 'content': '统计匹配数'})
+    assert res.status_code == 200
+    assert not res.json()['tool_runs'][0]['succeeded'] and 'private-marker' not in res.text
+    assert 'private-marker' not in str(model.requests)
+
+
+async def test_switching_connections_does_not_reuse_previous_query_context(chat, orders):
+    client, model, path, _ = chat
+    profile, table = orders
+    model.calls = [('database_count_rows', table)]
+    first = await client.post(path + '/messages', json={'database_id': profile, 'content': '统计上一个库的订单'})
+    assert first.status_code == 200 and first.json()['tool_runs'][0]['succeeded']
+    await client.post(path + '/messages', json={'database_id': profile, 'content': '继续查看该表'})
+    assert '统计上一个库的订单' in str(model.requests[-1])
+    other = await client.post('/api/v1/databases', json={'name': '新连接', 'engine': 'mysql', 'host': 'db.test',
+                                                         'database': 'other', 'port': 3306, 'username': 'reader'})
+    await client.post(path + '/messages', json={'database_id': other.json()['id'], 'content': '当前有哪些表'})
+    assert '当前有哪些表' in str(model.requests[-1])
+    assert '统计上一个库的订单' not in str(model.requests[-1]) and 'orders' not in str(model.requests[-1])
+    assert '订单只读库' not in str(model.requests[-1])
+
+
+async def test_database_clarification_is_scoped_even_without_any_tool_calls(chat, orders):
+    client, model, path, _ = chat
+    profile, _ = orders
+    for prompt in ('只讨论本库的销售统计', '上次提到了什么'):
+        reply = await client.post(path + '/messages', json={'database_id': profile, 'content': prompt})
+        assert reply.status_code == 200 and not reply.json()['tool_runs']
+    assert '只讨论本库的销售统计' in str(model.requests[-1])
+    await client.post(path + '/messages', json={'content': '回到主机诊断'})
+    assert '回到主机诊断' in str(model.requests[-1])
+    assert '只讨论本库的销售统计' not in str(model.requests[-1]) and '上次提到了什么' not in str(model.requests[-1])
+    history = (await client.get(path)).json()['messages']
+    assert len(history) == 6 and all(not item['tool_runs'] for item in history)
+
+
+async def test_remote_client_cannot_read_copilot_data_or_invoke_database(chat, orders):
+    _, model, path, app = chat
+    profile, _ = orders
+    async with AsyncClient(transport=ASGITransport(app=app, client=('192.0.2.10', 4321)), base_url='http://localhost') as remote:
+        assert (await remote.post(path + '/messages', json={'database_id': profile, 'content': '列出表'})).status_code == 403
+        assert (await remote.get(path)).status_code == 403
+    assert not model.requests

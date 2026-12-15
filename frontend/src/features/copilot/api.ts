@@ -11,7 +11,12 @@ export const copilotApi = {
   }) => request<CopilotSessionRead>('/api/v1/copilot/sessions', { method: 'POST', body: JSON.stringify(payload) }),
   getCopilotSession: (sessionId: string) => request<CopilotSessionDetailRead>(`/api/v1/copilot/sessions/${sessionId}`),
   deleteCopilotSession: (sessionId: string) => requestVoid(`/api/v1/copilot/sessions/${sessionId}`, { method: 'DELETE' }),
-  sendCopilotMessage: (sessionId: string, payload: { content: string; host_id?: string | null; app_id?: string | null }) =>
+  sendCopilotMessage: (sessionId: string, payload: {
+    content: string;
+    host_id?: string | null;
+    app_id?: string | null;
+    database_id?: string;
+  }) =>
     request<CopilotMessageRead>(`/api/v1/copilot/sessions/${sessionId}/messages`, {
       method: 'POST',
       body: JSON.stringify(payload),

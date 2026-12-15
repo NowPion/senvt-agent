@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
+import { engines } from '../databases/api';
 import { localTime } from '../incidents/labels';
 import { useTargets } from '../incidents/useTargets';
 import { useConversation, type ChatLink } from './useConversation';
@@ -10,15 +11,27 @@ const props = defineProps<ChatLink>();
 const emit = defineEmits<{ select: [id: string, replace?: boolean] }>();
 const { apps, hosts, errors, load, loading: loadingTargets } = useTargets(false);
 const {
-  sessions, active, draft, hostId, appId, listError, error, listing, loading, failedId,
-  deleting, sending, deciding, busy, requiresNewSession, loadList, open, newChat, remove, send, decide,
+  sessions, active, draft, hostId, appId, databaseId, databases, databaseState, loadDatabases,
+  listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession,
+  loadList, open, newChat, remove, send, decide,
 } = useConversation(props, (id, replace) => emit('select', id, replace));
+const containerName = computed(() => {
+  const app = apps.value.find(item => item.id === appId.value);
+  if (app?.target_type === 'docker_compose' && app.healthcheck_url?.startsWith('docker://')) {
+    return app.healthcheck_url.slice('docker://'.length);
+  }
+});
+const selectedDatabase = computed(() => databases.value.find(item => item.id === databaseId.value));
+const latest = { icon: 'databases', label: '查询所选库中 orders 表的最新 10 条记录' } as const;
 const prompts = [
   { icon: 'chart', label: '巡检 Docker 容器、负载、内存和磁盘状态' },
   { icon: 'logs', label: '检查本机 80 端口的 HTTP 响应与反向代理日志' },
   { icon: 'terminal', label: '查看主机监听端口与高占用进程' },
   { icon: 'apps', label: '分析容器运行状态，列出潜在风险和优化建议' },
+  { icon: 'logs', label: '查看应用进程与最近的错误日志' },
+  latest,
 ] as const;
+const databasePrompts = [latest, { icon: 'chart', label: '统计 orders 表中 status 为 pending 的记录数' }] as const;
 const historyOpen = ref(true);
 const historyAction = computed(() => historyOpen.value ? '收起历史对话' : '展开历史对话');
 const scrollArea = ref<HTMLElement>();
@@ -107,7 +120,7 @@ function submit(event?: KeyboardEvent) {
         <el-button v-if="active" :disabled="busy" @click="open(active.id)">刷新对话</el-button>
       </div>
       <div class="targets space-y-2 p-4">
-        <div class="grid gap-3 sm:grid-cols-2">
+        <div class="grid gap-x-3 gap-y-2 sm:grid-cols-2 xl:grid-cols-[1fr_1fr_minmax(0,1.25fr)]">
           <label>目标主机
             <el-select v-model="hostId" :disabled="busy || !!appId" clearable filterable placeholder="选择目标主机" aria-label="目标主机">
               <el-option v-for="host in hosts" :key="host.id" :value="host.id" :label="`${host.name} (${host.ip} / ${host.env})`" />
@@ -118,7 +131,30 @@ function submit(event?: KeyboardEvent) {
               <el-option v-for="application in apps" :key="application.id" :value="application.id" :label="`${application.name} (${application.env})`" />
             </el-select>
           </label>
+          <div class="database-target min-w-0 sm:col-span-2 xl:col-span-1">
+            <div class="flex flex-wrap items-center justify-between gap-x-2">
+              <label for="copilot-database">只读数据库（可选）</label>
+              <a href="/databases" class="text-[var(--accent)] hover:underline">管理数据库</a>
+            </div>
+            <div class="flex items-center gap-2">
+              <select id="copilot-database" v-model="databaseId" aria-label="只读数据库" autocomplete="off"
+                :disabled="busy || !databases.length" :aria-describedby="selectedDatabase ? 'database-scope' : undefined">
+                <option value="">{{ databaseState === 'loading' ? '正在加载数据库…' : databaseState === 'failed' ? '数据库列表加载失败'
+                  : databases.length ? '不使用数据库' : '暂无可用数据库' }}</option>
+                <option v-for="db in databases" :key="db.id" :value="db.id">
+                  {{ db.name }} · {{ db.database }} · {{ engines[db.engine] }}{{ db.name === containerName ? '（与容器同名）' : '' }}
+                </option>
+              </select>
+              <button v-if="databaseId" type="button" aria-label="清除数据库" :disabled="busy" @click="databaseId = ''">清除</button>
+              <button v-if="databaseState === 'failed'" type="button" aria-label="重试加载数据库" @click="loadDatabases()">重试</button>
+            </div>
+          </div>
         </div>
+        <p v-if="selectedDatabase" id="database-scope" class="muted text-sm" role="status">
+          本轮仅只读查询 {{ selectedDatabase.name }}（{{ selectedDatabase.database }} · {{ engines[selectedDatabase.engine] }}），支持条件筛选、计数和最新记录，最多 10 列 / 20 行。
+          明细仅在本页临时显示。清除数据库后恢复主机和应用工具。
+        </p>
+        <p v-else-if="databaseState === 'ready' && !databases.length" class="muted text-sm">请在数据库管理中登记 MySQL 或 PostgreSQL 连接并填写库名。</p>
         <p v-if="requiresNewSession" class="muted text-sm">目标绑定已变更，发送时会新建对话，原对话保留在历史记录中。</p>
         <p v-else-if="targetChanged" class="muted text-sm">目标变更将在发送后生效。历史审批仍对应原目标，请先核对。</p>
         <p v-if="unavailable && !loadingTargets" role="alert" class="text-[var(--danger)]">目标不可用，请重新选择主机或应用。</p>
@@ -128,9 +164,9 @@ function submit(event?: KeyboardEvent) {
         <p v-if="loading && !active" class="empty-state" role="status">正在加载对话…</p>
         <div v-else-if="!active?.messages.length && !failedId && !sending" class="suggestions">
           <AppIcon name="copilot" />
-          <h3>选择巡检问题，编辑后发送</h3>
+          <h3>{{ selectedDatabase ? '选择查询问题，按实际表名和字段编辑后发送' : '选择巡检问题，编辑后发送' }}</h3>
           <div class="grid w-full gap-3 sm:grid-cols-2">
-            <button v-for="prompt in prompts" :key="prompt.label" class="prompt" @click="draft = prompt.label">
+            <button v-for="prompt in selectedDatabase ? databasePrompts : prompts" :key="prompt.label" class="prompt" @click="draft = prompt.label">
               <AppIcon :name="prompt.icon" />{{ prompt.label }}
             </button>
           </div>
@@ -167,7 +203,13 @@ function submit(event?: KeyboardEvent) {
 .session > button:first-child { border-radius:inherit }
 .session > button:first-child:focus-visible { outline-offset:-2px }
 .targets, .composer { overflow-wrap:anywhere }
-.targets label { display:grid; color:var(--muted); font-size:.8125rem; gap:6px; min-width:0 }
+.targets label, .database-target { display:grid; grid-template-columns:minmax(0,1fr); color:var(--muted); font-size:.8125rem; gap:6px; min-width:0 }
+.database-target select { min-width:0; width:100%; height:38px; padding:0 10px; border:1px solid var(--line); border-radius:var(--control-radius); background:var(--soft); color:var(--ink); font-size:.875rem; text-overflow:ellipsis }
+.database-target select:disabled { color:var(--muted) }
+.database-target button { flex:none; color:var(--accent); min-height:38px; padding-inline:4px }
+@media (max-width:767px) {
+  .database-target select, .database-target button { height:44px; font-size:1rem }
+}
 .messages { min-height:16rem; max-height:max(54dvh, 300px); overflow-y:auto }
 .messages:has(.suggestions) { max-height:none }
 .suggestions { display:grid; align-content:center; justify-items:center; min-height:100%; max-width:48rem; margin:0 auto; gap:14px }
