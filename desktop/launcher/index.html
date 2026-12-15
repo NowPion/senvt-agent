@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>senvt-agent · 连接工作台</title>
+    <link rel="stylesheet" href="/launcher.css" />
+  </head>
+  <body>
+    <main>
+      <header><img src="/logo.png" alt="" width="42" height="42" />senvt-agent</header>
+      <section id="offline">
+        <h1>未连接到本机后端</h1>
+        <p>请启动 FastAPI 服务。服务就绪后，工作台会自动打开。</p>
+      </section>
+      <section id="unready">
+        <h1>后端尚未就绪</h1>
+        <p>请检查 PostgreSQL、Redis 和后台任务的运行状态。</p>
+      </section>
+      <section id="missing">
+        <h1>工作台页面不可用</h1>
+        <p>请在项目的 frontend 目录运行 <code>pnpm build</code>，并确认已启动支持网页托管的后端版本。</p>
+      </section>
+      <section class="initial">
+        <h1>正在连接工作台…</h1>
+        <p>正在检查本机服务和工作台页面。</p>
+      </section>
+      <footer><code>127.0.0.1:8000</code><a href="/retry">重新连接</a></footer>
+    </main>
+  </body>
+</html>

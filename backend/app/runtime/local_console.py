@@ -1,10 +1,22 @@
+import re
+from pathlib import Path
 from urllib.parse import urlsplit
 
+from starlette.applications import Starlette
 from starlette.datastructures import Headers
-from starlette.responses import JSONResponse
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 
+FRONTEND_DIST = Path(__file__).resolve().parents[3] / 'frontend' / 'dist'
+# Keep history routes explicit: /assets is a Vue page, /assets/<file> is a Vite resource.
+_PAGES = (
+    '/', '/index.html', '/apps', '/workbench', '/inspections', '/monitor', '/alerts', '/system',
+    '/projects', '/terminal', '/logs', '/schedules', '/databases', '/automation', '/hosts', '/assets', '/approvals',
+)
+_ASSET_TYPES = {'.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png'}
 _LOCAL = {'localhost', '127.0.0.1', '::1'}
 _PERSONAL = {'terminal', 'logs', 'databases', 'copilot', 'schedules', 'monitor', 'automation', 'alerts', 'system', 'projects'}
 
@@ -32,6 +44,38 @@ def _allowed(scope: Scope, personal: bool) -> bool:
                 and not address.fragment and not address.query and address.port != 0)
     except ValueError:
         return False
+
+
+def _serve_frontend(request: Request) -> FileResponse:
+    if not _allowed(request.scope, personal=True):
+        raise HTTPException(403, '请从本机同源控制台访问')
+
+    name = request.path_params.get('filename')
+    if name is None:
+        path = FRONTEND_DIST / 'index.html'
+        media_type = 'text/html'
+        headers = {'X-Senvt-Console': '1', 'Cache-Control': 'no-store'}
+    else:
+        if not re.fullmatch(r'[\w-]+(?:\.[\w-]+)+', name, re.ASCII):
+            raise HTTPException(404)
+        path = FRONTEND_DIST / 'assets' / name
+        if path.suffix not in _ASSET_TYPES:
+            raise HTTPException(404)
+        media_type = _ASSET_TYPES[path.suffix]
+        headers = {}
+
+    # Reject links anywhere in the build tree, even when they point back inside it.
+    try:
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise HTTPException(404)
+    except (OSError, RuntimeError):
+        raise HTTPException(404) from None
+    return FileResponse(path, media_type=media_type, headers=headers)
+
+
+def register_frontend(app: Starlette) -> None:
+    for path in (*_PAGES, '/assets/{filename}'):
+        app.add_route(path, _serve_frontend, methods=['GET', 'HEAD'], include_in_schema=False)
 
 
 class LocalConsole:

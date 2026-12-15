@@ -21,7 +21,7 @@ from app.api import overview as overview_api
 from app.api import metrics as metrics_api
 from app.runtime.container import AppContainer
 from app.runtime.events import TraceEventBroker
-from app.runtime.local_console import LocalConsole
+from app.runtime.local_console import LocalConsole, register_frontend
 from app.runtime.lifespan import application_lifespan
 from app.approvals import models as _approval_models  # noqa: F401
 from app.approvals.service import ApprovalService
@@ -185,4 +185,5 @@ def create_app(
     fastapi_app.include_router(metrics_api.router)
     for module in (terminal, logs, monitor, databases, schedules, automation, alerts, system, projects):
         fastapi_app.include_router(module.router)
+    register_frontend(fastapi_app)
     return fastapi_app

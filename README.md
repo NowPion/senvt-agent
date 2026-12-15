@@ -69,6 +69,23 @@ make install
 - 访问 [就绪检查](http://127.0.0.1:8000/readyz) 或执行 `curl -fsS http://127.0.0.1:8000/readyz`。正常时 `status` 为 `ready`。
 - [系统状态](http://127.0.0.1:5173/system) 可查看依赖、后台心跳、队列积压和模型配置。[API 文档](http://127.0.0.1:8000/docs) 列出了接口和参数。
 
+### Windows 桌面端
+
+双击 `desktop/dist/senvt-agent.exe` 打开工作台。Windows x64 需要 WebView2 Runtime。桌面端使用已有的 [FastAPI 服务](http://127.0.0.1:8000/)，与浏览器共用资产、会话和后台任务。请保持该服务及其依赖运行。客户端不启动 Python、Docker 或第二个 Worker，无需启动 Vite。
+
+- 启动时检查 `/readyz` 和工作台入口，未就绪时每 10 秒重试，也可点击「重新连接」。连接后每 30 秒检查服务和告警。已有工作台断线时保留当前页面。托盘的「重新连接并刷新」会重新加载首页，请先保存编辑内容。
+- 最小化或关闭窗口后应用留在系统托盘。单击托盘图标或再次打开程序恢复原窗口。右键托盘可切换「开机自启」或选择「退出桌面端」。自启仅启动客户端，默认关闭。移动 EXE 前请先取消自启，移到新位置后再按需开启。
+- 首次读取活跃告警只建立基线。后续仅对新增的未静默告警数量和连接状态变化发出通知。通知显示受 Windows 通知权限、应用注册和勿扰设置影响。
+
+**从源码构建**需要安装前端依赖、稳定版 Rust MSVC 工具链、Visual Studio C++ 构建工具和 Windows SDK。退出运行中的桌面端后，在仓库根目录执行以下命令。
+
+```sh
+npm --prefix desktop test
+npm --prefix desktop run build
+```
+
+构建会更新后端托管的 `frontend/dist`，并把 Windows 客户端复制到 `desktop/dist/senvt-agent.exe`。只更新 Vue 业务页面时执行 `npm --prefix frontend run build` 然后刷新工作台。只改桌面功能时执行 `npm --prefix desktop run build:client`。新增前端路由或构建资源类型时，请同步更新 `backend/app/runtime/local_console.py` 中的允许列表。
+
 ## 接入第一台主机
 
 1. 在 **基础设施** 添加一台 Linux 主机，选择环境和权限合适的 SSH 账号。执行连通探测，通过可信渠道核对主机指纹。

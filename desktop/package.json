@@ -1,0 +1,9 @@
+{
+  "name": "senvt-agent-desktop",
+  "private": true,
+  "scripts": {
+    "build": "npm --prefix ../frontend run build && npm run build:client",
+    "build:client": "cargo build --manifest-path src-tauri/Cargo.toml --release --locked && node package.mjs",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml --release --locked"
+  }
+}

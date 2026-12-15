@@ -1,0 +1,18 @@
+:root { color-scheme:light dark; font:16px/1.6 system-ui, 'Microsoft YaHei', sans-serif; color:#18181c; background:#f2f2f7; --muted:#63636e; --surface:#fff }
+@media (prefers-color-scheme:dark) {
+  :root { background:#101012; color:#f6f6fa; --muted:#b2b2be; --surface:#1c1c1e }
+}
+body { margin:0; display:grid; min-height:100vh; place-items:center }
+main { width:min(440px, 80vw); background:var(--surface); padding:36px; border-radius:20px; box-shadow:0 2px 12px #18181c0d }
+header, footer { display:flex; gap:12px; align-items:center }
+header { font-size:21px; font-weight:650; letter-spacing:-.6px }
+img { border-radius:12px }
+section { display:none }
+section:target, .initial { display:block }
+section:target ~ .initial { display:none }
+h1 { margin:32px 0 8px; font-size:24px }
+p, footer { color:var(--muted); margin:0 }
+footer { margin-top:32px; justify-content:space-between }
+a { padding:9px 18px; border-radius:12px; background:#0064d8; font-weight:550; color:white; text-decoration:none }
+a:hover { background:#005dc8 }
+a:focus-visible { outline:3px solid #66b1ff; outline-offset:3px }
