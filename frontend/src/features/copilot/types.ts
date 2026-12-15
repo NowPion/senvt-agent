@@ -33,6 +33,7 @@ export interface CopilotSessionRead {
 }
 
 export interface CopilotQueryResult {
+  filter_label?: string;
   source: string;
   schema_name: string;
   table: string;

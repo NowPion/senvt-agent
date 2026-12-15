@@ -21,7 +21,7 @@ from app.approvals.service import ApprovalService, StructuredActionPayload
 from app.assets.models import AssetHost, EnvironmentType
 from app.assets.service import AssetService
 from app.config import Settings
-from app.copilot.database import DATABASE_GUIDE, DatabaseTurn, QueryResult, needs_database
+from app.copilot.database import DATABASE_GUIDE, DatabaseTurn, QueryResult, ambiguous_user_followup, needs_database
 from app.copilot.models import CopilotMessage, CopilotSession
 from app.db import required, utcnow
 from app.deployments.models import Application
@@ -384,7 +384,7 @@ class CopilotService:
 
         guide = not database and needs_database(clean_text)
         if database:
-            tools = database.tools()
+            tools = database.tools(clean_text)
         elif not guide and chat_session.host_id is not None:
             host_obj = await session.get(AssetHost, chat_session.host_id)
             if host_obj is not None:
@@ -428,7 +428,8 @@ class CopilotService:
                 .order_by(CopilotMessage.created_at.desc())
                 .limit(11)
             )
-            for h in reversed(_history_for_target([user_msg, *history])):
+            scoped_history = _history_for_target([user_msg, *history])
+            for h in reversed(scoped_history):
                 if h.role == 'user':
                     messages.append(HumanMessage(content=h.content))
                 else:
@@ -443,8 +444,10 @@ class CopilotService:
             calls_used = 0
             seen_ids: set[str] = set()
             last_text = ''
+            if database and len(scoped_history) > 1 and ambiguous_user_followup(clean_text, scoped_history[1].tool_runs or []):
+                last_text = '你想查看用户资料，还是这些用户的订单记录？'
 
-            while calls_used < self.max_tool_calls:
+            while not last_text and calls_used < self.max_tool_calls:
                 try:
                     ai_msg = await bound.ainvoke(messages)
                 except (OpenAIError, TimeoutError):
@@ -526,6 +529,9 @@ class CopilotService:
                     )
                     messages.append(ToolMessage(tool_call_id=call['id'], content=out))
 
+                if database and database.answer and not invalid_calls and all(run.succeeded for run in tool_runs):
+                    last_text = database.answer
+                    break
                 for call in invalid_calls:
                     messages.append(_tool_error(call['id'], '工具参数不是有效的 JSON，本次未执行。'))
                 if not raw_calls:
@@ -543,7 +549,9 @@ class CopilotService:
                 if _PROGRESS_ONLY.fullmatch(last_text):
                     last_text = ''
 
-            if last_text:
+            if database and database.clarification and not database.results:
+                reply_text = database.clarification
+            elif last_text:
                 reply_text = last_text
             elif created_ticket_ids:
                 reply_text = '已生成审批工单，等待确认，尚未执行变更。'

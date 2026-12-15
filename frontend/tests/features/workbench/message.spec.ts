@@ -61,6 +61,20 @@ describe('工作台对话正文', () => {
     expect(view.text()).toContain('暂无记录');
   });
 
+  it('labels each live ID result, including empty groups, and explains missing historical rows', () => {
+    const result = { source: '业务库', schema_name: 'public', table: 'users', columns: ['username'],
+      order: 'id', descending: false, more: false, truncated: false };
+    const run = { tool_name: 'database_query_rows', output: '{"returned":1}', args: {}, succeeded: true, duration_ms: 2 };
+    const live = renderMessage('查询完成', { tool_runs: [run], query_results: [
+      { ...result, filter_label: 'id = 8', rows: [['demo']] }, { ...result, filter_label: 'id = 3', rows: [] },
+    ] });
+    expect(live.text()).toMatch(/id = 8.*demo.*id = 3.*暂无记录/);
+    expect(live.text()).not.toContain('重新查询');
+    const history = renderMessage('查询完成', { tool_runs: [run], query_results: [] });
+    expect(history.text()).toMatch(/明细.*重新查询/);
+    expect(renderMessage('失败', { tool_runs: [{ ...run, succeeded: false }] }).text()).not.toContain('重新查询');
+  });
+
   it('distinguishes assistant prose from user input and raw tool output', async () => {
     const literal = '## 原文 **保留** <code>log</code>';
     const user = renderMessage(literal, { role: 'user' });

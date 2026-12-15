@@ -101,6 +101,118 @@ async def test_selected_database_queries_real_rows_but_keeps_values_out_of_model
     assert 'receipt-217' not in str(model.requests)
 
 
+@pytest.mark.parametrize('size,more', [(49, False), (200, True)])
+async def test_plain_table_listing_uses_one_catalog_read_and_reports_real_limit(chat, orders, monkeypatch, size, more):
+    from app.operations.databases.access import DatabaseReader
+    from app.operations.databases.query import Search
+
+    client, model, path, _ = chat
+    profile, _ = orders
+    reads = []
+
+    async def catalog(reader, body):
+        assert isinstance(body, Search)
+        reads.append(body.search)
+        return {'tables': [{'schema_name': 'market', 'table': f'item_{i:03d}'} for i in range(size)], 'more': more}
+
+    monkeypatch.setattr(DatabaseReader, 'query', catalog)
+    model.calls = [('database_list_tables', {}), ('database_list_tables', {'search': 'item'}),
+                   ('database_list_tables', {})]
+    result = await client.post(path + '/messages', json={'database_id': profile, 'content': '查看数据库里有什么表'})
+    assert result.status_code == 200 and reads == ['']
+    data = result.json()
+    assert len(data['tool_runs']) == 1
+    assert 'item_000' in data['content'] and f'item_{size-1:03d}' in data['content']
+    assert ('前 200 张' if more else '49 张') in data['content']
+    assert ('缩小' in data['content']) == more
+    assert '已观察到' not in data['content']
+
+
+async def test_multi_id_lookup_maps_actual_filters_in_question_order_and_stops_retries(chat, orders, db_session):
+    client, model, path, _ = chat
+    profile, table = orders
+    users = dict(table, table='users')
+    await db_session.execute(text('CREATE TABLE users (id integer primary key, username varchar(50))'))
+    await db_session.execute(text("INSERT INTO users VALUES (8, 'private-name')"))
+    await db_session.commit()
+
+    def lookup(value, limit):
+        return ('database_query_rows', {**users, 'columns': ['username'], 'order': 'id', 'limit': limit,
+                                        'condition': {'field': 'id', 'op': 'eq', 'value': value}})
+
+    model.calls = [('database_list_tables', {'search': 'users'}), ('database_describe_table', users),
+                   lookup('3', 10), lookup('8', 10), lookup('3', 1), lookup('8', 1)]
+    result = await client.post(path + '/messages', json={'database_id': profile, 'content': '我需要的是 用户id 为 8 ，3  的 用户信息'})
+    assert result.status_code == 200
+    data = result.json()
+    assert len(data['tool_runs']) == 4
+    assert [(group['filter_label'], group['rows']) for group in data['query_results']] == [
+        ('id = 8', [['private-name']]), ('id = 3', []),
+    ]
+    assert 'users' in data['content'] and '1 行' in data['content'] and '0 行' in data['content']
+    assert '无法确认' not in data['content']
+    history = (await client.get(path)).json()['messages'][-1]
+    assert not history['query_results'] and 'private-name' not in str(history) + str(model.requests)
+    assert 'id = 8' not in str(history) + str(model.requests)
+    assert all('value' not in r['args'].get('condition', {}) for r in history['tool_runs'])
+    assert '"question_id_position": 2' in history['tool_runs'][2]['output']
+
+
+async def test_bare_user_id_followup_after_orders_clarifies_before_reading(chat, orders):
+    client, model, path, _ = chat
+    profile, table = orders
+    model.calls = [('database_query_rows', {**table, 'columns': ['id'], 'order': 'id'})]
+    first = await client.post(path + '/messages', json={'database_id': profile, 'content': '看订单信息'})
+    assert first.json()['query_results']
+    model.calls = [('database_query_rows', {**table, 'columns': ['id'], 'order': 'id'})]
+    reply = (await client.post(path + '/messages', json={
+        'database_id': profile, 'content': '查看一下 \tuser_id 为 8 ，3 的信息',
+    })).json()
+    assert not reply['tool_runs'] and not reply['query_results']
+    assert '用户资料' in reply['content'] and '订单' in reply['content']
+
+
+async def test_question_about_users_does_not_accept_orders_as_user_details(chat, orders):
+    client, model, path, _ = chat
+    profile, table = orders
+    model.calls = [('database_query_rows', {**table, 'columns': ['id'], 'order': 'id',
+                    'condition': {'field': 'id', 'op': 'eq', 'value': value}}) for value in ('2', '3')]
+    result = await client.post(path + '/messages', json={'database_id': profile, 'content': '用户id 为 2，3 的用户信息'})
+    data = result.json()
+    assert not data['query_results'] and '用户' in data['content']
+    assert not any(run['succeeded'] for run in data['tool_runs'] if run['tool_name'] == 'database_query_rows')
+
+
+async def test_duplicate_reads_in_batch_do_not_duplicate_details_or_confuse_unrelated_filters(chat, orders, monkeypatch):
+    from app.operations.databases.access import DatabaseReader
+
+    client, model, path, _ = chat
+    profile, table = orders
+    original = DatabaseReader.query
+    reads = []
+
+    async def capture(reader, body):
+        reads.append(body)
+        return await original(reader, body)
+
+    async def request(messages):
+        model.requests.append(list(messages))
+        if isinstance(messages[-1], ToolMessage):
+            return AIMessage(content='已完成筛选。')
+        calls = [{'id': str(i), 'name': 'database_query_rows', 'args': {**table, 'columns': ['id'], 'order': 'id',
+                  'condition': {'field': 'status', 'op': 'eq', 'value': value}}}
+                 for i, value in enumerate(('draft', 'draft', 'shipped'))]
+        return AIMessage(content='', tool_calls=calls)
+
+    monkeypatch.setattr(DatabaseReader, 'query', capture)
+    monkeypatch.setattr(model, 'ainvoke', request)
+    data = (await client.post(path + '/messages', json={'database_id': profile, 'content': '看两组订单'})).json()
+    assert len(reads) == 2 and len(data['query_results']) == 2
+    assert [len(r['rows']) for r in data['query_results']] == [1, 3]
+    assert [m.tool_call_id for m in model.requests[-1] if isinstance(m, ToolMessage)] == ['0', '1', '2']
+    assert 'shipped' not in str(model.requests) and 'draft' not in str(data)
+
+
 async def test_no_database_binding_guides_user_instead_of_reading_host_files(chat, sample_prod_host):
     client, model, path, _ = chat
     response = await client.post(path + '/messages', json={'host_id': str(sample_prod_host.id),

@@ -20,9 +20,12 @@ const failed = computed(() => props.message.tool_runs.filter((run) => !run.succe
         <strong>运维助手</strong><time>{{ localTime(message.created_at) }}</time><span>{{ formatDuration(message.duration_ms) }}</span>
       </div>
       <AssistantReply v-if="message.content" :content="message.content" />
+      <p v-if="!message.query_results?.length && message.tool_runs.some(run => run.succeeded && run.tool_name === 'database_query_rows')"
+        class="muted text-sm">历史对话只保存查询摘要，行明细仅在查询时显示。如需查看当前数据，请选中原数据库后重新查询。</p>
       <section v-for="(result, index) in message.query_results" :key="index" class="min-w-0 space-y-1 text-sm">
         <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
           <strong>{{ result.source }} · {{ result.schema_name ? `${result.schema_name}.` : '' }}{{ result.table }}</strong>
+          <code v-if="result.filter_label" class="text-[var(--accent)]">{{ result.filter_label }}</code>
           <span v-if="result.order" class="muted">按 {{ result.order }} {{ result.descending ? '降序' : '升序' }}</span>
           <span v-if="result.more" class="muted">还有更多记录</span>
           <span v-if="result.truncated" class="text-[var(--warning)]">结果已截断</span>
