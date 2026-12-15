@@ -38,7 +38,8 @@ async def connect(profile: DatabaseConnection, password: str, *, ssh: DatabaseSS
             loop = _SocketLoop(open_socket, host, profile.port)
         connection = await asyncpg.connect(
             host=host, port=profile.port, user=profile.username, password=password, loop=loop,
-            database=profile.database, ssl=context or False, timeout=4, command_timeout=4,
+            database=profile.database, ssl=context or False, direct_tls=False if ssh else None,
+            timeout=4, command_timeout=4,
             server_settings={'application_name': 'senvt-monitor', 'default_transaction_read_only': 'on',
                              'search_path': 'pg_catalog', 'statement_timeout': '3000'},
         )

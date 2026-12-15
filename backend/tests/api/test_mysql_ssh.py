@@ -325,7 +325,33 @@ async def test_postgres_ssh_probes_catalog_queries_and_cancellation(console, tar
     assert len(remote.commands) == (5 if mode == 'container' else 0)
 
 
+async def test_mysql_ssh_channel_does_not_consume_handshake_budget(console, target, remote, driver, monkeypatch):
+    client, _ = console
+    profile = (await client.post(BASE, json=target)).json()
+    endpoint = f"{BASE}/{profile['id']}/test"
+    timeout = asyncio.timeout
+    waiting_for_hello = False
+    original = remote.open_connection
+
+    @asynccontextmanager
+    async def monitor_timeout(delay):
+        nonlocal waiting_for_hello
+        async with timeout(delay):
+            if delay == 6:
+                waiting_for_hello = True
+            yield
+
+    async def open_channel(host, port):
+        assert not waiting_for_hello
+        return await original(host, port)
+
+    monkeypatch.setattr(remote, 'open_connection', open_channel)
+    monkeypatch.setattr(asyncio, 'timeout', monitor_timeout)
+    assert (await client.post(endpoint)).status_code == 200 and waiting_for_hello
+
+
 async def test_postgres_sslrequest_uses_bound_name_on_the_tunnel(console, target, remote, monkeypatch, pin_dir):
+    monkeypatch.setenv('PGSSLNEGOTIATION', 'direct')
     client, _ = console
     saved = await client.post(BASE, json=dict(target, engine='postgresql', port=5432))
     assert saved.status_code == 201

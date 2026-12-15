@@ -52,8 +52,9 @@ async def connect(profile: DatabaseConnection, password: str, *, ssh: DatabaseSS
         open_socket = await stack.enter_async_context(ssh.tunnel(profile)) if ssh else None
         stack.callback(connection.close)
         if open_socket:
+            sock = await open_socket()
             async with asyncio.timeout(6):
-                await connection.connect_socket(await open_socket())
+                await connection.connect_socket(sock)
         else:
             await connection._connect()
         async with connection.cursor() as cursor:

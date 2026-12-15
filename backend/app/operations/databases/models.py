@@ -75,6 +75,10 @@ class SSHRoute(BaseModel):
         return self
 
 
+def valid_public_text(value: str) -> bool:
+    return value.isprintable() and value.strip() == value and scrub_sensitive_text(value) == value and '://' not in value
+
+
 class Profile(BaseModel):
     model_config = ConfigDict(extra='forbid', from_attributes=True)
     ssh: SSHRoute | None = None
@@ -89,7 +93,7 @@ class Profile(BaseModel):
     @field_validator('name', 'host', 'username', 'database')
     @classmethod
     def public_text(cls, value: str) -> str:
-        if not value.isprintable() or value.strip() != value or scrub_sensitive_text(value) != value or '://' in value:
+        if not valid_public_text(value):
             raise ValueError('请检查公开字段，不可包含凭据或连接串')
         return value
 

@@ -66,6 +66,33 @@ async def test_invalid_profile_never_reflects_raw_body(client):
     assert (await client.get(BASE)).json() == []
 
 
+async def test_postgres_catalog_uses_connection_names_not_sql_identifier_rules(client, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    names = ['orders-prod', '2026_orders', 'shop team', 'orders-prod', 'sys', 'bad\nname', 'token=hidden-value', '']
+
+    class Catalog:
+        async def fetch(self, statement):
+            assert 'datallowconn' in statement and 'NOT datistemplate' in statement
+            assert "has_database_privilege(oid, 'CONNECT')" in statement
+            return [{'name': name} for name in names]
+
+    @asynccontextmanager
+    async def connect(profile, password, *, ssh):
+        assert profile.database == 'orders-prod'
+        yield Catalog()
+
+    monkeypatch.setattr(postgres, 'connect', connect)
+    profile = (await client.post(BASE, json=dict(CONNECTION, database='orders-prod'))).json()
+    endpoint = f"{BASE}/{profile['id']}/sync-databases"
+    synced = await client.post(endpoint)
+    assert synced.json()['available_databases'] == ['2026_orders', 'orders-prod', 'shop team', 'sys']
+    assert 'hidden-value' not in synced.text
+    names[:] = [f'db_{i}' for i in range(201)]
+    assert (await client.post(endpoint)).status_code == 422
+    assert (await client.get(BASE)).json() == [synced.json()]
+
+
 async def test_postgres_on_isolated_test_database(client, db_session):
     url = make_url(Settings().test_database_url.get_secret_value())
     schema, pid, _ = (await db_session.execute(text("SELECT current_schema(), pg_backend_pid(), 'private-literal'"))).one()

@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, OnErrorOmit, TypeAdapter
 
 from app.security.vault import scrub_sensitive_text
 from . import mysql, postgres
-from .models import DatabaseConnection
+from .models import DatabaseConnection, valid_public_text
 from .ssh import DatabaseSSHRoute
 
 
@@ -111,9 +111,11 @@ async def database_names(profile: DatabaseConnection, password: str, *, ssh: Dat
         raise HTTPException(422, '仅 MySQL 和 PostgreSQL 连接支持同步库名')
     if len(rows) > 200:
         raise HTTPException(422, '可见数据库超过 200 个，请缩小只读账号的授权范围后重试')
+    if profile.engine == 'postgresql':
+        # Passed as a connection parameter, never interpolated into SQL identifiers.
+        return sorted({name for row in rows if (name := row['name']) and len(name) <= 128 and valid_public_text(name)})
     names = _DATABASE_NAMES.validate_python([row['name'] for row in rows])
-    return sorted({name for name in names if scrub_sensitive_text(name) == name
-                   and (profile.engine != 'mysql' or name.lower() not in _MY_SYSTEM_DATABASES)})
+    return sorted({name for name in names if name.lower() not in _MY_SYSTEM_DATABASES and scrub_sensitive_text(name) == name})
 
 
 async def read(profile: DatabaseConnection, password: str, body: Search | Table, *, ssh: DatabaseSSHRoute | None = None) -> dict:
