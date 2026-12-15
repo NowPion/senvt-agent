@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from app.agents.graph import DiagnosisRunner
@@ -23,6 +23,7 @@ class AppContainer:
     executor: ControlledExecutor
     ingest_service: IncidentIngestService
     diagnosis_runner: DiagnosisRunner
+    database_tls_key: bytes = field(repr=False)
     webhook_token: str
     trace_broker: TraceEventBroker
     host_ops_service: HostOpsService

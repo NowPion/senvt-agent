@@ -179,6 +179,7 @@ async function save() {
       </label>
       <label class="choice"><input v-model="fields.tls" type="checkbox" />使用 TLS，验证证书和{{ container ? '服务器名称（默认使用容器名）' : ssh ? '原目标地址' : '主机名' }}</label>
       <p v-if="!fields.tls" class="warning">{{ ssh ? `SSH 主机到 ${engines[fields.engine]} 的连接未使用 TLS。` : '连接未加密，' }}密码和诊断信息可能在网络中暴露。仅在可信网络使用。</p>
+      <p v-else-if="container" class="muted">测试连接时如需信任证书，请先通过可信渠道核实数据库证书指纹。确认后会自动重试。{{ redis ? '' : '重试成功后会同步库名。' }}</p>
       <p v-if="requireDecision" class="warning" role="status">连接方式、目标、账号或 TLS 设置有变化，请重新填写密码或勾选清除已存密码。</p>
       <p class="muted">密码由本机密钥加密保存。保存后可单独测试连接，不会自动访问数据库。</p>
       <p v-if="error" role="alert" class="text-[var(--danger)]">{{ error }}</p>

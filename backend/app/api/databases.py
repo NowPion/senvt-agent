@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Awaitable, Callable
 from uuid import UUID
 
@@ -10,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_container, get_session
 from app.operations.databases import query
 from app.operations.databases.access import DatabaseReader
+from app.operations.databases.enrollment import CertificatePreview, TrustChoice, inspect_certificate, verify_choice
+from app.operations.databases.tls import save_pin
 from app.operations.databases.models import (
     DatabaseCatalog, DatabaseConnection, DatabaseSSH, Probe, Profile, ProfileRead, ProfileWrite, Snapshot, SSHRoute,
 )
@@ -133,6 +136,39 @@ async def sync_databases(profile_id: UUID, response: Response, container: AppCon
             profile.catalog.names = names
         await session.commit()
         return profile
+
+
+@router.post('/{profile_id}/tls/preview', response_model=CertificatePreview)
+async def preview_certificate(profile_id: UUID, response: Response, container: AppContainer = Depends(get_container)):
+    async def preview(reader: DatabaseReader):
+        info, _, _ = await inspect_certificate(reader, container.database_tls_key)
+        return info
+
+    return await _read(profile_id, container, response, preview)
+
+
+@router.post('/{profile_id}/tls/trust', status_code=204)
+async def trust_certificate(profile_id: UUID, body: TrustChoice, response: Response,
+                            container: AppContainer = Depends(get_container)):
+    async def confirm(reader: DatabaseReader):
+        _, previous, pin = await inspect_certificate(reader, container.database_tls_key, body)
+        return reader.ssh, previous, pin
+
+    ssh, previous, pin = await _read(profile_id, container, response, confirm)
+    # No transaction during network I/O. Serialize trust decisions with edits/deletes and recheck the SSH host.
+    async with container.session_factory() as session:
+        profile = await _get(session, profile_id, lock=True)
+        if not profile.ssh or profile.ssh.host_id != pin.host_id:
+            raise HTTPException(409, '数据库 SSH 目标已改变，请重新测试连接')
+        host = await verified_host(session, pin.host_id, lock=True)
+        verify_choice(container.database_tls_key, profile, host, body)
+        # Keep the row lock until publication finishes, even if the HTTP client disconnects.
+        publication = asyncio.create_task(asyncio.to_thread(save_pin, profile, ssh, previous, pin))
+        try:
+            await asyncio.shield(publication)
+        except asyncio.CancelledError:
+            await publication
+            raise
 
 
 @router.post('/{profile_id}/test', response_model=Probe)

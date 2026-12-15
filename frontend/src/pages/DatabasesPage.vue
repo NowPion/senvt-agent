@@ -2,8 +2,12 @@
 import { computed, ref, shallowRef, onBeforeUnmount, onMounted, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../app/api';
+import { ApiError } from '../shared/api/http';
 import type { HostRead } from '../features/assets/types';
-import { connectionLabel, engines, type DatabaseProfile, type DatabaseSnapshot } from '../features/databases/api';
+import {
+  connectionLabel, engines, matchesTlsPreview, type DatabaseProfile, type DatabaseSnapshot, type DatabaseTlsPreview,
+} from '../features/databases/api';
+import DatabaseTlsDialog from '../features/databases/DatabaseTlsDialog.vue';
 import DatabaseEditor from '../features/databases/DatabaseEditor.vue';
 import DatabaseReport from '../features/databases/DatabaseReport.vue';
 import QueryWorkbench from '../features/databases/QueryWorkbench.vue';
@@ -27,6 +31,8 @@ const loadError = ref('');
 const saving = ref(false);
 type Inspection = 'test' | 'status' | 'sync';
 const pending = ref<Inspection | ''>('');
+const progress = ref('');
+const review = shallowRef<{ certificate: DatabaseTlsPreview; resolve: (trust: boolean) => void }>();
 const message = ref('');
 const error = ref('');
 const snapshot = shallowRef<DatabaseSnapshot>();
@@ -34,10 +40,16 @@ const querying = ref(false);
 let request: AbortController | undefined;
 let disposed = false;
 
+function decideTrust(trust: boolean) {
+  review.value?.resolve(trust);
+  review.value = undefined;
+}
 function reset() {
   request?.abort();
+  decideTrust(false);
   request = undefined;
   pending.value = '';
+  progress.value = '';
   message.value = '';
   error.value = '';
   snapshot.value = undefined;
@@ -74,8 +86,12 @@ function start(action: 'new' | 'edit' | 'delete') {
   reset();
   mode.value = action;
 }
-async function loadHosts() {
+let hostRequest: Promise<void> | undefined;
+function loadHosts() {
   if (hostState.value === 'loading') return;
+  hostRequest = fetchHosts();
+}
+async function fetchHosts() {
   hostState.value = 'loading';
   try {
     hosts.value = (await api.listHosts()).filter(host => host.host_key_fingerprint?.trim());
@@ -125,42 +141,83 @@ async function remove() {
     saving.value = false;
   }
 }
+async function verifyCertificate(profile: DatabaseProfile, signal: AbortSignal) {
+  progress.value = '正在读取数据库证书…';
+  const [certificate] = await Promise.all([api.previewDatabaseTls(profile.id, signal), hostRequest]);
+  if (signal.aborted) return false;
+  if (!matchesTlsPreview(certificate, profile, hosts.value)) {
+    throw new Error('证书信息有误或连接目标已变更，请检查连接后重新测试。');
+  }
+  progress.value = '请核实数据库证书指纹';
+  const accepted = await new Promise<boolean>(resolve => { review.value = { certificate, resolve }; });
+  if (!accepted || signal.aborted) return false;
+  progress.value = '正在保存证书指纹…';
+  try {
+    await api.trustDatabaseTls(profile.id, certificate, signal);
+  } catch (cause) {
+    const detail = cause instanceof Error ? `（${cause.message}）` : '';
+    throw new Error(`信任证书失败${detail}，请重新测试连接。`);
+  }
+  return !signal.aborted;
+}
+async function runInspection(action: Inspection, id: string, signal: AbortSignal) {
+  if (action === 'test') {
+    const result = await api.testDatabase(id, signal);
+    if (!signal.aborted) message.value = `连接成功，用时 ${result.latency_ms} ms`;
+  } else if (action === 'sync') {
+    const result = await api.syncDatabaseNames(id, signal);
+    if (signal.aborted) return;
+    const index = profiles.value.findIndex(item => item.id === id);
+    if (index < 0 || result.id !== id) throw new Error('连接已变更，请刷新后重新同步');
+    profiles.value[index] = result;
+    message.value += `${message.value ? '，' : ''}已同步 ${result.available_databases?.length ?? 0} 个业务库`;
+  } else {
+    const result = await api.databaseStatus(id, signal);
+    if (!signal.aborted) snapshot.value = result;
+  }
+}
 async function inspect(action: Inspection) {
-  if (!active.value || pending.value) return;
-  const id = active.value.id;
-  const controller = new AbortController();
-  request = controller;
+  const profile = active.value;
+  if (!profile || pending.value) return;
+  request = new AbortController();
+  const { signal } = request;
   pending.value = action;
+  progress.value = '正在连接数据库…';
   querying.value = false;
   message.value = error.value = '';
   try {
-    if (action === 'test') {
-      const result = await api.testDatabase(id, controller.signal);
-      if (!controller.signal.aborted) message.value = `连接成功，用时 ${result.latency_ms} ms`;
-    } else if (action === 'sync') {
-      const result = await api.syncDatabaseNames(id, controller.signal);
-      if (controller.signal.aborted) return;
-      const index = profiles.value.findIndex(item => item.id === id);
-      if (index < 0 || result.id !== id) throw new Error('连接已变更，请刷新后重新同步');
-      profiles.value[index] = result;
-      message.value = `已同步 ${result.available_databases?.length ?? 0} 个业务库`;
-    } else {
-      const result = await api.databaseStatus(id, controller.signal);
-      if (!controller.signal.aborted) snapshot.value = result;
+    try {
+      await runInspection(action, profile.id, signal);
+      return;
+    } catch (cause) {
+      if (signal.aborted || !profile.tls || profile.ssh?.target !== 'container' ||
+          !(cause instanceof ApiError && cause.databaseTlsVerifyFailed)) throw cause;
+    }
+    if (!await verifyCertificate(profile, signal) || signal.aborted) return;
+    progress.value = '已信任证书，正在重试…';
+    await runInspection(action, profile.id, signal);
+    if (!signal.aborted && action === 'test' && profile.engine !== 'redis') {
+      progress.value = `${message.value}，正在同步库名…`;
+      await runInspection('sync', profile.id, signal);
     }
   } catch (cause) {
-    if (!controller.signal.aborted) {
-      error.value = cause instanceof Error ? cause.message : '连接失败，请检查网络和账号权限';
+    if (!signal.aborted) {
+      const detail = cause instanceof Error ? cause.message : '请求失败，请检查网络和账号权限';
+      error.value = message.value ? `同步库名失败：${detail}` : detail;
       if (snapshot.value) error.value += '。下方保留上次采集的结果。';
     }
   } finally {
-    if (!controller.signal.aborted) pending.value = '';
+    if (!signal.aborted) {
+      pending.value = '';
+      progress.value = '';
+      request = undefined;
+    }
   }
 }
 onMounted(load);
 onBeforeUnmount(() => {
   disposed = true;
-  request?.abort();
+  reset();
 });
 </script>
 
@@ -234,7 +291,8 @@ onBeforeUnmount(() => {
             <el-button v-if="active.engine !== 'redis'" :disabled="!!pending || !active.database" :aria-expanded="querying"
               @click="querying = !querying; error = message = ''">{{ querying ? '关闭查询' : '只读查询' }}</el-button>
           </div>
-          <p v-if="pending || message" class="feedback" role="status">{{ pending ? '正在连接数据库…' : message }}</p>
+          <p v-if="pending || message" class="feedback" role="status">{{ pending ? progress : message }}</p>
+          <DatabaseTlsDialog v-if="review" :certificate="review.certificate" @decide="decideTrust" />
           <p v-if="error" role="alert" class="error">{{ error }}</p>
           <template v-if="active.engine !== 'redis'">
             <p v-if="active.available_databases" class="muted text-sm break-words">运维助手可选库 · {{ active.available_databases.join('、') || '未发现可用业务库，请检查账号权限' }}</p>

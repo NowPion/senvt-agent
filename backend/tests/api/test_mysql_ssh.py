@@ -627,6 +627,36 @@ async def test_stale_or_invalid_container_pin_blocks_login(console, target, remo
     assert not remote.hosts and not driver
 
 
+async def test_enroll_real_mysql_container_tls(console, target, remote, monkeypatch, pin_dir):
+    """Opt in with a throwaway MySQL using its generated, untrusted server certificate."""
+    import os
+
+    port = os.getenv('SENVT_TEST_MYSQL_PORT')
+    if not port or os.getenv('SENVT_TEST_MYSQL_AUTO_TLS') != '1':
+        pytest.skip('Requires a temporary MySQL with auto-generated TLS')
+    client, _ = console
+
+    async def forward(host, db_port):
+        assert (host, db_port) == ('172.18.0.5', 3306)
+        return await asyncio.open_connection('127.0.0.1', int(port))
+
+    monkeypatch.setattr(remote, 'open_connection', forward)
+    profile = await client.post(BASE, json=dict(target, username=os.environ['SENVT_TEST_MYSQL_USER'],
+                                password=os.environ['SENVT_TEST_MYSQL_PASSWORD'],
+                                database=os.environ['SENVT_TEST_MYSQL_DATABASE']))
+    path = f"{BASE}/{profile.json()['id']}"
+    result = await client.post(path + '/test')
+    assert result.status_code == 502 and result.headers.get('X-Database-TLS') == 'verify-failed', result.text
+    response = await client.post(path + '/tls/preview')
+    assert response.status_code == 200, response.text
+    payload = {field: response.json()[field] for field in ('fingerprint', 'previous_fingerprint', 'confirmation')}
+    result = await client.post(path + '/tls/trust', json=payload)
+    assert result.status_code == 204, result.text
+    assert (await client.post(path + '/test')).status_code == 200
+    names = (await client.post(path + '/sync-databases')).json()['available_databases']
+    assert os.environ['SENVT_TEST_MYSQL_DATABASE'] in names
+
+
 async def test_ssh_tls_upgrade_keeps_configured_name(console, target, remote, monkeypatch):
     import aiomysql.connection
     from pymysql.constants import CLIENT
@@ -645,8 +675,14 @@ async def test_ssh_tls_upgrade_keeps_configured_name(console, target, remote, mo
         names.append(server_hostname)
         raise __import__('ssl').SSLCertVerificationError('private-marker')
 
+    async def verify_in_place(writer, context, *, server_hostname):
+        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+        names.append(server_hostname)
+        raise ssl.SSLCertVerificationError('private-marker')
+
     monkeypatch.setattr(mysql.MonitorConnection, '_get_server_information', hello)
     monkeypatch.setattr(aiomysql.connection, '_open_connection', verify_upgrade)
+    monkeypatch.setattr(asyncio.StreamWriter, 'start_tls', verify_in_place)
     response = await client.post(f"{BASE}/{saved['id']}/test")
     assert response.status_code == 502 and 'TLS' in response.text and 'private-marker' not in response.text
     assert names == ['dong-mysql'] and remote.closed == 1

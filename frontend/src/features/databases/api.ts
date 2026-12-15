@@ -38,6 +38,42 @@ export interface DatabaseProfile extends ConnectionFields {
   has_password: boolean;
   available_databases?: string[];
 }
+export interface DatabaseTlsTrust {
+  fingerprint: string;
+  previous_fingerprint: string | null;
+  confirmation: string;
+}
+export interface DatabaseTlsPreview extends DatabaseTlsTrust {
+  profile_id: string;
+  engine: Engine;
+  ssh_host: string;
+  ssh_port: number;
+  host_id: string;
+  container: string;
+  port: number;
+  network: string | null;
+  server_name: string;
+  valid_from: string;
+  valid_until: string;
+}
+
+const sha256 = /^[0-9a-f]{64}$/;
+export function matchesTlsPreview(preview: DatabaseTlsPreview, profile: DatabaseProfile, hosts: HostRead[]) {
+  const ssh = profile.ssh;
+  if (!preview || !profile.tls || ssh?.target !== 'container') return false;
+  const host = hosts.find(item => item.id === ssh.host_id);
+  return preview.profile_id === profile.id && preview.engine === profile.engine && preview.host_id === ssh.host_id &&
+    preview.container === profile.host && preview.port === profile.port && preview.network === (ssh.network ?? null) &&
+    typeof preview.ssh_host === 'string' && !!preview.ssh_host.trim() && Number.isInteger(preview.ssh_port) &&
+    preview.ssh_port > 0 && preview.ssh_port <= 65535 && (!host || (host.ip === preview.ssh_host && host.port === preview.ssh_port)) &&
+    typeof preview.server_name === 'string' && !!preview.server_name.trim() &&
+    typeof preview.valid_from === 'string' && typeof preview.valid_until === 'string' &&
+    Date.parse(preview.valid_from) < Date.parse(preview.valid_until) &&
+    typeof preview.fingerprint === 'string' && sha256.test(preview.fingerprint) &&
+    (preview.previous_fingerprint === null || (typeof preview.previous_fingerprint === 'string' && sha256.test(preview.previous_fingerprint))) &&
+    typeof preview.confirmation === 'string' && !!preview.confirmation.trim();
+}
+
 export interface DatabaseWrite extends ConnectionFields {
   password?: string;
   clear_password?: boolean;
@@ -91,6 +127,12 @@ export const databasesApi = {
   deleteDatabase: (id: string) => requestVoid(`${base}/${id}`, { method: 'DELETE' }),
   testDatabase: (id: string, signal?: AbortSignal) =>
     request<{ latency_ms: number }>(`${base}/${id}/test`, { method: 'POST', signal }),
+  previewDatabaseTls: (id: string, signal: AbortSignal) =>
+    request<DatabaseTlsPreview>(`${base}/${id}/tls/preview`, { method: 'POST', signal }),
+  trustDatabaseTls: (id: string, { fingerprint, previous_fingerprint, confirmation }: DatabaseTlsTrust, signal: AbortSignal) =>
+    requestVoid(`${base}/${id}/tls/trust`, {
+      method: 'POST', body: JSON.stringify({ fingerprint, previous_fingerprint, confirmation }), signal,
+    }),
   syncDatabaseNames: (id: string, signal: AbortSignal) =>
     request<DatabaseProfile>(`${base}/${id}/sync-databases`, { method: 'POST', signal }),
   databaseStatus: (id: string, signal?: AbortSignal) =>

@@ -55,19 +55,31 @@ class DatabaseReader:
 
 async def read_profile[T](profile: DatabaseConnection, vault: VaultService,
                           operation: Callable[[DatabaseConnection, str], Awaitable[T]], timeout: int = 12) -> T:
+    async def perform():
+        try:
+            password = vault.decrypt(profile.encrypted_password) if profile.has_password else ''
+        except ValueError:
+            raise HTTPException(409, '凭据解密失败，请编辑连接并重新输入密码') from None
+        return await operation(profile, password)
+
+    return await limited(profile, perform, timeout)
+
+
+async def limited[T](profile: DatabaseConnection, operation: Callable[[], Awaitable[T]], timeout: int) -> T:
     if _LIMIT.locked():
         raise HTTPException(429, '正在检查其他数据库，请稍后重试')
     try:
-        password = vault.decrypt(profile.encrypted_password) if profile.has_password else ''
-    except ValueError:
-        raise HTTPException(409, '凭据解密失败，请编辑连接并重新输入密码') from None
-    try:
         async with _LIMIT, asyncio.timeout(timeout):
-            return await operation(profile, password)
+            return await operation()
     except (TimeoutError, RedisTimeout, asyncpg.QueryCanceledError):
         raise HTTPException(504, '连接或查询超时，请检查网络和实例负载') from None
     except (asyncpg.InvalidAuthorizationSpecificationError, AuthenticationError):
         raise HTTPException(502, '认证失败，请检查登录账号、密码和访问权限') from None
+    except ssl.SSLCertVerificationError:
+        if profile.tls and profile.ssh and profile.ssh.target == 'container':
+            raise HTTPException(502, '数据库 TLS 证书校验失败，请核对容器证书和指纹',
+                                headers={'X-Database-TLS': 'verify-failed'}) from None
+        raise HTTPException(502, 'TLS 证书校验失败，请检查证书信任、有效期和主机名') from None
     except ssl.SSLError:
         raise HTTPException(502, 'TLS 连接失败，请检查服务端支持、证书信任和主机名') from None
     except MySQLError as exc:

@@ -1,3 +1,5 @@
+import hmac
+
 from fastapi import FastAPI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
@@ -157,6 +159,7 @@ def create_app(
         executor=executor,
         ingest_service=ingest_service,
         diagnosis_runner=runner,
+        database_tls_key=hmac.digest(resolved_master_key, b'senvt/database-tls/preview/v1', 'sha256'),
         webhook_token=resolved_webhook_token,
         trace_broker=trace_broker,
         host_ops_service=host_ops_service,

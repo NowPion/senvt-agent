@@ -1,9 +1,13 @@
 import asyncio
 from contextlib import asynccontextmanager, AsyncExitStack
 import ssl
+import struct
+import sys
 from time import monotonic
 
 import aiomysql
+from pymysql.charset import charset_by_name
+from pymysql.connections import MAX_PACKET_LEN
 from pymysql.constants import CLIENT
 from pymysql.err import MySQLError
 
@@ -30,6 +34,18 @@ class MonitorConnection(aiomysql.Connection):
             raise ssl.SSLError('TLS required')
         if not self._ssl_context and self._server_auth_plugin == 'mysql_clear_password':
             raise ssl.SSLError('TLS required')
+        if self._ssl_context and sys.platform == 'win32' and isinstance(self._loop, asyncio.ProactorEventLoop):
+            # IOCP cannot register aiomysql's duplicated socket. Upgrade the same stream before auth.
+            self.client_flag |= CLIENT.MULTI_RESULTS
+            self.write_packet(struct.pack('<IIB23x', self.client_flag, MAX_PACKET_LEN, charset_by_name(self.charset).id))
+            await self._writer.start_tls(self._ssl_context, server_hostname=self.host)
+            self._secure = True
+            # Only suppress the driver's second SSLRequest. Keep CLIENT.SSL in the client response.
+            self.server_capabilities &= ~CLIENT.SSL
+            try:
+                return await super()._request_authentication()
+            finally:
+                self.server_capabilities |= CLIENT.SSL
         await super()._request_authentication()
 
     async def _process_auth(self, plugin_name, auth_packet):
