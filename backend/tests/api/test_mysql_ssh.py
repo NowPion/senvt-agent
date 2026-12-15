@@ -1,0 +1,367 @@
+import asyncio
+from contextlib import asynccontextmanager
+import shlex
+import socket
+import ssl
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import asyncssh
+from httpx import ASGITransport, AsyncClient
+from langchain_core.messages import AIMessage, ToolMessage
+import pytest
+from sqlalchemy import select
+
+from app.assets.models import AssetHost
+from app.main import create_app
+from app.operations.databases import mysql
+from app.operations.databases.models import DatabaseConnection
+
+
+BASE = '/api/v1/databases'
+DIRECT = dict(name='订单库', engine='mysql', host='dong-mysql', port=3306, username='reader', database='shop', tls=True)
+
+
+@pytest.fixture
+async def console(session_factory, master_key):
+    app = create_app(session_factory=session_factory, master_key=master_key, signing_key='test', webhook_token='test')
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
+        yield client, app.state.container
+
+
+@pytest.fixture
+async def target(sample_prod_host, db_session):
+    host = await db_session.get(AssetHost, sample_prod_host.id)
+    host.host_key_fingerprint = 'verified'
+    await db_session.commit()
+    return {**DIRECT, 'ssh': {'target': 'container', 'host_id': str(host.id)}}
+
+
+async def test_optional_route_roundtrip_and_host_lifetime(console, target, db_session):
+    client, _ = console
+    saved = await client.post(BASE, json={**target, 'password': 'private-marker'})
+    assert saved.status_code == 201 and 'private-marker' not in saved.text
+    profile = saved.json()
+    assert profile == {**target, 'id': profile['id'], 'has_password': True}
+    assert (await client.get(BASE)).json() == [profile]
+    path = f"{BASE}/{profile['id']}"
+    host_path = '/api/v1/assets/hosts/' + target['ssh']['host_id']
+    blocked = await client.delete(host_path)
+    assert blocked.status_code == 409 and '数据库' in blocked.json()['detail']
+    assert (await client.put(path, json={**target, 'name': '只读库'})).status_code == 200
+    for change in [{'network': 'other'}, {'target': 'address'}]:
+        result = await client.put(path, json={**target, 'ssh': {**target['ssh'], **change}})
+        assert result.status_code == 409
+    # An outdated client must not accidentally convert a route into a direct connection.
+    assert (await client.put(path, json={**DIRECT, 'clear_password': True})).status_code == 409
+    assert (await client.put(path, json={**DIRECT, 'ssh': None})).status_code == 409
+    updated = await client.put(path, json={**target, 'ssh': {**target['ssh'], 'network': 'shop_internal'}, 'password': 'new-marker'})
+    assert updated.json()['ssh']['network'] == 'shop_internal' and 'new-marker' not in updated.text
+    direct = await client.put(path, json={**DIRECT, 'ssh': None, 'clear_password': True})
+    assert direct.json() == {**DIRECT, 'id': profile['id'], 'has_password': False}
+    assert (await client.put(path, json=target)).status_code == 200
+    assert (await client.delete(path)).status_code == 204
+    assert await db_session.scalar(select(DatabaseConnection)) is None
+    assert (await client.delete(host_path)).status_code == 204
+
+
+async def test_target_must_be_an_explicit_verified_mysql_route(console, sample_prod_host):
+    client, _ = console
+    route = {'target': 'address', 'host_id': str(sample_prod_host.id)}
+    for bad in [dict(route, target='auto'), dict(route, network='net'), dict(route, extra='private-marker'),
+                {'target': 'container'}, dict(route, target='container', network='not a name')]:
+        resp = await client.post(BASE, json={**DIRECT, 'ssh': bad})
+        assert resp.status_code == 422 and 'private-marker' not in resp.text
+    for fields in [{'engine': 'redis', 'database': '0'}, {'engine': 'postgresql'}, {'host': '169.254.169.254'},
+                   {'host': '0.0.0.0'}, {'host': '224.0.0.1'}, {'host': '::'}, {'host': '255.255.255.255'}]:
+        resp = await client.post(BASE, json={**DIRECT, **fields, 'ssh': route})
+        assert resp.status_code == 422
+    for name in ['--help', 'api/service', 'mysql; other', 'private-marker\n', '10.1.2.3:3306']:
+        resp = await client.post(BASE, json={**DIRECT, 'host': name, 'ssh': dict(route, target='container')})
+        assert resp.status_code == 422 and 'private-marker' not in resp.text
+    for host_id in [str(sample_prod_host.id), str(uuid4())]:
+        resp = await client.post(BASE, json={**DIRECT, 'ssh': dict(route, host_id=host_id)})
+        assert resp.status_code == 409 and 'SSH' in resp.json()['detail']
+    assert (await client.get(BASE)).json() == []
+
+
+async def test_changing_ssh_host_requires_password_decision(console, target, db_session, asset_service):
+    from app.assets.schemas import HostCreate
+    client, _ = console
+    second = await asset_service.create_host(db_session, HostCreate(name='second', ip='10.0.1.22', username='ops',
+                                              auth_type='password', secret_material='test-only', env='prod'))
+    (await db_session.get(AssetHost, second.id)).host_key_fingerprint = 'verified'
+    await db_session.commit()
+    saved = await client.post(BASE, json={**target, 'password': 'private-marker'})
+    assert saved.status_code == 201
+    path = f"{BASE}/{saved.json()['id']}"
+    changed = {**target, 'ssh': dict(target['ssh'], host_id=str(second.id))}
+    assert (await client.put(path, json=changed)).status_code == 409
+    response = await client.put(path, json={**changed, 'clear_password': True})
+    assert response.json()['ssh'] == changed['ssh'] and not response.json()['has_password']
+
+
+class Remote:
+    def __init__(self):
+        self.commands = []
+        self.targets = []
+        self.closed = 0
+        self.hosts = []
+        self.addresses = {'shop': '172.18.0.5'}
+        self.name = '/dong-mysql'
+        self.running = True
+        self.rejected = False
+        self.sockets = []
+
+    @asynccontextmanager
+    async def connect(self, host, credentials):
+        assert host.host_key_fingerprint == 'verified' and credentials.username == 'ops'
+        self.hosts.append(str(host.id))
+        try:
+            yield self
+        finally:
+            self.closed += 1
+            for sock in self.sockets:
+                sock.close()
+
+    @asynccontextmanager
+    async def create_process(self, command, **options):
+        assert options['encoding'] is None and options['stderr'] == asyncssh.DEVNULL
+        args = shlex.split(command)
+        assert args[0] == 'docker' and 'inspect' in args and args[-1] == 'dong-mysql'
+        assert '.Config' not in command and 'private-marker' not in command
+        self.commands.append(command)
+        # Only name, state and network addresses are requested. No environment or mount metadata.
+        lines = [self.name, 'true' if self.running else 'false']
+        lines += [f'{name}\t{address}\t' for name, address in self.addresses.items()]
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(('\n'.join(lines) + '\n').encode())
+        stdout.feed_eof()
+        yield SimpleNamespace(stdout=stdout, exit_status=0, wait_closed=self.wait_closed)
+
+    async def wait_closed(self):
+        pass
+
+    async def open_connection(self, host, port):
+        self.targets.append((host, port))
+        if self.rejected:
+            raise asyncssh.ChannelOpenError(1, 'private-marker')
+        a, b = socket.socketpair()
+        self.sockets.append(b)
+        b.setblocking(False)
+        b.send(b'ready')
+        return await asyncio.open_connection(sock=a)
+
+
+@pytest.fixture
+async def remote(monkeypatch):
+    from app.operations.databases import mysql_ssh
+    peer = Remote()
+    monkeypatch.setattr(mysql_ssh, 'ssh_connection', peer.connect)
+    return peer
+
+
+@pytest.fixture
+def driver(monkeypatch):
+    statements = []
+
+    class Cursor:
+        async def execute(self, sql, params=None):
+            statements.append(sql)
+
+        async def fetchone(self):
+            return {'server_version': '8.0.35'}
+
+        async def fetchall(self):
+            if 'information_schema.COLUMNS' in statements[-1]:
+                return [{'name': 'id', 'kind': 'int'}]
+            if 'information_schema.STATISTICS' in statements[-1]:
+                return []
+            if 'information_schema.TABLES' in statements[-1]:
+                return [{'schema_name': 'shop', 'name': 'orders'}]
+            return [{'c0': '17'}]
+
+    @asynccontextmanager
+    async def cursor(self):
+        yield Cursor()
+
+    async def handshake(self):
+        assert self._host in ('dong-mysql', 'db.shop.internal')
+        assert self._ssl_context.check_hostname and self._ssl_context.verify_mode == ssl.CERT_REQUIRED
+        assert await self._reader.readexactly(5) == b'ready'
+        self._writer.write(b'check')
+        await self._writer.drain()
+
+    async def noop(*args):
+        pass
+
+    async def forbid(*args, **kwargs):
+        pytest.fail('SSH profile used the direct MySQL path')
+
+    monkeypatch.setattr(mysql.MonitorConnection, '_connect', forbid)
+    monkeypatch.setattr(mysql.MonitorConnection, '_get_server_information', handshake)
+    monkeypatch.setattr(mysql.MonitorConnection, '_request_authentication', noop)
+    monkeypatch.setattr(mysql.MonitorConnection, 'autocommit', noop)
+    monkeypatch.setattr(mysql.MonitorConnection, 'cursor', cursor)
+    monkeypatch.setattr(mysql, 'collect', noop)
+    return statements
+
+
+async def test_registered_route_shared_by_probes_queries_and_copilot(console, target, remote, driver):
+    client, container = console
+    saved = await client.post(BASE, json={**target, 'password': 'private-marker'})
+    assert saved.status_code == 201 and not remote.hosts
+    profile_id = saved.json()['id']
+    path = f'{BASE}/{profile_id}'
+    table = {'schema_name': 'shop', 'table': 'orders'}
+    request = {**table, 'columns': ['id'], 'order': 'id'}
+    for action, payload in [('test', None), ('status', None), ('tables', {}), ('schema', table), ('query', request)]:
+        response = await client.post(path + '/' + action, json=payload)
+        assert response.status_code == 200 and 'private-marker' not in response.text
+    assert response.json()['rows'] == [['17']]
+    remote.addresses['shop'] = '172.18.0.9'
+
+    class Model:
+        def bind_tools(self, tools):
+            assert all(t.name.startswith('database_') for t in tools)
+            return self
+
+        async def ainvoke(self, messages):
+            assert 'private-marker' not in str(messages) and '172.18.0' not in str(messages)
+            if isinstance(messages[-1], ToolMessage):
+                return AIMessage(content='查询结束')
+            return AIMessage(content='', tool_calls=[{'id': 'query', 'name': 'database_query_rows', 'args': request}])
+
+    container.copilot_service.llm_factory = Model
+    sessions = '/api/v1/copilot/sessions'
+    session = (await client.post(sessions, json={})).json()
+    result = await client.post(f"{sessions}/{session['id']}/messages", json={'database_id': profile_id, 'content': '查最新订单'})
+    assert result.status_code == 200 and result.json()['query_results'][0]['rows'] == [['17']]
+    assert 'private-marker' not in result.text
+    assert remote.hosts == [target['ssh']['host_id']] * 6
+    assert remote.targets == [('172.18.0.5', 3306)] * 5 + [('172.18.0.9', 3306)]
+    assert len(remote.commands) == remote.closed == 6
+    assert driver.count('START TRANSACTION READ ONLY') == 4
+
+
+async def test_address_route_delegates_hostname_to_ssh_host(console, target, remote, driver):
+    client, _ = console
+    profile = {**target, 'host': 'db.shop.internal', 'port': 3307, 'ssh': dict(target['ssh'], target='address')}
+    saved = (await client.post(BASE, json=profile)).json()
+    path = f"{BASE}/{saved['id']}/test"
+    assert (await client.post(path)).status_code == 200
+    assert not remote.commands and remote.targets == [('db.shop.internal', 3307)] and remote.closed == 1
+    remote.rejected = True
+    failed = await client.post(path)
+    assert failed.status_code == 502 and 'SSH' in failed.text and 'private-marker' not in failed.text
+    assert remote.closed == 2
+
+
+async def test_multiple_networks_require_an_explicit_choice(console, target, remote, driver):
+    client, _ = console
+    remote.addresses = {'one': '172.19.0.3', 'two': '172.18.0.8'}
+    saved = (await client.post(BASE, json=target)).json()
+    path = f"{BASE}/{saved['id']}"
+    result = await client.post(path + '/test')
+    assert result.status_code == 409 and '网络' in result.text and not remote.targets
+    for network in ('absent', 'two'):
+        updated = await client.put(path, json={**target, 'ssh': dict(target['ssh'], network=network)})
+        assert updated.status_code == 200
+        result = await client.post(path + '/test')
+        assert result.status_code == (200 if network == 'two' else 409)
+    assert remote.targets == [('172.18.0.8', 3306)]
+
+
+async def test_editing_a_route_starts_fresh_copilot_context(console, target, remote):
+    client, container = console
+    requests = []
+
+    class Model:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            requests.append(str(messages))
+            return AIMessage(content='请确认表名。')
+
+    container.copilot_service.llm_factory = Model
+    saved = (await client.post(BASE, json=target)).json()
+    path = f"{BASE}/{saved['id']}"
+    sessions = '/api/v1/copilot/sessions'
+    session = (await client.post(sessions, json={})).json()
+    for network, question in [('one', '旧库提问'), ('one', '旧库追问'), ('two', '新库提问')]:
+        result = await client.put(path, json={**target, 'ssh': dict(target['ssh'], network=network)})
+        assert result.status_code == 200
+        reply = await client.post(f"{sessions}/{session['id']}/messages", json={'database_id': saved['id'], 'content': question})
+        assert reply.status_code == 200
+    assert '旧库提问' in requests[1]
+    assert '新库提问' in requests[2] and '旧库' not in requests[2]
+    assert not remote.hosts
+
+
+async def test_cancellation_closes_inflight_channel(console, target, remote, monkeypatch):
+    client, _ = console
+    saved = (await client.post(BASE, json=target)).json()
+    started = asyncio.Event()
+
+    async def wait_for_server(connection):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(mysql.MonitorConnection, '_get_server_information', wait_for_server)
+    pending = asyncio.create_task(client.post(f"{BASE}/{saved['id']}/test"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=3)
+    finally:
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    assert remote.closed == 1 and all(sock.fileno() == -1 for sock in remote.sockets)
+
+
+async def test_ssh_tls_upgrade_keeps_configured_name(console, target, remote, monkeypatch):
+    import aiomysql.connection
+    from pymysql.constants import CLIENT
+
+    client, _ = console
+    saved = (await client.post(BASE, json=target)).json()
+    names = []
+
+    async def hello(connection):
+        connection.server_capabilities = CLIENT.SSL
+        connection.server_version = '8.0.35'
+
+    async def verify_upgrade(*, sock, ssl, server_hostname):
+        sock.close()
+        assert ssl.check_hostname
+        names.append(server_hostname)
+        raise __import__('ssl').SSLCertVerificationError('private-marker')
+
+    monkeypatch.setattr(mysql.MonitorConnection, '_get_server_information', hello)
+    monkeypatch.setattr(aiomysql.connection, '_open_connection', verify_upgrade)
+    response = await client.post(f"{BASE}/{saved['id']}/test")
+    assert response.status_code == 502 and 'TLS' in response.text and 'private-marker' not in response.text
+    assert names == ['dong-mysql'] and remote.closed == 1
+
+
+@pytest.mark.parametrize('problem', ['wrong-name', 'stopped', 'no-network', 'invalid-ip', 'unverified', 'malformed'])
+async def test_route_failure_never_falls_back_to_direct(console, target, remote, driver, problem, db_session):
+    client, _ = console
+    saved = (await client.post(BASE, json=target)).json()
+    if problem == 'wrong-name':
+        remote.name = '/other'
+    elif problem == 'stopped':
+        remote.running = False
+    elif problem == 'no-network':
+        remote.addresses = {}
+    elif problem == 'invalid-ip':
+        remote.addresses['shop'] = '169.254.169.254'
+    elif problem == 'unverified':
+        (await db_session.get(AssetHost, UUID(target['ssh']['host_id']))).host_key_fingerprint = None
+        await db_session.commit()
+    else:
+        remote.name = 'private-marker' * 4000
+    result = await client.post(f"{BASE}/{saved['id']}/test")
+    assert result.status_code in {409, 502} and 'private-marker' not in result.text
+    assert not remote.targets and not driver
+    assert remote.closed == (0 if problem == 'unverified' else 1)

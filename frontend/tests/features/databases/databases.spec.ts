@@ -5,12 +5,19 @@ import { createMemoryHistory, createRouter } from 'vue-router';
 import { api } from '../../../src/app/api';
 import DatabasesPage from '../../../src/pages/DatabasesPage.vue';
 import type { DatabaseProfile, DatabaseSnapshot } from '../../../src/features/databases/api';
+import type { HostRead } from '../../../src/features/assets/types';
 
 const saved: DatabaseProfile = {
   id: 'primary', name: '库存', engine: 'postgresql', host: 'localhost', port: 5432, database: 'orders',
   username: 'reader', tls: true, has_password: true,
 };
 const secondary: DatabaseProfile = { ...saved, id: 'cache', engine: 'redis', name: '缓存', port: 6379, database: '0' };
+const mysql: DatabaseProfile = { ...saved, engine: 'mysql', host: 'dong-mysql', port: 3306 };
+const container: DatabaseProfile = { ...mysql, ssh: { host_id: 'h1', target: 'container', network: 'orders_net' } };
+const gateway: HostRead = {
+  id: 'h1', name: '订单节点', ip: '192.0.2.10', port: 2222, env: 'dev', host_key_fingerprint: 'SHA256:example',
+  capabilities: null, username: 'ops', use_sudo: false, auth_type: 'private_key', secret_masked: '******',
+};
 const snapshot: DatabaseSnapshot = {
   version: '16.2', checked_at: '2026-03-02T01:00:00Z', latency_ms: 4.2,
   metrics: { connections: 12 }, sessions: [], databases: [], objects: [], warnings: ['仅可查看自己的会话'],
@@ -40,6 +47,240 @@ beforeEach(() => {
 afterEach(() => {
   page?.unmount();
   vi.restoreAllMocks();
+});
+
+describe('MySQL 连接方式', () => {
+  const hostSelect = 'select[aria-label="SSH 主机"]';
+  const target = 'input[name="host"]';
+  const network = 'input[name="network"]';
+  const saveDisabled = () => button('保存连接').attributes('disabled') !== undefined;
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unexpected request')));
+    vi.mocked(api.listDatabases).mockResolvedValue([container, secondary]);
+    vi.spyOn(api, 'listHosts').mockResolvedValue([
+      gateway, { ...gateway, id: 'h2', name: '备用节点' },
+      { ...gateway, id: 'h3', name: '待验证', host_key_fingerprint: null },
+      { ...gateway, id: 'h4', name: '空指纹', host_key_fingerprint: ' ' },
+    ]);
+    vi.spyOn(api, 'createDatabase').mockResolvedValue(mysql);
+    vi.spyOn(api, 'updateDatabase').mockResolvedValue(container);
+  });
+  afterEach(() => {
+    expect(fetch).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+    expect(api.testDatabase).not.toHaveBeenCalled();
+    expect(api.databaseStatus).not.toHaveBeenCalled();
+  });
+
+  async function newMysql() {
+    vi.mocked(api.listDatabases).mockResolvedValue([]);
+    await open();
+    await button('新建连接').trigger('click');
+    expect(page.find('[aria-label="连接方式"]').exists()).toBe(false);
+    await button('MySQL').trigger('click');
+    await page.get('input[name="name"]').setValue('库存');
+    await page.get('input[name="username"]').setValue('reader');
+  }
+
+  it('keeps new direct connections compatible and never requests SSH hosts for them', async () => {
+    await newMysql();
+    expect(button('直连').attributes('aria-pressed')).toBe('true');
+    await page.get(target).setValue('mysql.test');
+    await button('保存连接').trigger('click');
+    await flushPromises();
+    expect(api.createDatabase).toHaveBeenCalledOnce();
+    expect(vi.mocked(api.createDatabase).mock.calls[0][0]).toStrictEqual({
+      name: '库存', engine: 'mysql', host: 'mysql.test', port: 3306, username: 'reader', database: '', tls: true,
+    });
+    expect(api.listHosts).not.toHaveBeenCalled();
+    expect(page.get('.details').text()).toContain('直连');
+  });
+
+  it.each(['', ' orders_net '])('saves the exact container name with a verified host and optional network "%s"', async value => {
+    await newMysql();
+    await button('SSH 容器').trigger('click');
+    await flushPromises();
+    const hosts = page.get<HTMLSelectElement>(hostSelect);
+    expect(Array.from(hosts.element.options, item => item.value)).toEqual(['', 'h1', 'h2']);
+    expect(hosts.element.value).toBe('');
+    expect(hosts.text()).toContain('订单节点');
+    await page.get(target).setValue('dong-mysql');
+    expect(saveDisabled()).toBe(true);
+    await hosts.setValue('h1');
+    await page.get(target).setValue('dong-mysql:3306');
+    expect(saveDisabled()).toBe(true);
+    await page.get(target).setValue('dong-mysql');
+    await page.get(network).setValue('bad network');
+    expect(saveDisabled()).toBe(true);
+    await page.get(network).setValue(value);
+    expect(page.get('form').text()).toMatch(/TLS.*容器名/);
+    expect(page.get('form').text()).toMatch(/单.*网络.*自动.*多.*网络/);
+    expect(page.get('form').text()).toContain('公网');
+    expect(page.get('form').text()).toContain('助手');
+    await button('保存连接').trigger('click');
+    await flushPromises();
+    expect(api.createDatabase).toHaveBeenCalledWith({
+      name: '库存', engine: 'mysql', host: 'dong-mysql', port: 3306, database: '', username: 'reader', tls: true,
+      ssh: { host_id: 'h1', target: 'container', ...(value ? { network: 'orders_net' } : {}) },
+    });
+  });
+
+  it.each([target, network])('rejects Docker names over 128 characters in %s', async field => {
+    await newMysql();
+    await button('SSH 容器').trigger('click');
+    await flushPromises();
+    await page.get(hostSelect).setValue('h1');
+    await page.get(target).setValue('dong-mysql');
+    await page.get(field).setValue('a'.repeat(128));
+    expect(saveDisabled()).toBe(false);
+    await page.get(field).setValue('a'.repeat(129));
+    expect(saveDisabled()).toBe(true);
+    await page.get('form').trigger('submit');
+    expect(api.createDatabase).not.toHaveBeenCalled();
+  });
+
+  it('accepts complete internal IPs without treating partial numeric addresses as DNS names', async () => {
+    await newMysql();
+    await button('SSH 内网地址').trigger('click');
+    await flushPromises();
+    await page.get(hostSelect).setValue('h1');
+    for (const address of ['10.0.0.8', 'fd00::12']) {
+      await page.get(target).setValue(address);
+      expect(saveDisabled()).toBe(false);
+    }
+    for (const address of ['10.1', '10.0.1.256', '10.0.1.8:3306']) {
+      await page.get(target).setValue(address);
+      expect(saveDisabled()).toBe(true);
+    }
+  });
+
+  it('uses the internal address and target MySQL port, dropping container settings', async () => {
+    await newMysql();
+    await button('SSH 容器').trigger('click');
+    await flushPromises();
+    await page.get(hostSelect).setValue('h1');
+    await page.get(target).setValue('dong-mysql');
+    await page.get(network).setValue('orders_net');
+    await button('SSH 内网地址').trigger('click');
+    expect(page.find(network).exists()).toBe(false);
+    expect(page.get<HTMLInputElement>(target).element.value).toBe('');
+    await page.get(target).setValue('mysql://db.internal:3307');
+    expect(saveDisabled()).toBe(true);
+    await page.get(target).setValue('db.internal');
+    await page.get('input[name="port"]').setValue(3307);
+    await button('保存连接').trigger('click');
+    await flushPromises();
+    expect(api.createDatabase).toHaveBeenCalledWith({
+      name: '库存', engine: 'mysql', host: 'db.internal', port: 3307, database: '', username: 'reader', tls: true,
+      ssh: { host_id: 'h1', target: 'address' },
+    });
+  });
+
+  it('identifies the route in the list and details and blocks reuse of a saved password on route changes', async () => {
+    await open();
+    for (const selector of ['.connections button', '.details']) {
+      expect(page.get(selector).text()).toMatch(/SSH 容器.*订单节点/);
+    }
+    expect(page.get('.details').text()).toContain('orders_net');
+    await button('编辑').trigger('click');
+    const hosts = page.get<HTMLSelectElement>(hostSelect);
+    expect(hosts.element.value).toBe('h1');
+    expect(page.get<HTMLInputElement>(network).element.value).toBe('orders_net');
+    expect(saveDisabled()).toBe(false);
+    await page.get(network).setValue('other_net');
+    expect(saveDisabled()).toBe(true);
+    await page.get(network).setValue('orders_net');
+    expect(saveDisabled()).toBe(false);
+    await hosts.setValue('h2');
+    await page.get(network).setValue('orders_net');
+    expect(saveDisabled()).toBe(true);
+    await hosts.setValue('h1');
+    await page.get(network).setValue('orders_net');
+    await page.get(target).setValue('dong-mysql-2');
+    expect(saveDisabled()).toBe(true);
+    await page.get(target).setValue('dong-mysql');
+    expect(saveDisabled()).toBe(false);
+    await button('直连').trigger('click');
+    expect(page.find(hostSelect).exists()).toBe(false);
+    expect(page.find(network).exists()).toBe(false);
+    await page.get(target).setValue('dong-mysql');
+    expect(saveDisabled()).toBe(true);
+    await page.get('form').trigger('submit');
+    expect(api.updateDatabase).not.toHaveBeenCalled();
+    await page.get('input[type="checkbox"]').setValue(true);
+    await button('保存连接').trigger('click');
+    await flushPromises();
+    expect(api.updateDatabase).toHaveBeenCalledWith('primary', {
+      name: '库存', engine: 'mysql', host: 'dong-mysql', port: 3306, database: 'orders', username: 'reader',
+      tls: true, clear_password: true, ssh: null,
+    });
+  });
+
+  it('requires a password decision even when just the target kind changes', async () => {
+    vi.mocked(api.listDatabases).mockResolvedValue([{ ...mysql, ssh: { host_id: 'h1', target: 'address' } }]);
+    await open();
+    await button('编辑').trigger('click');
+    expect(button('SSH 内网地址').attributes('aria-pressed')).toBe('true');
+    await button('SSH 容器').trigger('click');
+    await page.get(target).setValue('dong-mysql');
+    expect(saveDisabled()).toBe(true);
+    await page.get('input[type="password"]').setValue('test-replacement');
+    expect(page.get('form').text()).not.toContain('留空保留原密码');
+    await button('保存连接').trigger('click');
+    await flushPromises();
+    expect(api.updateDatabase).toHaveBeenCalledWith('primary', expect.objectContaining({
+      password: 'test-replacement', ssh: { host_id: 'h1', target: 'container' },
+    }));
+  });
+
+  it('keeps an existing SSH target on host load errors and retries without losing the draft', async () => {
+    vi.mocked(api.listHosts).mockRejectedValueOnce(new Error('offline'));
+    await open();
+    await button('编辑').trigger('click');
+    expect(button('SSH 容器').attributes('aria-pressed')).toBe('true');
+    expect(page.get('form [role="alert"]').text()).toContain('主机');
+    expect(saveDisabled()).toBe(true);
+    await page.get('input[name="name"]').setValue('库存只读');
+    await page.get('form').trigger('submit');
+    expect(api.updateDatabase).not.toHaveBeenCalled();
+    await button('重试').trigger('click');
+    await flushPromises();
+    expect(page.get<HTMLSelectElement>(hostSelect).element.value).toBe('h1');
+    await button('保存连接').trigger('click');
+    await flushPromises();
+    expect(api.updateDatabase).toHaveBeenCalledWith('primary', {
+      name: '库存只读', engine: 'mysql', host: 'dong-mysql', port: 3306, database: 'orders', username: 'reader',
+      tls: true, ssh: { host_id: 'h1', target: 'container', network: 'orders_net' },
+    });
+  });
+
+  it('never substitutes another host when the saved host loses its verified fingerprint', async () => {
+    vi.mocked(api.listHosts).mockResolvedValue([{ ...gateway, host_key_fingerprint: null }, { ...gateway, id: 'h2', name: '备用节点' }]);
+    await open();
+    await button('编辑').trigger('click');
+    expect(button('SSH 容器').attributes('aria-pressed')).toBe('true');
+    expect(page.get('form').text()).toContain('指纹');
+    expect(page.get<HTMLSelectElement>(hostSelect).element.value).toBe('');
+    expect(saveDisabled()).toBe(true);
+    await page.get('form').trigger('submit');
+    expect(api.updateDatabase).not.toHaveBeenCalled();
+  });
+
+  it('clears SSH and container fields when changing engine and explicitly removes the stored route', async () => {
+    await open();
+    await button('编辑').trigger('click');
+    await button('Redis').trigger('click');
+    expect(page.find('[aria-label="连接方式"]').exists()).toBe(false);
+    expect(page.find(hostSelect).exists()).toBe(false);
+    expect(page.find(network).exists()).toBe(false);
+    expect(page.get<HTMLInputElement>(target).element.value).toBe('');
+    await page.get(target).setValue('redis.test');
+    await page.get('input[type="checkbox"]').setValue(true);
+    await button('保存连接').trigger('click');
+    await flushPromises();
+    expect(api.updateDatabase).toHaveBeenCalledWith('primary', expect.objectContaining({ engine: 'redis', ssh: null, port: 6379 }));
+  });
 });
 
 describe('数据库管理', () => {

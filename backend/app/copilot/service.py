@@ -123,7 +123,7 @@ def _history_for_target(recent: list[CopilotMessage], database_id: UUID | None) 
     for index, message in enumerate(recent):
         if message.role == 'user':
             # User messages carry the selection even for clarifications with no tool calls.
-            if (message.tool_runs or [{}])[0].get('database_id') != selected:
+            if message.tool_runs != recent[0].tool_runs:
                 break
             end = index + 1
         elif message.tool_runs and message.tool_runs[0].get('args', {}).get('database_id') != selected:
@@ -346,7 +346,7 @@ class CopilotService:
         database_id: UUID | None = None,
     ) -> CopilotMessageRead:
         chat_session = await required(session, CopilotSession, session_id)
-        database = (await DatabaseTurn.select(session, database_id, self.assets.vault)
+        database = (await DatabaseTurn.select(session, database_id, self.assets)
                     if database_id is not None else None)
         if host_id is not None:
             chat_session.host_id = host_id
@@ -362,7 +362,7 @@ class CopilotService:
         chat_session.updated_at = utcnow()
 
         # The existing JSON field is unused on questions. Keep the target here even if the model never replies.
-        context = [{'database_id': str(database_id)}] if database else []
+        context = [database.history_context()] if database else []
         user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=context)
         session.add(user_msg)
         await session.commit()

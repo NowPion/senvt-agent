@@ -1,12 +1,12 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { api } from '../../app/api';
-import type { DatabaseProfile } from '../databases/api';
+import { sameSshRoute, type DatabaseProfile } from '../databases/api';
 import type { CopilotMessageRead, CopilotSessionDetailRead, CopilotSessionRead, ProposedTicketRead } from './types';
 
 function sameDatabase(before?: DatabaseProfile, after?: DatabaseProfile) {
   return before && after && before.id === after.id && before.name === after.name && before.engine === after.engine &&
     before.database === after.database && before.host === after.host && before.port === after.port &&
-    before.username === after.username && before.tls === after.tls;
+    before.username === after.username && before.tls === after.tls && sameSshRoute(before.ssh, after.ssh);
 }
 
 // Never take rows from history. Only an automatic sync can carry this page's POST results forward.

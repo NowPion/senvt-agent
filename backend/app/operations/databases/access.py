@@ -8,12 +8,44 @@ from fastapi import HTTPException
 from pymysql.err import MySQLError
 from redis.exceptions import AuthenticationError, RedisError
 from redis.exceptions import TimeoutError as RedisTimeout
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.assets.service import AssetService
 from app.security.vault import VaultService
-from .models import DatabaseConnection
+from . import mysql, postgres, query, redis
+from .models import DatabaseConnection, Probe
+from .mysql_ssh import MySQLSSH
 
 
 _LIMIT = asyncio.Semaphore(4)
+_ADAPTERS = {'postgresql': postgres, 'mysql': mysql, 'redis': redis}
+
+
+class DatabaseReader:
+    """One registered target, shared by the console and a single Copilot turn."""
+    def __init__(self, profile: DatabaseConnection, vault: VaultService, ssh: MySQLSSH | None):
+        self.profile = profile
+        self.vault = vault
+        self.ssh = ssh
+
+    @classmethod
+    async def prepare(cls, session: AsyncSession, profile: DatabaseConnection, assets: AssetService):
+        ssh = await MySQLSSH.load(session, profile, assets) if profile.ssh else None
+        return cls(profile, assets.vault, ssh)
+
+    async def inspect(self, *, full: bool) -> Probe:
+        async def inspect(profile, password):
+            if self.ssh:
+                return await mysql.inspect(profile, password, full=full, ssh=self.ssh)
+            return await _ADAPTERS[profile.engine].inspect(profile, password, full=full)
+
+        timeout = 20 if self.ssh else (12 if full else 6)
+        return await read_profile(self.profile, self.vault, inspect, timeout)
+
+    async def query(self, body: query.Search | query.Table) -> dict:
+        return await read_profile(self.profile, self.vault,
+                                  lambda profile, password: query.read(profile, password, body, ssh=self.ssh),
+                                  20 if self.ssh else 12)
 
 
 async def read_profile[T](profile: DatabaseConnection, vault: VaultService,

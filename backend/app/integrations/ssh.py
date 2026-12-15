@@ -1,9 +1,25 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 import asyncssh
 
 from app.assets.models import AssetHost
 from app.assets.schemas import HostConnectionSecret
+
+
+async def bounded_stdout(conn, command: str, max_bytes: int) -> str:
+    """Limit output while reading and keep SSH and Docker errors out of the result."""
+    async with conn.create_process(command, encoding=None, stdin=asyncssh.DEVNULL, stderr=asyncssh.DEVNULL) as process:
+        try:
+            await process.stdout.readexactly(max_bytes + 1)
+        except asyncio.IncompleteReadError as eof:
+            data = eof.partial
+        else:
+            raise ValueError('SSH response too large')
+        await process.wait_closed()
+        if process.exit_status != 0:
+            raise RuntimeError('Remote command failed')
+        return data.decode('utf-8')
 
 
 @asynccontextmanager

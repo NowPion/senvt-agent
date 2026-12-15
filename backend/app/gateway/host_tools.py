@@ -1,17 +1,15 @@
-import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import PurePosixPath
 import re
 import shlex
 from uuid import UUID
 
-import asyncssh
 from langchain_core.tools import BaseTool, StructuredTool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assets.models import AssetHost
 from app.assets.service import AssetService
-from app.integrations.ssh import ssh_connection
+from app.integrations.ssh import bounded_stdout, ssh_connection
 from app.db import required
 from app.gateway.container_diagnostics import MAX_WIRE_BYTES, build_container_diagnostics
 from app.gateway.policy import PolicyEngine, RiskLevel, sanitize_and_wrap_tool_output
@@ -76,20 +74,7 @@ class HostReadonlyToolset:
             host = await required(session, AssetHost, host_id)
             creds = await self.assets.get_decrypted_host_credentials(session, host_id)
             async with ssh_connection(host, creds) as conn:
-                # Never merge daemon errors with diagnostics or buffer unlimited stdout.
-                async with conn.create_process(
-                    command, encoding=None, stdin=asyncssh.DEVNULL, stderr=asyncssh.DEVNULL,
-                ) as process:
-                    try:
-                        await process.stdout.readexactly(MAX_WIRE_BYTES + 1)
-                    except asyncio.IncompleteReadError as eof:
-                        data = eof.partial
-                    else:
-                        raise ValueError('Container response too large')
-                    await process.wait_closed()
-                    if process.exit_status != 0:
-                        raise RuntimeError('Container command failed')
-                    return data.decode('utf-8')
+                return await bounded_stdout(conn, command, MAX_WIRE_BYTES)
 
         return build_container_diagnostics(run)
 

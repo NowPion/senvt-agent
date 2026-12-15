@@ -84,8 +84,13 @@ class AssetService:
     async def delete_host(self, session: AsyncSession, host_id: UUID) -> None:
         from app.deployments.models import Application
         from app.incidents.models import Incident
+        from app.operations.databases.models import DatabaseSSH
 
-        host = await required(session, AssetHost, host_id)
+        host = await session.get(AssetHost, host_id, with_for_update=True)
+        if host is None:
+            raise LookupError('Host does not exist')
+        if await session.scalar(select(DatabaseSSH.profile_id).where(DatabaseSSH.host_id == host_id).limit(1)):
+            raise AssetInUseError('该主机正用于数据库 SSH 连接，请先修改或删除对应的数据库连接')
         bound_app = (await session.scalars(select(Application).where(Application.host_id == host_id).limit(1))).one_or_none()
         if bound_app is not None:
             raise AssetInUseError(f'该主机正被应用 "{bound_app.name}" 使用，请先解除或删除对应应用')

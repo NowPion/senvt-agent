@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
-import { engines } from '../databases/api';
+import { connectionLabel, engines } from '../databases/api';
 import { localTime } from '../incidents/labels';
 import { useTargets } from '../incidents/useTargets';
 import { useConversation, type ChatLink } from './useConversation';
@@ -142,7 +142,7 @@ function submit(event?: KeyboardEvent) {
                 <option value="">{{ databaseState === 'loading' ? '正在加载数据库…' : databaseState === 'failed' ? '数据库列表加载失败'
                   : databases.length ? '不使用数据库' : '暂无可用数据库' }}</option>
                 <option v-for="db in databases" :key="db.id" :value="db.id">
-                  {{ db.name }} · {{ db.database }} · {{ engines[db.engine] }}{{ db.name === containerName ? '（与容器同名）' : '' }}
+                  {{ db.name }} · {{ db.database }} · {{ engines[db.engine] }} · {{ connectionLabel(db.ssh, hosts) }}{{ db.name === containerName ? '（与容器同名）' : '' }}
                 </option>
               </select>
               <button v-if="databaseId" type="button" aria-label="清除数据库" :disabled="busy" @click="databaseId = ''">清除</button>
@@ -151,7 +151,7 @@ function submit(event?: KeyboardEvent) {
           </div>
         </div>
         <p v-if="selectedDatabase" id="database-scope" class="muted text-sm" role="status">
-          本轮仅只读查询 {{ selectedDatabase.name }}（{{ selectedDatabase.database }} · {{ engines[selectedDatabase.engine] }}），支持条件筛选、计数和最新记录，最多 10 列 / 20 行。
+          本轮仅只读查询 {{ selectedDatabase.name }}（{{ selectedDatabase.database }} · {{ engines[selectedDatabase.engine] }} · {{ connectionLabel(selectedDatabase.ssh, hosts) }}），支持条件筛选、计数和最新记录，最多 10 列 / 20 行。
           明细仅在本页临时显示。清除数据库后恢复主机和应用工具。
         </p>
         <p v-else-if="databaseState === 'ready' && !databases.length" class="muted text-sm">请在数据库管理中登记 MySQL 或 PostgreSQL 连接并填写库名。</p>

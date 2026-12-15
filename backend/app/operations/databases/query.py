@@ -86,13 +86,14 @@ _MY_KEYS = """SELECT INDEX_NAME AS name, INDEX_NAME='PRIMARY' AS pk, NON_UNIQUE=
     ORDER BY pk DESC, INDEX_NAME, SEQ_IN_INDEX LIMIT 512"""
 
 
-async def read(profile: DatabaseConnection, password: str, body: Search | Table) -> dict:
+async def read(profile: DatabaseConnection, password: str, body: Search | Table, *, ssh: mysql.MySQLSSH | None = None) -> dict:
     if profile.engine not in ('postgresql', 'mysql') or not profile.database:
         raise HTTPException(422, '只读查询需要指定 MySQL 或 PostgreSQL 数据库名')
     if profile.engine == 'postgresql':
         async with postgres.connect(profile, password) as conn, conn.transaction(readonly=True):
             return await _run(conn.fetch, body, pg=True)
-    async with mysql.connect(profile, password) as cursor:
+    connection = mysql.connect(profile, password, ssh=ssh) if ssh else mysql.connect(profile, password)
+    async with connection as cursor:
         # EXPLAIN emits a Note with the expanded statement, including filter values.
         await cursor.execute('SET SESSION MAX_EXECUTION_TIME=3000, SESSION sql_notes=0')
         await cursor.execute('START TRANSACTION READ ONLY')

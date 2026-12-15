@@ -5,14 +5,25 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
-from sqlalchemy.orm import Mapped
+from sqlalchemy import ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db import Record, utcnow
+from app.db import Base, Record, utcnow
 from app.security.vault import scrub_sensitive_text
+
+
+class DatabaseSSH(Base):
+    """Optional one-to-one route. A missing host must never turn a route into a direct connection."""
+    __tablename__ = 'database_ssh_routes'
+    profile_id: Mapped[UUID] = mapped_column(ForeignKey('database_connections.id', ondelete='CASCADE'), primary_key=True)
+    host_id: Mapped[UUID] = mapped_column(ForeignKey('asset_hosts.id', ondelete='RESTRICT'), index=True)
+    target: Mapped[str]
+    network: Mapped[str | None]
 
 
 class DatabaseConnection(Record):
     __tablename__ = 'database_connections'
+    ssh: Mapped[DatabaseSSH | None] = relationship(lazy='joined', cascade='all, delete-orphan')
     name: Mapped[str]
     engine: Mapped[str]
     host: Mapped[str]
@@ -27,8 +38,34 @@ class DatabaseConnection(Record):
         return self.encrypted_password is not None
 
 
+_DOCKER_NAME = r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$'
+
+
+def valid_mysql_ip(value: str, *, container: bool = False) -> bool:
+    address = ip_address(value)
+    address = getattr(address, 'ipv4_mapped', None) or address
+    if address.is_loopback:
+        return not container
+    return not (address.is_unspecified or address.is_multicast or address.is_link_local or address.is_reserved
+                or '%' in value)
+
+
+class SSHRoute(BaseModel):
+    model_config = ConfigDict(extra='forbid', from_attributes=True)
+    host_id: UUID
+    target: Literal['address', 'container']
+    network: str | None = Field(default=None, pattern=_DOCKER_NAME)
+
+    @model_validator(mode='after')
+    def validate_network(self):
+        if self.network and (self.target != 'container' or scrub_sensitive_text(self.network) != self.network):
+            raise ValueError('请检查 Docker 网络名称')
+        return self
+
+
 class Profile(BaseModel):
     model_config = ConfigDict(extra='forbid', from_attributes=True)
+    ssh: SSHRoute | None = None
     name: str = Field(min_length=1, max_length=80)
     engine: Literal['postgresql', 'mysql', 'redis']
     host: str = Field(min_length=1, max_length=253)
@@ -44,18 +81,26 @@ class Profile(BaseModel):
             raise ValueError('请检查公开字段，不可包含凭据或连接串')
         return value
 
-    @field_validator('host')
-    @classmethod
-    def hostname(cls, value: str) -> str:
+    @model_validator(mode='after')
+    def hostname(self):
+        if self.ssh and self.engine != 'mysql':
+            raise ValueError('SSH 连接仅用于 MySQL')
+        if self.ssh and self.ssh.target == 'container':
+            if not re.fullmatch(_DOCKER_NAME, self.host):
+                raise ValueError('请填写 Docker 容器名称')
+            return self
         try:
-            ip_address(value)
+            ip_address(self.host)
         except ValueError:
             if not all(re.fullmatch(r'[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?', part)
-                       for part in value.removesuffix('.').split('.')):
+                       for part in self.host.removesuffix('.').split('.')):
                 raise ValueError('主机须为 IP 地址或域名') from None
-        if '%' in value:
-            raise ValueError('请使用无区域标识符的 IP 地址')
-        return value
+            if self.ssh and re.fullmatch(r'[0-9.]+', self.host):
+                raise ValueError('请填写完整的 IP 地址')
+        else:
+            if '%' in self.host or (self.ssh and not valid_mysql_ip(self.host)):
+                raise ValueError('请检查目标地址')
+        return self
 
     @model_validator(mode='after')
     def account(self):

@@ -1,4 +1,5 @@
 """One user-selected relational connection, scoped to one Copilot turn."""
+from hashlib import sha256
 import json
 import re
 from typing import Any
@@ -10,11 +11,11 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.prompts import UNTRUSTED_DATA_RULE
+from app.assets.service import AssetService
 from app.gateway.policy import sanitize_and_wrap_tool_output
 from app.operations.databases import query
-from app.operations.databases.access import read_profile
+from app.operations.databases.access import DatabaseReader
 from app.operations.databases.models import DatabaseConnection
-from app.security.vault import VaultService
 
 
 DATABASE_GUIDE = ('查看业务记录需要先选择只读数据库。请在「数据库管理」登记对应的 MySQL 或 PostgreSQL 连接并填写库名，'
@@ -49,19 +50,26 @@ class QueryResult(BaseModel):
 
 
 class DatabaseTurn:
-    def __init__(self, profile: DatabaseConnection, vault: VaultService):
-        self.profile = profile
-        self.vault = vault
+    def __init__(self, reader: DatabaseReader):
+        self.reader = reader
+        self.profile = reader.profile
         self.results: list[QueryResult] = []
 
     @classmethod
-    async def select(cls, session: AsyncSession, database_id: UUID, vault: VaultService):
+    async def select(cls, session: AsyncSession, database_id: UUID, assets: AssetService):
         profile = await session.get(DatabaseConnection, database_id)
         if profile is None:
             raise HTTPException(404, '数据库连接已删除，请刷新并重新选择')
         if profile.engine not in ('mysql', 'postgresql') or not profile.database:
             raise HTTPException(422, '请选择已填写库名的 MySQL 或 PostgreSQL 连接')
-        return cls(profile, vault)
+        return cls(await DatabaseReader.prepare(session, profile, assets))
+
+    def history_context(self) -> dict[str, str]:
+        # A saved id can be repointed. Keep route details out of message text and the model.
+        db = self.profile
+        route = (str(db.ssh.host_id), db.ssh.target, db.ssh.network) if db.ssh else None
+        key = json.dumps([db.engine, db.host, db.port, db.database, db.username, db.tls, route])
+        return {'database_id': str(db.id), 'target': sha256(key.encode()).hexdigest()}
 
     def prompt(self) -> str:
         target = sanitize_and_wrap_tool_output(json.dumps({
@@ -81,7 +89,7 @@ class DatabaseTurn:
                 body = schema.model_validate(kwargs)
                 if isinstance(body, Rows):
                     body = query.Query(**body.model_dump())
-                data = await read_profile(self.profile, self.vault, lambda db, password: query.read(db, password, body))
+                data = await self.reader.query(body)
                 if isinstance(body, query.Search):
                     tables = data['tables']
                     summary = {'tables': tables[:40], 'more': data['more'] or len(tables) > 40}

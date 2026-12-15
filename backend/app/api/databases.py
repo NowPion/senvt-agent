@@ -8,9 +8,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_container, get_session
-from app.operations.databases import mysql, postgres, query, redis
-from app.operations.databases.access import read_profile
-from app.operations.databases.models import DatabaseConnection, Probe, Profile, ProfileRead, ProfileWrite, Snapshot
+from app.operations.databases import query
+from app.operations.databases.access import DatabaseReader
+from app.operations.databases.models import DatabaseConnection, DatabaseSSH, Probe, Profile, ProfileRead, ProfileWrite, Snapshot, SSHRoute
+from app.operations.databases.mysql_ssh import verified_host
 from app.runtime.container import AppContainer
 
 
@@ -37,48 +38,58 @@ class ProfileRoute(APIRoute):
 
 
 router = APIRouter(prefix='/api/v1/databases', tags=['databases'], route_class=ProfileRoute)
-_ADAPTERS = {'postgresql': postgres, 'mysql': mysql, 'redis': redis}
 
 
 async def _get(session: AsyncSession, profile_id: UUID, *, lock: bool = False) -> DatabaseConnection:
-    profile = await session.get(DatabaseConnection, profile_id, with_for_update=lock)
+    profile = await session.get(DatabaseConnection, profile_id, with_for_update={'of': DatabaseConnection} if lock else None)
     if profile is None:
         raise HTTPException(404, '连接已被删除，请刷新列表')
     return profile
 
 
-@router.get('', response_model=list[ProfileRead])
+@router.get('', response_model=list[ProfileRead], response_model_exclude_none=True)
 async def list_databases(session: AsyncSession = Depends(get_session)):
     return (await session.scalars(select(DatabaseConnection).order_by(DatabaseConnection.created_at))).all()
 
 
-def _save_profile(profile: DatabaseConnection, body: ProfileWrite, container: AppContainer):
+async def _save_profile(session: AsyncSession, profile: DatabaseConnection, body: ProfileWrite, container: AppContainer):
+    previous = SSHRoute.model_validate(profile.ssh) if profile.ssh else None
+    if previous and 'ssh' not in body.model_fields_set:
+        raise HTTPException(409, '请明确选择保留 SSH 连接或切换到直连')
+    if body.ssh:
+        await verified_host(session, body.ssh.host_id, lock=True)
     if body.clear_password:
         profile.encrypted_password = None
     elif body.password:
         profile.encrypted_password = container.asset_service.vault.encrypt(body.password.get_secret_value())
-    elif profile.has_password and any(getattr(profile, key) != getattr(body, key)
-                                      for key in ('host', 'port', 'engine', 'username', 'tls')):
-        raise HTTPException(409, '目标、账号或 TLS 设置已改变，请重新输入密码或明确清除已存密码')
-    for key in Profile.model_fields:
+    elif profile.has_password and (previous != body.ssh or any(getattr(profile, key) != getattr(body, key)
+                                   for key in ('host', 'port', 'engine', 'username', 'tls'))):
+        raise HTTPException(409, '目标、SSH 路径、账号或 TLS 设置已改变，请重新输入密码或明确清除已存密码')
+    if body.ssh:
+        route = profile.ssh or DatabaseSSH()
+        route.host_id, route.target, route.network = body.ssh.host_id, body.ssh.target, body.ssh.network
+        profile.ssh = route
+    else:
+        profile.ssh = None
+    for key in Profile.model_fields.keys() - {'ssh'}:
         setattr(profile, key, getattr(body, key))
 
 
-@router.post('', response_model=ProfileRead, status_code=201)
+@router.post('', response_model=ProfileRead, response_model_exclude_none=True, status_code=201)
 async def create_database(body: ProfileWrite, session: AsyncSession = Depends(get_session),
                           container: AppContainer = Depends(get_container)):
     profile = DatabaseConnection()
-    _save_profile(profile, body, container)
+    await _save_profile(session, profile, body, container)
     session.add(profile)
     await session.commit()
     return profile
 
 
-@router.put('/{profile_id}', response_model=ProfileRead)
+@router.put('/{profile_id}', response_model=ProfileRead, response_model_exclude_none=True)
 async def update_database(profile_id: UUID, body: ProfileWrite, session: AsyncSession = Depends(get_session),
                           container: AppContainer = Depends(get_container)):
     profile = await _get(session, profile_id, lock=True)
-    _save_profile(profile, body, container)
+    await _save_profile(session, profile, body, container)
     await session.commit()
     return profile
 
@@ -90,35 +101,34 @@ async def delete_database(profile_id: UUID, session: AsyncSession = Depends(get_
 
 
 async def _read[T](profile_id: UUID, container: AppContainer, response: Response,
-                   operation: Callable[[DatabaseConnection, str], Awaitable[T]], timeout: int = 12) -> T:
+                   operation: Callable[[DatabaseReader], Awaitable[T]]) -> T:
     response.headers['Cache-Control'] = 'no-store'
     async with container.session_factory() as session:
         profile = await _get(session, profile_id)
-    return await read_profile(profile, container.asset_service.vault, operation, timeout)
+        reader = await DatabaseReader.prepare(session, profile, container.asset_service)
+    return await operation(reader)
 
 
 @router.post('/{profile_id}/test', response_model=Probe)
 async def test_database(profile_id: UUID, response: Response, container: AppContainer = Depends(get_container)):
-    return await _read(profile_id, container, response,
-                       lambda profile, password: _ADAPTERS[profile.engine].inspect(profile, password, full=False), 6)
+    return await _read(profile_id, container, response, lambda reader: reader.inspect(full=False))
 
 
 @router.post('/{profile_id}/status', response_model=Snapshot)
 async def database_status(profile_id: UUID, response: Response, container: AppContainer = Depends(get_container)):
-    return await _read(profile_id, container, response,
-                       lambda profile, password: _ADAPTERS[profile.engine].inspect(profile, password, full=True))
+    return await _read(profile_id, container, response, lambda reader: reader.inspect(full=True))
 
 
 @router.post('/{profile_id}/tables')
 async def list_tables(profile_id: UUID, body: query.Search, response: Response, container: AppContainer = Depends(get_container)):
-    return await _read(profile_id, container, response, lambda profile, password: query.read(profile, password, body))
+    return await _read(profile_id, container, response, lambda reader: reader.query(body))
 
 
 @router.post('/{profile_id}/schema')
 async def table_schema(profile_id: UUID, body: query.Table, response: Response, container: AppContainer = Depends(get_container)):
-    return await _read(profile_id, container, response, lambda profile, password: query.read(profile, password, body))
+    return await _read(profile_id, container, response, lambda reader: reader.query(body))
 
 
 @router.post('/{profile_id}/query')
 async def query_table(profile_id: UUID, body: query.Query, response: Response, container: AppContainer = Depends(get_container)):
-    return await _read(profile_id, container, response, lambda profile, password: query.read(profile, password, body))
+    return await _read(profile_id, container, response, lambda reader: reader.query(body))

@@ -2,7 +2,8 @@
 import { computed, ref, shallowRef, onBeforeUnmount, onMounted, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../app/api';
-import { engines, type DatabaseProfile, type DatabaseSnapshot } from '../features/databases/api';
+import type { HostRead } from '../features/assets/types';
+import { connectionLabel, engines, type DatabaseProfile, type DatabaseSnapshot } from '../features/databases/api';
 import DatabaseEditor from '../features/databases/DatabaseEditor.vue';
 import DatabaseReport from '../features/databases/DatabaseReport.vue';
 import QueryWorkbench from '../features/databases/QueryWorkbench.vue';
@@ -10,6 +11,8 @@ import QueryWorkbench from '../features/databases/QueryWorkbench.vue';
 const route = useRoute();
 const router = useRouter();
 const profiles = ref<DatabaseProfile[]>([]);
+const hosts = shallowRef<HostRead[]>([]);
+const hostState = ref<'idle' | 'loading' | 'ready' | 'failed'>('idle');
 const selected = ref('');
 const active = computed(() => profiles.value.find((row) => row.id === selected.value));
 const filter = ref('');
@@ -70,12 +73,25 @@ function start(action: 'new' | 'edit' | 'delete') {
   reset();
   mode.value = action;
 }
+async function loadHosts() {
+  if (hostState.value === 'loading') return;
+  hostState.value = 'loading';
+  try {
+    hosts.value = (await api.listHosts()).filter(host => host.host_key_fingerprint?.trim());
+    hostState.value = 'ready';
+  } catch {
+    hosts.value = [];
+    hostState.value = 'failed';
+  }
+}
 async function load() {
   loading.value = true;
   loadError.value = '';
   try {
     profiles.value = await api.listDatabases();
-    if (!disposed) applyRoute();
+    if (disposed) return;
+    applyRoute();
+    if (profiles.value.some(row => row.ssh)) void loadHosts();
   } catch (cause) {
     loadError.value = cause instanceof Error ? cause.message : '无法读取已保存的连接';
   } finally {
@@ -154,17 +170,22 @@ onBeforeUnmount(() => {
       <aside class="panel inventory" aria-label="数据库连接">
         <div class="p-4"><h2 class="font-semibold mb-3">已存连接 · {{ profiles.length }}</h2>
           <el-input v-model="filter" type="search" clearable aria-label="筛选连接" placeholder="名称、地址或类型" />
+          <p v-if="mode === 'view' && hostState === 'failed'" role="alert" class="error mt-2">
+            SSH 主机名称加载失败 <el-button text @click="loadHosts">重试</el-button>
+          </p>
         </div>
         <div v-if="visible.length" class="connections">
           <button v-for="row in visible" :key="row.id" type="button" :aria-pressed="selected === row.id && mode !== 'new'"
-            :aria-label="`选择${row.name}`" :disabled="mode !== 'view'" @click="select(row.id)">
+            :aria-label="`选择${row.name}`" :aria-describedby="`route-${row.id}`" :disabled="mode !== 'view'" @click="select(row.id)">
             <strong>{{ row.name }}</strong><span>{{ engines[row.engine] }}</span>
+            <small :id="`route-${row.id}`">{{ connectionLabel(row.ssh, hosts) }}</small>
             <small>{{ row.host }}:{{ row.port }}{{ row.database ? ` / ${row.database}` : '' }}</small>
           </button>
         </div>
         <p v-else class="empty-state">{{ profiles.length ? '没有匹配的连接' : '还没有保存连接' }}</p>
       </aside>
       <DatabaseEditor v-if="mode === 'edit' || mode === 'new'" :key="mode" :profile="mode === 'edit' ? active : undefined"
+        :hosts="hosts" :host-state="hostState" @load-hosts="loadHosts"
         @busy="saving = $event" @saved="saved" @cancel="mode = 'view'" />
       <section v-else-if="!active && route.query.connectionId !== undefined" class="panel empty-state" role="alert">
         <h2 class="font-semibold mb-2">链接中的连接无效或已删除</h2>
@@ -194,7 +215,8 @@ onBeforeUnmount(() => {
         </header>
         <div class="p-4 space-y-3">
           <div class="details">
-            <p class="break-all">{{ engines[active.engine] }} · {{ active.host }}:{{ active.port }}{{ active.database ? ` / ${active.database}` : '' }}</p>
+            <p class="break-all">{{ engines[active.engine] }} · {{ connectionLabel(active.ssh, hosts) }}</p>
+            <p class="break-all">{{ active.host }}:{{ active.port }}{{ active.database ? ` / ${active.database}` : '' }}</p>
             <p class="muted text-sm break-all">{{ active.username || '默认账号' }} · {{ active.has_password ? '密码已加密' : '未保存密码' }} · {{ active.tls ? 'TLS 证书校验' : '未启用 TLS' }}</p>
           </div>
           <div class="flex gap-2 flex-wrap">

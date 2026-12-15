@@ -239,6 +239,68 @@ describe('copilot read-only database scope', () => {
     } finally { wrapper.unmount(); }
   });
 
+  const viaContainer = { host_id: 'h1', target: 'container' } as const;
+  const viaAddress = { host_id: 'h1', target: 'address' } as const;
+  const mysql: DatabaseProfile = { ...database, engine: 'mysql', host: 'dong-mysql', port: 3306 };
+
+  it('distinguishes database routes without binding the conversation to the SSH host', async () => {
+    vi.mocked(api.listDatabases).mockResolvedValue([
+      database, { ...mysql, id: 'db2', ssh: viaAddress }, { ...mysql, id: 'db3', ssh: { ...viaContainer, network: 'orders_net' } },
+    ]);
+    const { wrapper } = await openPage('/workbench?mode=copilot&new=1');
+    try {
+      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      expect(selector.get('[value="db1"]').text()).toContain('直连');
+      expect(selector.get('[value="db2"]').text()).toMatch(/SSH 内网地址.*node/);
+      expect(selector.get('[value="db3"]').text()).toMatch(/SSH 容器.*node.*orders_net/);
+      expect(selector.text()).not.toContain('dong-mysql');
+      await selector.setValue('db3');
+      expect(wrapper.get('#database-scope').text()).toContain('SSH 容器');
+      expect(wrapper.getComponent({ name: 'ElSelect' }).props('modelValue')).toBeNull();
+    } finally { wrapper.unmount(); }
+  });
+
+  it.each([
+    ['direct to SSH', undefined, viaAddress],
+    ['SSH to direct', viaContainer, null],
+    ['host', viaContainer, { ...viaContainer, host_id: 'h2' }],
+    ['target kind', viaContainer, viaAddress],
+    ['network', { ...viaContainer, network: 'old' }, { ...viaContainer, network: 'new' }],
+    ['automatic network', { ...viaContainer, network: 'old' }, viaContainer],
+  ] as const)('preserves the original question and stops before creating a chat after a change of %s', async (_, before, after) => {
+    vi.mocked(api.listDatabases).mockResolvedValueOnce([{ ...mysql, ssh: before }]).mockResolvedValue([{ ...mysql, ssh: after }]);
+    const create = vi.spyOn(api, 'createCopilotSession').mockResolvedValue(session);
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('one'));
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
+    const { wrapper } = await openPage('/workbench?mode=copilot&new=1');
+    try {
+      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      await selector.setValue('db1');
+      await ask(wrapper, '查订单');
+      expect(create).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(selector.element.value).toBe('');
+      expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe('查订单');
+      expect(wrapper.text()).toContain('未发送');
+    } finally { wrapper.unmount(); }
+  });
+
+  it.each([
+    ['direct', undefined, null],
+    ['automatic network', viaContainer, { ...viaContainer, network: null }],
+    ['explicit network', { ...viaContainer, network: 'net' }, { network: 'net', ...viaContainer }],
+  ] as const)('accepts an unchanged %s route and sends only the database id', async (_, before, after) => {
+    vi.mocked(api.listDatabases).mockResolvedValueOnce([{ ...mysql, ssh: before }]).mockResolvedValue([{ ...mysql, ssh: after }]);
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('one'));
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, host_id: null });
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      await wrapper.get(databaseSelect).setValue('db1');
+      await ask(wrapper, '查订单');
+      expect(send).toHaveBeenCalledWith('s1', { content: '查订单', host_id: null, app_id: null, database_id: 'db1' });
+    } finally { wrapper.unmount(); }
+  });
+
   it('stops before sending if a registered id now points to a different database', async () => {
     vi.mocked(api.listDatabases).mockResolvedValueOnce([database]).mockResolvedValue([{ ...database, database: 'other' }]);
     const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('one'));

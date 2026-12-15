@@ -1,8 +1,28 @@
 import { request, requestVoid } from '../../shared/api/http';
+import type { HostRead } from '../assets/types';
 import type { DatabaseQuery, QueryPage, TableInfo, TableSelection } from './queries';
 
 export const engines = { postgresql: 'PostgreSQL', mysql: 'MySQL', redis: 'Redis' };
 export type Engine = keyof typeof engines;
+export const connectionModes = { direct: '直连', address: 'SSH 内网地址', container: 'SSH 容器' };
+export interface DatabaseSsh {
+  host_id: string;
+  target: 'address' | 'container';
+  network?: string | null;
+}
+
+export function sameSshRoute(before?: DatabaseSsh | null, after?: DatabaseSsh | null) {
+  return before?.host_id === after?.host_id && before?.target === after?.target &&
+    (before?.network ?? null) === (after?.network ?? null);
+}
+
+export function connectionLabel(ssh: DatabaseSsh | null | undefined, hosts: HostRead[]) {
+  if (!ssh) return connectionModes.direct;
+  const host = hosts.find(item => item.id === ssh.host_id && item.host_key_fingerprint?.trim());
+  return [connectionModes[ssh.target], host?.name, ssh.target === 'container' && ssh.network && `网络 ${ssh.network}`]
+    .filter(Boolean).join(' · ');
+}
+
 export interface ConnectionFields {
   name: string;
   engine: Engine;
@@ -11,6 +31,7 @@ export interface ConnectionFields {
   database: string;
   username: string;
   tls: boolean;
+  ssh?: DatabaseSsh | null;
 }
 export interface DatabaseProfile extends ConnectionFields {
   id: string;
