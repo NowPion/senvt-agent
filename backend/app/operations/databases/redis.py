@@ -1,13 +1,19 @@
-import re
+import asyncio
+from contextlib import asynccontextmanager, AsyncExitStack
 from datetime import UTC, datetime
+import re
+import ssl
 from time import monotonic
 
-from redis.asyncio import Redis
+import asyncssh
+from redis.asyncio import Connection, ConnectionPool, Redis
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
-from redis.exceptions import ResponseError
+from redis.exceptions import ConnectionError as RedisConnectionError, ResponseError
 
 from .models import CatalogItem, DatabaseConnection, Probe, Session, SlowQuery, Snapshot, version
+from .ssh import DatabaseSSHRoute
+from .tls import tls_target
 
 
 _INFO = {
@@ -54,14 +60,48 @@ def populate_info(report: Snapshot, info: dict):
                 break
 
 
-async def inspect(profile: DatabaseConnection, password: str, *, full: bool, ssh=None) -> Probe:
-    if ssh or profile.ssh:
-        raise ValueError('Redis SSH route not available')
-    client = Redis(host=profile.host, port=profile.port, username=profile.username or None, password=password or None,
+class _TunnelConnection(Connection):
+    def __init__(self, *, open_socket, context, **kwargs):
+        super().__init__(**kwargs)
+        self._open_socket = open_socket
+        self._context = context
+
+    async def _connect(self):
+        # Redis can reconnect between commands. Never reuse a consumed socket or dial the host directly.
+        async with asyncio.timeout(self.socket_connect_timeout):
+            self._reader, self._writer = await asyncio.open_connection(
+                sock=await self._open_socket(), ssl=self._context,
+                server_hostname=self.host if self._context else None,
+            )
+
+
+@asynccontextmanager
+async def connect(profile: DatabaseConnection, password: str, ssh: DatabaseSSHRoute | None):
+    options = dict(port=profile.port, username=profile.username or None, password=password or None,
                    db=int(profile.database), socket_connect_timeout=4, socket_timeout=3, max_connections=1,
-                   ssl=profile.tls, ssl_check_hostname=profile.tls, ssl_cert_reqs='required',
                    protocol=2, decode_responses=False, retry=Retry(NoBackoff(), 0))
-    try:
+    async with AsyncExitStack() as stack:
+        if ssh or profile.ssh:
+            name, context = await asyncio.to_thread(tls_target, profile, ssh)
+            open_socket = await stack.enter_async_context(ssh.tunnel(profile))
+            pool = ConnectionPool(connection_class=_TunnelConnection, host=name, context=context,
+                                  open_socket=open_socket, **options)
+            client = Redis(connection_pool=pool)
+        else:
+            client = Redis(host=profile.host, ssl=profile.tls, ssl_check_hostname=profile.tls,
+                           ssl_cert_reqs='required', **options)
+        stack.push_async_callback(client.aclose, close_connection_pool=True)
+        try:
+            yield client
+        except RedisConnectionError as exc:
+            # redis-py wraps transport errors. Keep the existing sanitized SSH/TLS diagnostics.
+            if isinstance(exc.__cause__, (asyncssh.Error, ssl.SSLError)):
+                raise exc.__cause__ from None
+            raise
+
+
+async def inspect(profile: DatabaseConnection, password: str, *, full: bool, ssh: DatabaseSSHRoute | None = None) -> Probe:
+    async with connect(profile, password, ssh) as client:
         start = monotonic()
         await client.ping()
         latency = round((monotonic() - start) * 1000, 2)
@@ -93,5 +133,3 @@ async def inspect(profile: DatabaseConnection, password: str, *, full: bool, ssh
         except ResponseError:
             report.warnings.append('无法读取慢日志，请检查 SLOWLOG GET 权限。')
         return report
-    finally:
-        await client.aclose()

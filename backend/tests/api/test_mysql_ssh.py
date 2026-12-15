@@ -109,9 +109,10 @@ async def test_target_must_be_an_explicit_verified_mysql_route(console, sample_p
                 {'target': 'container'}, dict(route, target='container', network='not a name')]:
         resp = await client.post(BASE, json={**DIRECT, 'ssh': bad})
         assert resp.status_code == 422 and 'private-marker' not in resp.text
-    pg = await client.post(BASE, json={**DIRECT, 'engine': 'postgresql', 'ssh': route})
-    assert pg.status_code == 409 and 'SSH' in pg.text
-    for fields in [{'engine': 'redis', 'database': '0'}, {'host': '169.254.169.254'},
+    for fields in [dict(engine='postgresql'), dict(engine='redis', database='0')]:
+        unverified = await client.post(BASE, json={**DIRECT, **fields, 'ssh': route})
+        assert unverified.status_code == 409 and 'SSH' in unverified.text
+    for fields in [{'host': '169.254.169.254'},
                    {'host': '0.0.0.0'}, {'host': '224.0.0.1'}, {'host': '::'}, {'host': '255.255.255.255'}]:
         resp = await client.post(BASE, json={**DIRECT, **fields, 'ssh': route})
         assert resp.status_code == 422
@@ -353,6 +354,82 @@ async def test_postgres_sslrequest_uses_bound_name_on_the_tunnel(console, target
     response = await client.post(f'{BASE}/{profile_id}/test')
     assert response.status_code == 502 and 'TLS' in response.text and 'private-marker' not in response.text
     assert names == ['sql.test'] and remote.closed == 1
+
+
+@pytest.mark.parametrize('mode', ['address', 'container'])
+async def test_redis_ssh_diagnostics_reconnect_and_close_pool(console, target, remote, monkeypatch, mode):
+    import os
+    from redis.asyncio import Redis
+
+    port = os.getenv('SENVT_TEST_REDIS_PORT')
+    if not port:
+        pytest.skip('Requires the throwaway Redis instance')
+    client, _ = console
+    destination = '172.18.0.5' if mode == 'container' else 'redis.internal.invalid'
+    connections = []
+
+    async def forward(host, db_port):
+        remote.targets.append((host, db_port))
+        assert (host, db_port) == (destination, 6379)
+        return await asyncio.open_connection('127.0.0.1', int(port))
+
+    original = Redis.info
+
+    async def after_disconnect(instance, *args, **kwargs):
+        await instance.connection_pool.disconnect()
+        report = await original(instance, *args, **kwargs)
+        connections.extend(instance.connection_pool._available_connections)
+        return report
+
+    monkeypatch.setattr(remote, 'open_connection', forward)
+    monkeypatch.setattr(Redis, 'info', after_disconnect)
+    saved = await client.post(BASE, json=dict(target, engine='redis', database='1', username='',
+                              password=os.getenv('SENVT_TEST_REDIS_PASSWORD'), tls=False, port=6379,
+                              host=target['host'] if mode == 'container' else destination, ssh=dict(target['ssh'], target=mode)))
+    assert saved.status_code == 201
+    path = f"{BASE}/{saved.json()['id']}"
+    assert (await client.post(path + '/test')).status_code == 200
+    result = await client.post(path + '/status')
+    assert result.status_code == 200
+    report = result.json()
+    assert report['metrics']['memory_bytes'] > 0 and any(row['database'] == 'db1' for row in report['sessions'])
+    assert connections and all(not connection.is_connected for connection in connections)
+    for action in ('sync-databases', 'tables'):
+        assert (await client.post(path + '/' + action, json={})).status_code == 422
+    assert remote.closed == 2 and remote.targets == [(destination, 6379)] * 3
+    assert len(remote.commands) == (2 if mode == 'container' else 0)
+
+
+async def test_redis_tls_ignores_legacy_mysql_binding_and_never_uses_direct(console, target, remote, monkeypatch, pin_dir):
+    client, _ = console
+    saved = await client.post(BASE, json=dict(target, engine='redis', database='0', username=''))
+    assert saved.status_code == 201
+    filename = f"{saved.json()['id']}.json"
+    pin = _pin(target)
+    (pin_dir / filename).write_text(json.dumps(pin), encoding='utf-8')
+    names = []
+    original = asyncio.open_connection
+
+    async def connect(*args, **kwargs):
+        if kwargs.get('ssl'):
+            assert not args and kwargs['sock'] and kwargs['ssl'].check_hostname
+            names.append(kwargs['server_hostname'])
+            raise ssl.SSLCertVerificationError('private-marker')
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'open_connection', connect)
+    for bound in [False, True]:
+        if bound:
+            common = pin_dir.parent / 'database-tls' / filename
+            common.parent.mkdir()
+            common.write_text(json.dumps(dict(pin, engine='redis', server_name='redis.test')), encoding='utf-8')
+        result = await client.post(f"{BASE}/{saved.json()['id']}/test")
+        assert result.status_code == 502 and 'private-marker' not in result.text
+    assert names == ['dong-mysql', 'redis.test'] and remote.closed == 2
+    remote.rejected = True
+    result = await client.post(f"{BASE}/{saved.json()['id']}/test")
+    assert result.status_code == 502 and 'SSH' in result.text and remote.closed == 3
+    assert len(names) == 2
 
 
 async def test_address_route_delegates_hostname_to_ssh_host(console, target, remote, driver):

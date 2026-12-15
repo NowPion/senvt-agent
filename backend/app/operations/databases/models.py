@@ -95,8 +95,6 @@ class Profile(BaseModel):
 
     @model_validator(mode='after')
     def hostname(self):
-        if self.ssh and self.engine == 'redis':
-            raise ValueError('Redis 暂不支持 SSH 连接')
         if self.ssh and self.ssh.target == 'container':
             if not re.fullmatch(_DOCKER_NAME, self.host):
                 raise ValueError('请填写 Docker 容器名称')
