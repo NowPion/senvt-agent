@@ -344,9 +344,12 @@ class CopilotService:
         host_id: UUID | None = None,
         app_id: UUID | None = None,
         database_id: UUID | None = None,
+        database_name: str | None = None,
     ) -> CopilotMessageRead:
         chat_session = await required(session, CopilotSession, session_id)
-        database = (await DatabaseTurn.select(session, database_id, self.assets)
+        if database_name is not None and database_id is None:
+            raise HTTPException(422, '请同时选择数据库连接和库名')
+        database = (await DatabaseTurn.select(session, database_id, self.assets, database_name)
                     if database_id is not None else None)
         if host_id is not None:
             chat_session.host_id = host_id

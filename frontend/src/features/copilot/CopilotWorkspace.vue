@@ -11,7 +11,7 @@ const props = defineProps<ChatLink>();
 const emit = defineEmits<{ select: [id: string, replace?: boolean] }>();
 const { apps, hosts, errors, load, loading: loadingTargets } = useTargets(false);
 const {
-  sessions, active, draft, hostId, appId, databaseId, databases, databaseState, loadDatabases,
+  sessions, active, draft, hostId, appId, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
   listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession,
   loadList, open, newChat, remove, send, decide,
 } = useConversation(props, (id, replace) => emit('select', id, replace));
@@ -21,7 +21,6 @@ const containerName = computed(() => {
     return app.healthcheck_url.slice('docker://'.length);
   }
 });
-const selectedDatabase = computed(() => databases.value.find(item => item.id === databaseId.value));
 const latest = { icon: 'databases', label: '查询所选库中 orders 表的最新 10 条记录' } as const;
 const prompts = [
   { icon: 'chart', label: '巡检 Docker 容器、负载、内存和磁盘状态' },
@@ -137,15 +136,15 @@ function submit(event?: KeyboardEvent) {
               <a href="/databases" class="text-[var(--accent)] hover:underline">管理数据库</a>
             </div>
             <div class="flex items-center gap-2">
-              <select id="copilot-database" v-model="databaseId" aria-label="只读数据库" autocomplete="off"
+              <select id="copilot-database" v-model="databaseKey" aria-label="只读数据库" autocomplete="off"
                 :disabled="busy || !databases.length" :aria-describedby="selectedDatabase ? 'database-scope' : undefined">
                 <option value="">{{ databaseState === 'loading' ? '正在加载数据库…' : databaseState === 'failed' ? '数据库列表加载失败'
                   : databases.length ? '不使用数据库' : '暂无可用数据库' }}</option>
-                <option v-for="db in databases" :key="db.id" :value="db.id">
+                <option v-for="db in databases" :key="db.key" :value="db.key">
                   {{ db.name }} · {{ db.database }} · {{ engines[db.engine] }} · {{ connectionLabel(db.ssh, hosts) }}{{ db.name === containerName ? '（与容器同名）' : '' }}
                 </option>
               </select>
-              <button v-if="databaseId" type="button" aria-label="清除数据库" :disabled="busy" @click="databaseId = ''">清除</button>
+              <button v-if="databaseKey" type="button" aria-label="清除数据库" :disabled="busy" @click="databaseKey = ''">清除</button>
               <button v-if="databaseState === 'failed'" type="button" aria-label="重试加载数据库" @click="loadDatabases()">重试</button>
             </div>
           </div>
@@ -154,7 +153,7 @@ function submit(event?: KeyboardEvent) {
           本轮仅只读查询 {{ selectedDatabase.name }}（{{ selectedDatabase.database }} · {{ engines[selectedDatabase.engine] }} · {{ connectionLabel(selectedDatabase.ssh, hosts) }}），支持条件筛选、计数和最新记录，最多 10 列 / 20 行。
           明细仅在本页临时显示。清除数据库后恢复主机和应用工具。
         </p>
-        <p v-else-if="databaseState === 'ready' && !databases.length" class="muted text-sm">请在数据库管理中登记 MySQL 或 PostgreSQL 连接并填写库名。</p>
+        <p v-else-if="databaseState === 'ready' && !databases.length" class="muted text-sm">请在数据库管理中为 MySQL 连接点击“同步库名”，或填写 MySQL、PostgreSQL 的默认库名。</p>
         <p v-if="requiresNewSession" class="muted text-sm">目标绑定已变更，发送时会新建对话，原对话保留在历史记录中。</p>
         <p v-else-if="targetChanged" class="muted text-sm">目标变更将在发送后生效。历史审批仍对应原目标，请先核对。</p>
         <p v-if="unavailable && !loadingTargets" role="alert" class="text-[var(--danger)]">目标不可用，请重新选择主机或应用。</p>

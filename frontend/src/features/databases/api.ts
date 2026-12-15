@@ -36,6 +36,7 @@ export interface ConnectionFields {
 export interface DatabaseProfile extends ConnectionFields {
   id: string;
   has_password: boolean;
+  available_databases?: string[];
 }
 export interface DatabaseWrite extends ConnectionFields {
   password?: string;
@@ -90,6 +91,8 @@ export const databasesApi = {
   deleteDatabase: (id: string) => requestVoid(`${base}/${id}`, { method: 'DELETE' }),
   testDatabase: (id: string, signal?: AbortSignal) =>
     request<{ latency_ms: number }>(`${base}/${id}/test`, { method: 'POST', signal }),
+  syncDatabaseNames: (id: string, signal: AbortSignal) =>
+    request<DatabaseProfile>(`${base}/${id}/sync-databases`, { method: 'POST', signal }),
   databaseStatus: (id: string, signal?: AbortSignal) =>
     request<DatabaseSnapshot>(`${base}/${id}/status`, { method: 'POST', signal }),
   databaseTables: (id: string, search: string, signal: AbortSignal) =>

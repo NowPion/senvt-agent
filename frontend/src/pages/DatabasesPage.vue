@@ -25,7 +25,8 @@ const mode = ref<'new' | 'edit' | 'delete' | 'view'>('view');
 const loading = ref(true);
 const loadError = ref('');
 const saving = ref(false);
-const pending = ref<'test' | 'status' | ''>('');
+type Inspection = 'test' | 'status' | 'sync';
+const pending = ref<Inspection | ''>('');
 const message = ref('');
 const error = ref('');
 const snapshot = shallowRef<DatabaseSnapshot>();
@@ -124,7 +125,7 @@ async function remove() {
     saving.value = false;
   }
 }
-async function inspect(action: 'test' | 'status') {
+async function inspect(action: Inspection) {
   if (!active.value || pending.value) return;
   const id = active.value.id;
   const controller = new AbortController();
@@ -136,6 +137,13 @@ async function inspect(action: 'test' | 'status') {
     if (action === 'test') {
       const result = await api.testDatabase(id, controller.signal);
       if (!controller.signal.aborted) message.value = `连接成功，用时 ${result.latency_ms} ms`;
+    } else if (action === 'sync') {
+      const result = await api.syncDatabaseNames(id, controller.signal);
+      if (controller.signal.aborted) return;
+      const index = profiles.value.findIndex(item => item.id === id);
+      if (index < 0 || result.id !== id) throw new Error('连接已变更，请刷新后重新同步');
+      profiles.value[index] = result;
+      message.value = `已同步 ${result.available_databases?.length ?? 0} 个业务库`;
     } else {
       const result = await api.databaseStatus(id, controller.signal);
       if (!controller.signal.aborted) snapshot.value = result;
@@ -194,7 +202,7 @@ onBeforeUnmount(() => {
       <section v-else-if="!active" class="panel empty-state">
         <h2 class="font-semibold mb-2">添加第一个只读连接</h2>
         <p>点击“新建连接”，填写主机、端口和只读账号。密码由本机密钥加密保存。</p>
-        <p>测试连接、刷新状态或打开只读查询时才会访问实例。</p>
+        <p>测试连接、同步库名、刷新状态或打开只读查询时才会访问实例。</p>
       </section>
       <section v-else-if="mode === 'delete'" class="panel p-5 space-y-3 break-all">
         <h2 class="font-semibold">删除连接“{{ active.name }}”？</h2>
@@ -222,12 +230,17 @@ onBeforeUnmount(() => {
           <div class="flex gap-2 flex-wrap">
             <el-button :loading="pending === 'test'" :disabled="!!pending" @click="inspect('test')">测试连接</el-button>
             <el-button type="primary" :loading="pending === 'status'" :disabled="!!pending" @click="inspect('status')">刷新状态</el-button>
+            <el-button v-if="active.engine === 'mysql'" :loading="pending === 'sync'" :disabled="!!pending" @click="inspect('sync')">同步库名</el-button>
             <el-button v-if="active.engine !== 'redis'" :disabled="!!pending || !active.database" :aria-expanded="querying"
               @click="querying = !querying; error = message = ''">{{ querying ? '关闭查询' : '只读查询' }}</el-button>
           </div>
           <p v-if="pending || message" class="feedback" role="status">{{ pending ? '正在连接数据库…' : message }}</p>
           <p v-if="error" role="alert" class="error">{{ error }}</p>
-          <p v-if="active.engine === 'mysql' && !active.database" class="muted text-sm">编辑连接并指定数据库名后可查询表数据。</p>
+          <template v-if="active.engine === 'mysql'">
+            <p v-if="active.available_databases" class="muted text-sm break-words">运维助手可选库 · {{ active.available_databases.join('、') || '未发现可用业务库，请检查账号权限' }}</p>
+            <p v-else class="muted text-sm">点击“同步库名”，即可在运维助手中分别选择此账号可见的业务库。</p>
+            <p v-if="!active.database" class="muted text-sm">如需在本页使用只读查询，请编辑连接并指定默认库。</p>
+          </template>
           <p v-if="!querying && !snapshot && !pending" class="muted text-sm">点击“刷新状态”读取一次运行指标、{{ active.engine === 'redis' ? '键空间' : '库表容量' }}、活动连接和慢查询。完成后自动断开。</p>
         </div>
         <QueryWorkbench v-if="querying" :key="active.id" :id="active.id" />

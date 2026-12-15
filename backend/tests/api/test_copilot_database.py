@@ -141,6 +141,68 @@ async def test_only_bounded_queries_on_selected_profile_can_return_rows(chat, or
     assert 'private-marker' not in str([m.content for m in model.requests[-1] if isinstance(m, ToolMessage)])
 
 
+@pytest.mark.parametrize('default', ['', 'shop'])
+async def test_synced_mysql_names_scope_queries_and_history_without_mutating_default(chat, monkeypatch, default):
+    client, model, path, _ = chat
+    fields = dict(name='shared', engine='mysql', host='db.test', port=3306, database=default, username='reader')
+    profile = (await client.post('/api/v1/databases', json=fields)).json()
+    base = f"/api/v1/databases/{profile['id']}"
+    opened = []
+    catalog = ['billing', 'shop', 'mysql', 'information_schema', 'sys', 'performance_schema', 'bad name']
+
+    @asynccontextmanager
+    async def connect(profile, password, **kwargs):
+        opened.append(profile.database)
+
+        class Cursor:
+            async def execute(self, sql, params=None):
+                self.sql = sql
+
+            async def fetchall(self):
+                if 'information_schema.SCHEMATA' in self.sql:
+                    return [{'name': name} for name in catalog]
+                assert 'information_schema.TABLES' in self.sql and 'DATABASE()' in self.sql
+                return [{'schema_name': profile.database, 'name': 'items'}]
+
+        yield Cursor()
+
+    monkeypatch.setattr(mysql, 'connect', connect)
+    question = {'database_id': profile['id'], 'database_name': 'billing', 'content': '列出表'}
+    result = await client.post(path + '/messages', json=question)
+    assert result.status_code == 422 and not model.requests and not opened
+    synced = await client.post(base + '/sync-databases')
+    assert synced.status_code == 200 and synced.json()['available_databases'] == ['billing', 'shop']
+    assert synced.headers['cache-control'] == 'no-store'
+    assert (await client.get('/api/v1/databases')).json() == [synced.json()]
+    assert opened == [default]
+    for change in [{'database_id': None}, {'database_name': 'mysql'}, {'database_name': 'other'}, {'database_name': None}]:
+        blocked = await client.post(path + '/messages', json={**question, **change})
+        assert blocked.status_code == 422
+    assert not model.requests and (await client.get(path)).json()['messages'] == []
+    for name, text in [('billing', '只看收款'), ('billing', '继续'), ('shop', '列出表')]:
+        model.calls = [('database_list_tables', {})]
+        response = await client.post(path + '/messages', json={**question, 'content': text, 'database_name': name})
+        assert response.status_code == 200 and response.json()['tool_runs'][0]['succeeded']
+        assert name in model.requests[-1][0].content
+        if text == '继续':
+            assert '只看收款' in str(model.requests[-1])
+    assert '只看收款' not in str(model.requests[-1]) and 'billing' not in str(model.requests[-1])
+    assert opened == [default, 'billing', 'billing', 'shop']
+    assert (await client.get('/api/v1/databases')).json()[0]['database'] == default
+    model.calls = [('database_count_rows', {'schema_name': 'shop', 'table': 'items'})]
+    refused = await client.post(path + '/messages', json=question)
+    assert not refused.json()['tool_runs'][0]['succeeded'] and len(opened) == 4
+    catalog[:] = ['shop']
+    assert (await client.post(base + '/sync-databases')).json()['available_databases'] == ['shop']
+    assert (await client.post(path + '/messages', json=question)).status_code == 422
+    catalog.clear()
+    assert (await client.post(base + '/sync-databases')).json()['available_databases'] == []
+    assert (await client.post(path + '/messages', json={**question, 'database_name': 'shop'})).status_code == 422
+    changed = await client.put(base, json={**fields, 'username': 'different'})
+    assert changed.status_code == 200 and 'available_databases' not in changed.json()
+    assert (await client.delete(base)).status_code == 204
+
+
 async def test_mysql_uses_registered_database_readonly_transaction_and_redacts_cells(chat, monkeypatch):
     client, model, path, _ = chat
     profile = (await client.post('/api/v1/databases', json={'name': 'dong-mysql', 'engine': 'mysql', 'host': 'db.test',

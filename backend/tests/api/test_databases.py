@@ -74,6 +74,7 @@ async def test_postgres_on_isolated_test_database(client, db_session):
                 username=url.username, password=url.password, tls=False)
     profile = (await client.post(BASE, json=body)).json()
     target = f"{BASE}/{profile['id']}"
+    assert (await client.post(f'{target}/sync-databases')).status_code == 422
     test = await client.post(f'{target}/test')
     assert test.status_code == 200 and test.json()['latency_ms'] >= 0
     result = await client.post(f'{target}/status')
@@ -111,6 +112,12 @@ async def test_throwaway_local_instance(client, engine):
         if os.getenv(prefix + 'EXPECT_SLOWLOG') == '1':
             assert any(row['operation'] == 'PING' for row in report['slow_queries'])
     else:
+        catalog = await client.post(f'{target}/sync-databases')
+        assert catalog.status_code == 200
+        names = catalog.json()['available_databases']
+        assert not {'mysql', 'sys', 'performance_schema', 'information_schema'}.intersection(names)
+        if body['database']:
+            assert body['database'] in names
         assert report['metrics']['max_connections'] > 0
         assert report['slow_queries'] or any('performance_schema' in item for item in report['warnings'])
 

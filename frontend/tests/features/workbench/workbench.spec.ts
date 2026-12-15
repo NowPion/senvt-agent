@@ -243,6 +243,48 @@ describe('copilot read-only database scope', () => {
   const viaAddress = { host_id: 'h1', target: 'address' } as const;
   const mysql: DatabaseProfile = { ...database, engine: 'mysql', host: 'dong-mysql', port: 3306 };
 
+  it.each(['', 'shop'])('offers two distinct databases on one MySQL connection with default "%s"', async defaultName => {
+    const shared = { ...mysql, ssh: viaContainer, database: defaultName, available_databases: ['shop', 'billing'] };
+    vi.mocked(api.listDatabases).mockResolvedValue([shared]);
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('one'));
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      const select = wrapper.get<HTMLSelectElement>(databaseSelect);
+      const options = Array.from(select.element.options).filter(option => option.value);
+      expect(options.map(option => option.text)).toEqual([
+        expect.stringMatching(/orders-db.*shop.*SSH 容器/), expect.stringMatching(/orders-db.*billing.*SSH 容器/),
+      ]);
+      expect(select.element.value).toBe('');
+      for (const [index, name] of ['shop', 'billing'].entries()) {
+        await select.setValue(options[index].value);
+        expect(wrapper.get('#database-scope').text()).toContain(name);
+        await ask(wrapper, '查看表');
+        expect(send).toHaveBeenNthCalledWith(index + 1, 's1', {
+          content: '查看表', host_id: 'h1', app_id: null, database_id: 'db1', database_name: name,
+        });
+        expect(select.element.value).toBe(options[index].value);
+      }
+      vi.mocked(api.listDatabases).mockResolvedValue([{ ...shared, available_databases: ['shop'] }]);
+      await ask(wrapper, '继续查这个库');
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(select.element.value).toBe('');
+      expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe('继续查这个库');
+      expect(wrapper.text()).toContain('未发送');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('never falls back to the default when a sync finds no visible MySQL database', async () => {
+    vi.mocked(api.listDatabases).mockResolvedValue([{ ...mysql, database: 'orders', available_databases: [] }]);
+    const { wrapper } = await openPage('/workbench?mode=copilot&new=1');
+    try {
+      const select = wrapper.get<HTMLSelectElement>(databaseSelect);
+      expect(select.element.disabled).toBe(true);
+      expect(select.text()).not.toContain('orders');
+      expect(wrapper.text()).toContain('同步库名');
+    } finally { wrapper.unmount(); }
+  });
+
   it('distinguishes database routes without binding the conversation to the SSH host', async () => {
     vi.mocked(api.listDatabases).mockResolvedValue([
       database, { ...mysql, id: 'db2', ssh: viaAddress }, { ...mysql, id: 'db3', ssh: { ...viaContainer, network: 'orders_net' } },

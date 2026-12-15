@@ -68,6 +68,40 @@ async def test_optional_route_roundtrip_and_host_lifetime(console, target, db_se
     assert (await client.delete(host_path)).status_code == 204
 
 
+async def test_sync_uses_verified_route_and_discards_names_if_target_changes(console, target, monkeypatch):
+    client, _ = console
+    saved = (await client.post(BASE, json=target)).json()
+    path = f"{BASE}/{saved['id']}"
+    changed = {**target, 'ssh': {**target['ssh'], 'network': 'other'}}
+    change_route = False
+
+    @asynccontextmanager
+    async def connect(profile, password, *, ssh):
+        assert str(ssh.host.id) == target['ssh']['host_id'] and profile.ssh.target == 'container'
+
+        class Cursor:
+            async def execute(self, sql):
+                assert 'information_schema.SCHEMATA' in sql and 'TABLES' not in sql
+                if change_route:
+                    response = await client.put(path, json=changed)
+                    assert response.status_code == 200 and 'available_databases' not in response.json()
+
+            async def fetchall(self):
+                return [{'name': name} for name in ['shop', 'billing', 'shop', 'SYS']]
+
+        yield Cursor()
+
+    monkeypatch.setattr(mysql, 'connect', connect)
+    synced = await client.post(path + '/sync-databases')
+    assert synced.status_code == 200 and synced.json()['available_databases'] == ['billing', 'shop']
+    renamed = await client.put(path, json={**target, 'name': 'renamed'})
+    assert renamed.json()['available_databases'] == ['billing', 'shop']
+    assert (await client.put(path, json={**target, 'available_databases': ['other']})).status_code == 422
+    change_route = True
+    assert (await asyncio.wait_for(client.post(path + '/sync-databases'), 5)).status_code == 409
+    assert 'available_databases' not in (await client.get(BASE)).json()[0]
+
+
 async def test_target_must_be_an_explicit_verified_mysql_route(console, sample_prod_host):
     client, _ = console
     route = {'target': 'address', 'host_id': str(sample_prod_host.id)}

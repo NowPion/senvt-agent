@@ -170,7 +170,7 @@ async function save() {
           <input v-model.trim="fields.username" name="username" autocomplete="off" :required="!redis" maxlength="128" />
         </label>
       </div>
-      <p v-if="fields.engine === 'mysql'" class="muted">使用助手查询时，请填写库名并使用该库的只读账号。</p>
+      <p v-if="fields.engine === 'mysql'" class="muted">请使用只读账号。保存后可点击“同步库名”，在运维助手中分别选择各个业务库。</p>
       <label>{{ passwordTargetChanged ? '新密码' : profile?.has_password ? '新密码（留空保留原密码）' : '密码（可选）' }}
         <input v-model="password" type="password" autocomplete="new-password" :disabled="clearPassword" maxlength="4096" />
       </label>

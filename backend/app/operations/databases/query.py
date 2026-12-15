@@ -6,7 +6,7 @@ import re
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, OnErrorOmit, TypeAdapter
 
 from app.security.vault import scrub_sensitive_text
 from . import mysql, postgres
@@ -86,12 +86,32 @@ _MY_KEYS = """SELECT INDEX_NAME AS name, INDEX_NAME='PRIMARY' AS pk, NON_UNIQUE=
     ORDER BY pk DESC, INDEX_NAME, SEQ_IN_INDEX LIMIT 512"""
 
 
+_DATABASE_NAMES = TypeAdapter(list[OnErrorOmit[Name]])
+_MY_SYSTEM_DATABASES = {'mysql', 'information_schema', 'performance_schema', 'sys'}
+
+
+async def database_names(profile: DatabaseConnection, password: str, *, ssh: mysql.MySQLSSH | None = None) -> list[str]:
+    async with mysql.connect(profile, password, ssh=ssh) as cursor:
+        await cursor.execute('''
+            SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA
+            WHERE SCHEMA_NAME NOT IN ('sys','mysql','information_schema','performance_schema')
+            ORDER BY SCHEMA_NAME LIMIT 201
+        ''')
+        rows = await cursor.fetchall()
+    if len(rows) > 200:
+        raise HTTPException(422, '可见数据库超过 200 个，请缩小只读账号的授权范围后重试')
+    names = _DATABASE_NAMES.validate_python([row['name'] for row in rows])
+    return sorted({name for name in names if name.lower() not in _MY_SYSTEM_DATABASES and scrub_sensitive_text(name) == name})
+
+
 async def read(profile: DatabaseConnection, password: str, body: Search | Table, *, ssh: mysql.MySQLSSH | None = None) -> dict:
     if profile.engine not in ('postgresql', 'mysql') or not profile.database:
         raise HTTPException(422, '只读查询需要指定 MySQL 或 PostgreSQL 数据库名')
     if profile.engine == 'postgresql':
         async with postgres.connect(profile, password) as conn, conn.transaction(readonly=True):
             return await _run(conn.fetch, body, pg=True)
+    if isinstance(body, Table) and body.schema_name != profile.database:
+        raise HTTPException(422, '只能查询当前选定的 MySQL 数据库')
     connection = mysql.connect(profile, password, ssh=ssh) if ssh else mysql.connect(profile, password)
     async with connection as cursor:
         # EXPLAIN emits a Note with the expanded statement, including filter values.

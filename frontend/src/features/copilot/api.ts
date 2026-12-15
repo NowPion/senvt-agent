@@ -16,6 +16,7 @@ export const copilotApi = {
     host_id?: string | null;
     app_id?: string | null;
     database_id?: string;
+    database_name?: string;
   }) =>
     request<CopilotMessageRead>(`/api/v1/copilot/sessions/${sessionId}/messages`, {
       method: 'POST',

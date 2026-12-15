@@ -318,6 +318,40 @@ describe('数据库管理', () => {
     expect(api.databaseStatus).toHaveBeenCalledTimes(1);
   });
 
+  it('syncs the visible MySQL database names only on request and keeps the default database', async () => {
+    vi.mocked(api.listDatabases).mockResolvedValue([mysql, secondary]);
+    const sync = vi.spyOn(api, 'syncDatabaseNames').mockResolvedValue({ ...mysql, available_databases: ['orders', 'billing'] });
+    await open();
+    expect(sync).not.toHaveBeenCalled();
+    await button('同步库名').trigger('click');
+    await flushPromises();
+    expect(sync).toHaveBeenCalledWith('primary', expect.any(AbortSignal));
+    expect(page.get('.details').text()).toContain(' / orders');
+    expect(page.text()).toMatch(/运维助手.*orders.*billing/);
+    expect(api.databaseStatus).not.toHaveBeenCalled();
+    await page.get('button[aria-label="选择缓存"]').trigger('click');
+    expect(page.text()).not.toContain('同步库名');
+    expect(page.text()).not.toContain('billing');
+  });
+
+  it('preserves the last catalog on failure and ignores a late sync after changing connections', async () => {
+    vi.mocked(api.listDatabases).mockResolvedValue([{ ...mysql, available_databases: ['billing'] }, secondary]);
+    vi.spyOn(api, 'syncDatabaseNames').mockRejectedValueOnce(new Error('连接超时')).mockImplementationOnce(async () => {
+      await page.get('button[aria-label="选择缓存"]').trigger('click');
+      return { ...mysql, available_databases: ['other'] };
+    });
+    await open();
+    await button('同步库名').trigger('click');
+    await flushPromises();
+    expect(page.get('[role="alert"]').text()).toContain('连接超时');
+    expect(page.text()).toContain('billing');
+    await button('同步库名').trigger('click');
+    await flushPromises();
+    expect(page.get('.details').text()).toContain('Redis');
+    expect(page.text()).not.toContain('other');
+    expect(page.find('[role="alert"]').exists()).toBe(false);
+  });
+
   it('discards a late status response after switching targets', async () => {
     vi.mocked(api.databaseStatus).mockImplementationOnce(async () => {
       await page.get('button[aria-label="选择缓存"]').trigger('click');

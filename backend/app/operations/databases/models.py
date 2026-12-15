@@ -5,7 +5,7 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
-from sqlalchemy import ForeignKey
+from sqlalchemy import JSON, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base, Record, utcnow
@@ -21,8 +21,16 @@ class DatabaseSSH(Base):
     network: Mapped[str | None]
 
 
+class DatabaseCatalog(Base):
+    """No row means never synced. An empty list means no eligible schemas were visible."""
+    __tablename__ = 'database_catalogs'
+    profile_id: Mapped[UUID] = mapped_column(ForeignKey('database_connections.id', ondelete='CASCADE'), primary_key=True)
+    names: Mapped[list[str]] = mapped_column(JSON)
+
+
 class DatabaseConnection(Record):
     __tablename__ = 'database_connections'
+    catalog: Mapped[DatabaseCatalog | None] = relationship(lazy='joined', cascade='all, delete-orphan')
     ssh: Mapped[DatabaseSSH | None] = relationship(lazy='joined', cascade='all, delete-orphan')
     name: Mapped[str]
     engine: Mapped[str]
@@ -32,6 +40,10 @@ class DatabaseConnection(Record):
     database: Mapped[str]
     tls: Mapped[bool]
     encrypted_password: Mapped[bytes | None]
+
+    @property
+    def available_databases(self) -> list[str] | None:
+        return self.catalog.names if self.catalog else None
 
     @property
     def has_password(self) -> bool:
@@ -133,6 +145,7 @@ class ProfileWrite(Profile):
 class ProfileRead(Profile):
     id: UUID
     has_password: bool
+    available_databases: list[str] | None = None
 
 
 class CatalogItem(BaseModel):

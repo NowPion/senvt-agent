@@ -10,7 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_container, get_session
 from app.operations.databases import query
 from app.operations.databases.access import DatabaseReader
-from app.operations.databases.models import DatabaseConnection, DatabaseSSH, Probe, Profile, ProfileRead, ProfileWrite, Snapshot, SSHRoute
+from app.operations.databases.models import (
+    DatabaseCatalog, DatabaseConnection, DatabaseSSH, Probe, Profile, ProfileRead, ProfileWrite, Snapshot, SSHRoute,
+)
 from app.operations.databases.mysql_ssh import verified_host
 from app.runtime.container import AppContainer
 
@@ -58,13 +60,16 @@ async def _save_profile(session: AsyncSession, profile: DatabaseConnection, body
         raise HTTPException(409, '请明确选择保留 SSH 连接或切换到直连')
     if body.ssh:
         await verified_host(session, body.ssh.host_id, lock=True)
+    target_changed = previous != body.ssh or any(getattr(profile, key) != getattr(body, key)
+                                                for key in ('host', 'port', 'engine', 'username', 'tls'))
     if body.clear_password:
         profile.encrypted_password = None
     elif body.password:
         profile.encrypted_password = container.asset_service.vault.encrypt(body.password.get_secret_value())
-    elif profile.has_password and (previous != body.ssh or any(getattr(profile, key) != getattr(body, key)
-                                   for key in ('host', 'port', 'engine', 'username', 'tls'))):
+    elif profile.has_password and target_changed:
         raise HTTPException(409, '目标、SSH 路径、账号或 TLS 设置已改变，请重新输入密码或明确清除已存密码')
+    if target_changed or body.clear_password or body.password:
+        profile.catalog = None
     if body.ssh:
         route = profile.ssh or DatabaseSSH()
         route.host_id, route.target, route.network = body.ssh.host_id, body.ssh.target, body.ssh.network
@@ -107,6 +112,27 @@ async def _read[T](profile_id: UUID, container: AppContainer, response: Response
         profile = await _get(session, profile_id)
         reader = await DatabaseReader.prepare(session, profile, container.asset_service)
     return await operation(reader)
+
+
+@router.post('/{profile_id}/sync-databases', response_model=ProfileRead, response_model_exclude_none=True)
+async def sync_databases(profile_id: UUID, response: Response, container: AppContainer = Depends(get_container)):
+    async def discover(reader: DatabaseReader):
+        return reader.profile, await reader.database_names()
+
+    # Release the local session during network I/O, then check for concurrent edits under the write lock.
+    previous, names = await _read(profile_id, container, response, discover)
+    async with container.session_factory() as session:
+        profile = await _get(session, profile_id, lock=True)
+        if (Profile.model_validate(profile) != Profile.model_validate(previous)
+                or profile.encrypted_password != previous.encrypted_password
+                or profile.available_databases != previous.available_databases):
+            raise HTTPException(409, '数据库连接或库名列表已改变，请刷新后重新同步')
+        if profile.catalog is None:
+            profile.catalog = DatabaseCatalog(names=names)
+        else:
+            profile.catalog.names = names
+        await session.commit()
+        return profile
 
 
 @router.post('/{profile_id}/test', response_model=Probe)

@@ -18,8 +18,8 @@ from app.operations.databases.access import DatabaseReader
 from app.operations.databases.models import DatabaseConnection
 
 
-DATABASE_GUIDE = ('查看业务记录需要先选择只读数据库。请在「数据库管理」登记对应的 MySQL 或 PostgreSQL 连接并填写库名，'
-                  '再在对话顶部选择该连接，说明要查的表和排序字段，例如“按创建时间查看订单表最新 10 条记录”。'
+DATABASE_GUIDE = ('查看业务记录需要先选择只读数据库。请在「数据库管理」登记 MySQL 或 PostgreSQL 连接，填写库名或为 MySQL 同步库名，'
+                  '再在对话顶部选择要查询的库，说明要查的表和排序字段，例如“按创建时间查看订单表最新 10 条记录”。'
                   '容器日志无法确认表内数据。')
 
 
@@ -56,12 +56,18 @@ class DatabaseTurn:
         self.results: list[QueryResult] = []
 
     @classmethod
-    async def select(cls, session: AsyncSession, database_id: UUID, assets: AssetService):
+    async def select(cls, session: AsyncSession, database_id: UUID, assets: AssetService, database_name: str | None = None):
         profile = await session.get(DatabaseConnection, database_id)
         if profile is None:
             raise HTTPException(404, '数据库连接已删除，请刷新并重新选择')
+        if database_name is not None or profile.available_databases is not None:
+            if profile.engine != 'mysql' or database_name not in (profile.available_databases or []):
+                raise HTTPException(422, '所选库不在此连接的同步列表中，请同步库名并重新选择')
+            # The chat commits its messages in this session. Never flush a turn's selection as the default.
+            session.expunge(profile)
+            profile.database = database_name
         if profile.engine not in ('mysql', 'postgresql') or not profile.database:
-            raise HTTPException(422, '请选择已填写库名的 MySQL 或 PostgreSQL 连接')
+            raise HTTPException(422, '请选择已填写库名或已同步库名的数据库连接')
         return cls(await DatabaseReader.prepare(session, profile, assets))
 
     def history_context(self) -> dict[str, str]:
@@ -81,7 +87,7 @@ class DatabaseTurn:
 先用 database_list_tables 和 database_describe_table 确认普通表、字段和类型。未指定业务表或有歧义时，列出候选并请用户选择，不猜测或抽样。
 最新记录优先按相应创建或更新时间降序；含义不明确时询问排序字段。统计数量用 database_count_rows。只查询必要字段，禁止索要密码或执行原始 SQL。
 以本轮工具结果为准。行明细由控制台单独展示，你只会收到摘要。说明表、筛选范围、排序和实际返回行数，不编造记录或把返回行数当成总量。
-无需查看主机或容器文件，不执行变更。若用户需要其他库，请提示切换连接。'''
+无需查看主机或容器文件，不执行变更。若用户需要其他库，请提示切换只读数据库。'''
 
     def tools(self) -> list[BaseTool]:
         def tool(name, schema, description):

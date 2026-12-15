@@ -3,6 +3,19 @@ import { api } from '../../app/api';
 import { sameSshRoute, type DatabaseProfile } from '../databases/api';
 import type { CopilotMessageRead, CopilotSessionDetailRead, CopilotSessionRead, ProposedTicketRead } from './types';
 
+interface DatabaseOption extends DatabaseProfile {
+  key: string;
+}
+
+function databaseOptions(profile: DatabaseProfile): DatabaseOption[] {
+  const { id, engine, database, available_databases } = profile;
+  if (!id?.trim() || (engine !== 'mysql' && engine !== 'postgresql')) return [];
+  if (engine === 'mysql' && available_databases) {
+    return available_databases.map(name => ({ ...profile, key: `${id}:${name}`, database: name }));
+  }
+  return database?.trim() ? [{ ...profile, key: id }] : [];
+}
+
 function sameDatabase(before?: DatabaseProfile, after?: DatabaseProfile) {
   return before && after && before.id === after.id && before.name === after.name && before.engine === after.engine &&
     before.database === after.database && before.host === after.host && before.port === after.port &&
@@ -36,10 +49,11 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const draft = ref('');
   const hostId = ref<string | null>(null);
   const appId = ref<string | null>(null);
-  const databaseId = ref('');
-  const databases = shallowRef<DatabaseProfile[]>([]);
+  const databaseKey = ref('');
+  const databases = shallowRef<DatabaseOption[]>([]);
+  const selectedDatabase = computed(() => databases.value.find(item => item.key === databaseKey.value));
   const databaseState = ref<'loading' | 'ready' | 'failed'>('loading');
-  watch([() => hostId.value || null, () => appId.value || null], () => { databaseId.value = ''; }, { flush: 'sync' });
+  watch([() => hostId.value || null, () => appId.value || null], () => { databaseKey.value = ''; }, { flush: 'sync' });
   const listError = ref('');
   const error = ref('');
   const listing = ref(false);
@@ -65,8 +79,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     if (version === undefined) databaseState.value = 'loading';
     const profiles = await api.listDatabases().catch(() => null);
     if (disposed || (version !== undefined && version !== selection)) return;
-    databases.value = profiles?.filter(({ id, engine, database }) =>
-      id?.trim() && (engine === 'mysql' || engine === 'postgresql') && database?.trim()) ?? [];
+    databases.value = profiles?.flatMap(databaseOptions) ?? [];
     databaseState.value = profiles ? 'ready' : 'failed';
   }
 
@@ -87,7 +100,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   async function open(id: string, sync = false) {
     const version = ++selection;
     if (!sync) {
-      databaseId.value = '';
+      databaseKey.value = '';
       if (active.value) active.value.messages = sessionMessages(active.value);
     }
     loading.value = true;
@@ -115,7 +128,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     loading.value = sending.value = false;
     deciding.value = failedId.value = error.value = draft.value = '';
     hostId.value = appId.value = null;
-    databaseId.value = '';
+    databaseKey.value = '';
   }
 
   void loadDatabases();
@@ -180,16 +193,16 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     if (!text || busy.value || failedId.value) return;
     const version = selection;
     const target = { host_id: hostId.value || null, app_id: appId.value || null };
-    const connection = databaseId.value;
+    const key = databaseKey.value;
+    const selected = selectedDatabase.value;
     sending.value = true;
     error.value = '';
     try {
-      if (connection) {
-        const selected = databases.value.find(item => item.id === connection);
+      if (key) {
         await loadDatabases(version);
         if (version !== selection) return;
-        if (connection !== databaseId.value || !sameDatabase(selected, databases.value.find(item => item.id === connection))) {
-          databaseId.value = '';
+        if (key !== databaseKey.value || !sameDatabase(selected, selectedDatabase.value)) {
+          databaseKey.value = '';
           error.value = '无法确认原数据库连接，消息未发送。请核对后重新选择。';
           return;
         }
@@ -203,7 +216,8 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       }
       const id = active.value.id;
       const answer = await api.sendCopilotMessage(id, {
-        content: text, ...target, ...(connection && { database_id: connection }),
+        content: text, ...target, ...(selected && { database_id: selected.id }),
+        ...(selected?.available_databases && { database_name: selected.database }),
       });
       if (version !== selection) return;
       if (answer.session_id !== id) throw new Error('回复与当前对话不匹配。');
@@ -258,7 +272,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   }
 
   return {
-    sessions, active, draft, hostId, appId, databaseId, databases, databaseState, loadDatabases,
+    sessions, active, draft, hostId, appId, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
     listError, error, listing, loading, failedId, deleting, sending, deciding,
     busy, requiresNewSession, loadList, open, newChat, remove, send, decide,
   };

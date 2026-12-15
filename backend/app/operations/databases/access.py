@@ -42,6 +42,13 @@ class DatabaseReader:
         timeout = 20 if self.ssh else (12 if full else 6)
         return await read_profile(self.profile, self.vault, inspect, timeout)
 
+    async def database_names(self) -> list[str]:
+        if self.profile.engine != 'mysql':
+            raise HTTPException(422, '仅 MySQL 连接支持同步库名')
+        return await read_profile(self.profile, self.vault,
+                                  lambda profile, password: query.database_names(profile, password, ssh=self.ssh),
+                                  20 if self.ssh else 12)
+
     async def query(self, body: query.Search | query.Table) -> dict:
         return await read_profile(self.profile, self.vault,
                                   lambda profile, password: query.read(profile, password, body, ssh=self.ssh),
