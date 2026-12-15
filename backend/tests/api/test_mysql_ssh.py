@@ -1,5 +1,8 @@
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
 import shlex
 import socket
 import ssl
@@ -317,6 +320,75 @@ async def test_cancellation_closes_inflight_channel(console, target, remote, mon
         with pytest.raises(asyncio.CancelledError):
             await pending
     assert remote.closed == 1 and all(sock.fileno() == -1 for sock in remote.sockets)
+
+
+def _public_cert(*, ca=False):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    now = datetime.now(timezone.utc)
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'mysql-generated.test')])
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=1))
+            .not_valid_after(now + timedelta(days=1)).add_extension(x509.BasicConstraints(ca, None), critical=True)
+            .sign(key, hashes.SHA256()))
+    return cert.public_bytes(serialization.Encoding.PEM).decode('ascii')
+
+
+@pytest.fixture
+def pin_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    directory = tmp_path / '.senvt-agent' / 'mysql-tls'
+    directory.mkdir(parents=True)
+    return directory
+
+
+def _pin(target):
+    return dict(host_id=target['ssh']['host_id'], host_key_fingerprint='verified', container='dong-mysql',
+                port=3306, network=None, server_name='mysql-generated.test', certificate=_public_cert())
+
+
+async def test_container_certificate_is_private_to_one_connection(console, target, remote, monkeypatch, pin_dir):
+    client, _ = console
+    saved = (await client.post(BASE, json=target)).json()
+    other = (await client.post(BASE, json={**target, 'name': 'other'})).json()
+    pin = _pin(target)
+    (pin_dir / f"{saved['id']}.json").write_text(json.dumps(pin), encoding='utf-8')
+    handshakes = []
+
+    async def handshake(connection):
+        context = connection._ssl_context
+        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+        handshakes.append((connection.host, context))
+        raise ssl.SSLCertVerificationError('private-marker')
+
+    monkeypatch.setattr(mysql.MonitorConnection, '_get_server_information', handshake)
+    for profile in (saved, other):
+        result = await client.post(f"{BASE}/{profile['id']}/test")
+        assert result.status_code == 502 and 'TLS' in result.text and 'private-marker' not in result.text
+    assert [name for name, _ in handshakes] == ['mysql-generated.test', 'dong-mysql']
+    pinned = handshakes[0][1]
+    assert pinned.cert_store_stats()['x509'] == 1 and pinned.cert_store_stats()['x509_ca'] == 0
+    assert pinned.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN
+    assert remote.targets == [('172.18.0.5', 3306)] * 2
+    assert 'mysql-generated.test' not in (await client.get(BASE)).text
+
+
+async def test_stale_or_invalid_container_pin_blocks_login(console, target, remote, driver, pin_dir):
+    client, _ = console
+    saved = (await client.post(BASE, json=target)).json()
+    pin = _pin(target)
+    path = pin_dir / f"{saved['id']}.json"
+    for change in [dict(host_id=str(uuid4())), dict(host_key_fingerprint='other'), dict(container='other'),
+                   dict(port=3307), dict(network='other'), dict(certificate=_public_cert(ca=True)),
+                   dict(certificate='private-marker'), dict(server_name='')]:
+        path.write_text(json.dumps({**pin, **change}), encoding='utf-8')
+        result = await client.post(f"{BASE}/{saved['id']}/test")
+        assert result.status_code == 409 and 'TLS' in result.text and 'private-marker' not in result.text
+    assert not remote.hosts and not driver
 
 
 async def test_ssh_tls_upgrade_keeps_configured_name(console, target, remote, monkeypatch):

@@ -177,7 +177,7 @@ async function save() {
       <label v-if="profile?.has_password" class="choice">
         <input v-model="clearPassword" type="checkbox" @change="password = ''" />清除已存密码
       </label>
-      <label class="choice"><input v-model="fields.tls" type="checkbox" />使用 TLS，验证证书和{{ container ? '原目标容器名' : ssh ? '原目标地址' : '主机名' }}</label>
+      <label class="choice"><input v-model="fields.tls" type="checkbox" />使用 TLS，验证证书和{{ container ? '服务器名称（默认使用容器名）' : ssh ? '原目标地址' : '主机名' }}</label>
       <p v-if="!fields.tls" class="warning">{{ ssh ? 'SSH 主机到 MySQL 的连接未使用 TLS。' : '连接未加密，' }}密码和诊断信息可能在网络中暴露。仅在可信网络使用。</p>
       <p v-if="requireDecision" class="warning" role="status">连接方式、目标、账号或 TLS 设置有变化，请重新填写密码或勾选清除已存密码。</p>
       <p class="muted">密码由本机密钥加密保存。保存后可单独测试连接，不会自动访问数据库。</p>
