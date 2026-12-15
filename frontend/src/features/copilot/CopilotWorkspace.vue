@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch, type DirectiveBinding } from 'vue';
 import { connectionLabel, engines } from '../databases/api';
 import { localTime } from '../incidents/labels';
 import { useTargets } from '../incidents/useTargets';
@@ -21,6 +21,25 @@ const containerName = computed(() => {
     return app.healthcheck_url.slice('docker://'.length);
   }
 });
+const databasePlaceholder = computed(() => {
+  if (databaseState.value === 'loading') return '正在加载数据库…';
+  if (databaseState.value === 'failed') return '数据库列表加载失败';
+  return databases.value.length ? '不使用数据库' : '暂无可用数据库';
+});
+const databaseOptions = computed(() => databases.value.map(db => ({
+  key: db.key,
+  label: `${db.name} · ${db.database} · ${engines[db.engine]} · ${connectionLabel(db.ssh, hosts.value)}`
+    + (db.name === containerName.value ? '（与容器同名）' : ''),
+})));
+
+// ElSelect forwards aria-label to the input but leaves aria-describedby on its wrapper.
+function vDatabaseScope(el: HTMLElement, { value, oldValue }: DirectiveBinding<boolean>) {
+  if (value === oldValue) return;
+  const input = el.querySelector('[role="combobox"]');
+  if (value) input?.setAttribute('aria-describedby', 'database-scope');
+  else input?.removeAttribute('aria-describedby');
+}
+
 const latest = { icon: 'databases', label: '查询所选库中 orders 表的最新 10 条记录' } as const;
 const prompts = [
   { icon: 'chart', label: '巡检 Docker 容器、负载、内存和磁盘状态' },
@@ -135,15 +154,15 @@ function submit(event?: KeyboardEvent) {
               <label for="copilot-database">只读数据库（可选）</label>
               <a href="/databases" class="text-[var(--accent)] hover:underline">管理数据库</a>
             </div>
-            <div class="flex items-center gap-2">
-              <select id="copilot-database" v-model="databaseKey" aria-label="只读数据库" autocomplete="off"
-                :disabled="busy || !databases.length" :aria-describedby="selectedDatabase ? 'database-scope' : undefined">
-                <option value="">{{ databaseState === 'loading' ? '正在加载数据库…' : databaseState === 'failed' ? '数据库列表加载失败'
-                  : databases.length ? '不使用数据库' : '暂无可用数据库' }}</option>
-                <option v-for="db in databases" :key="db.key" :value="db.key">
-                  {{ db.name }} · {{ db.database }} · {{ engines[db.engine] }} · {{ connectionLabel(db.ssh, hosts) }}{{ db.name === containerName ? '（与容器同名）' : '' }}
-                </option>
-              </select>
+            <div v-database-scope="!!selectedDatabase" class="flex items-center gap-2">
+              <el-select id="copilot-database" v-model="databaseKey" class="min-w-0 flex-1" aria-label="只读数据库"
+                filterable :disabled="busy || !databases.length" :placeholder="databasePlaceholder"
+                placement="bottom-end" :fallback-placements="['top-end', 'bottom-start', 'top-start']"
+                popper-style="max-width:calc(100vw - 24px)">
+                <template #label v-if="selectedDatabase">{{ selectedDatabase.name }} · {{ selectedDatabase.database }}</template>
+                <el-option v-if="databases.length" label="不使用数据库" value="" />
+                <el-option v-for="db in databaseOptions" :key="db.key" :value="db.key" :label="db.label" />
+              </el-select>
               <button v-if="databaseKey" type="button" aria-label="清除数据库" :disabled="busy" @click="databaseKey = ''">清除</button>
               <button v-if="databaseState === 'failed'" type="button" aria-label="重试加载数据库" @click="loadDatabases()">重试</button>
             </div>
@@ -203,11 +222,9 @@ function submit(event?: KeyboardEvent) {
 .session > button:first-child:focus-visible { outline-offset:-2px }
 .targets, .composer { overflow-wrap:anywhere }
 .targets label, .database-target { display:grid; grid-template-columns:minmax(0,1fr); color:var(--muted); font-size:.8125rem; gap:6px; min-width:0 }
-.database-target select { min-width:0; width:100%; height:38px; padding:0 10px; border:1px solid var(--line); border-radius:var(--control-radius); background:var(--soft); color:var(--ink); font-size:.875rem; text-overflow:ellipsis }
-.database-target select:disabled { color:var(--muted) }
 .database-target button { flex:none; color:var(--accent); min-height:38px; padding-inline:4px }
 @media (max-width:767px) {
-  .database-target select, .database-target button { height:44px; font-size:1rem }
+  .database-target button { height:44px; font-size:1rem }
 }
 .messages { min-height:16rem; max-height:max(54dvh, 300px); overflow-y:auto }
 .messages:has(.suggestions) { max-height:none }

@@ -19,7 +19,16 @@ const session: CopilotSessionDetailRead = {
   id: 's1', title: '检查容量', host_id: 'h1', app_id: null, cluster_id: null,
   created_at: timestamp, updated_at: timestamp, messages: [],
 };
-const databaseSelect = 'select[aria-label="只读数据库"]';
+function databaseSelect(wrapper: VueWrapper) {
+  return wrapper.findAllComponents({ name: 'ElSelect' }).find(item => item.props('ariaLabel') === '只读数据库')!;
+}
+
+function databaseOptions(wrapper: VueWrapper) {
+  return databaseSelect(wrapper).findAllComponents({ name: 'ElOption' }).map(option => ({
+    value: option.props('value'), label: option.props('label'),
+  }));
+}
+
 const database: DatabaseProfile = {
   id: 'db1', name: 'orders-db', engine: 'postgresql', database: 'orders', host: 'db.test', port: 5432,
   username: 'reader', tls: true, has_password: true,
@@ -52,13 +61,13 @@ const incident: IncidentDetailRead = {
   },
 };
 
-async function openPage(url: string, attachTo?: HTMLElement) {
+async function openPage(url: string, attachTo?: HTMLElement, stubs: Record<string, boolean> = {}) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/workbench', component: IncidentWorkbenchPage }],
   });
   await router.push(url);
-  const wrapper = mount(IncidentWorkbenchPage, { attachTo, global: { plugins: [createPinia(), router, ElementPlus] } });
+  const wrapper = mount(IncidentWorkbenchPage, { attachTo, global: { plugins: [createPinia(), router, ElementPlus], stubs } });
   await flushPromises();
   return { wrapper, router };
 }
@@ -103,12 +112,13 @@ describe('copilot read-only database scope', () => {
       expect(wrapper.text()).toContain('摘要 m1');
       expect(wrapper.text()).not.toContain('历史明细');
       expect(wrapper.find('a[href="/databases"]').exists()).toBe(true);
-      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
-      expect(selector.element.value).toBe('');
-      expect(Array.from(selector.element.options, item => item.value)).toEqual(['', 'db1', 'db2']);
-      expect(selector.text()).toMatch(/orders-db.*orders.*PostgreSQL.*容器同名/);
-      expect(selector.text()).toMatch(/账单.*bills.*MySQL/);
-      expect(selector.text()).not.toContain('db.test');
+      const selector = databaseSelect(wrapper);
+      expect(selector.props('modelValue')).toBe('');
+      const options = databaseOptions(wrapper);
+      expect(options.map(item => item.value)).toEqual(['', 'db1', 'db2']);
+      expect(options[1].label).toMatch(/orders-db.*orders.*PostgreSQL.*容器同名/);
+      expect(options[2].label).toMatch(/账单.*bills.*MySQL/);
+      expect(options.map(item => item.label).join(' ')).not.toContain('db.test');
       await selector.setValue('db1');
       expect(wrapper.text()).toMatch(/只读.*筛选.*计数.*最新记录/);
       expect(wrapper.text()).toMatch(/10 列.*20 行.*明细.*本页/);
@@ -128,7 +138,7 @@ describe('copilot read-only database scope', () => {
     const { wrapper, router } = await openPage('/workbench?mode=copilot&new=1');
     try {
       wrapper.findAllComponents({ name: 'ElSelect' })[1].vm.$emit('change', 'a1');
-      await wrapper.get(databaseSelect).setValue('db1');
+      await databaseSelect(wrapper).setValue('db1');
       await ask(wrapper, '最新记录');
       const target = { host_id: 'h1', app_id: 'a1' };
       expect(create).toHaveBeenCalledWith({ title: '新运维对话', ...target });
@@ -142,10 +152,10 @@ describe('copilot read-only database scope', () => {
       expect(send).toHaveBeenNthCalledWith(3, 's1', { content: '查看日志', ...target });
       const messages = wrapper.findAll('[data-testid="copilot-message"]');
       expect(messages.map(item => item.findAll('td').map(cell => cell.text()))).toEqual([['第一条'], ['第二条'], []]);
-      await wrapper.get(databaseSelect).setValue('db1');
+      await databaseSelect(wrapper).setValue('db1');
       await wrapper.get('.conversation .panel-head button').trigger('click');
       await flushPromises();
-      expect(wrapper.get<HTMLSelectElement>(databaseSelect).element.value).toBe('');
+      expect(databaseSelect(wrapper).props('modelValue')).toBe('');
       expect(wrapper.find('table').exists()).toBe(false);
       expect(wrapper.text()).toContain('摘要 two');
     } finally { wrapper.unmount(); }
@@ -161,11 +171,11 @@ describe('copilot read-only database scope', () => {
       const machine = wrapper.getComponent({ name: 'ElSelect' });
       await machine.setValue('h1');
       await machine.setValue('');
-      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      const selector = databaseSelect(wrapper);
       await selector.setValue('db1');
       await ask(wrapper, '查订单');
       expect(wrapper.get('td').text()).toBe('临时明细');
-      expect(selector.element.value).toBe('db1');
+      expect(selector.props('modelValue')).toBe('db1');
     } finally { wrapper.unmount(); }
   });
 
@@ -173,20 +183,20 @@ describe('copilot read-only database scope', () => {
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
     const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
     try {
-      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      const selector = databaseSelect(wrapper);
       const [machine, application] = wrapper.findAllComponents({ name: 'ElSelect' });
       await selector.setValue('db1');
       await machine.setValue('h2');
-      expect(selector.element.value).toBe('');
+      expect(selector.props('modelValue')).toBe('');
       await machine.setValue('h1');
       await selector.setValue('db1');
       application.vm.$emit('change', 'a1');
       await flushPromises();
-      expect(selector.element.value).toBe('');
+      expect(selector.props('modelValue')).toBe('');
       await selector.setValue('db1');
       await wrapper.get('[data-testid="btn-new-copilot"]').trigger('click');
       await flushPromises();
-      expect(selector.element.value).toBe('');
+      expect(selector.props('modelValue')).toBe('');
     } finally { wrapper.unmount(); }
   });
 
@@ -198,12 +208,12 @@ describe('copilot read-only database scope', () => {
     vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('one', '临时明细'));
     const { wrapper, router } = await openPage('/workbench?mode=copilot&sessionId=s1');
     try {
-      await wrapper.get(databaseSelect).setValue('db1');
+      await databaseSelect(wrapper).setValue('db1');
       await ask(wrapper, '最新记录');
       expect(wrapper.text()).toContain('临时明细');
       await router.push('/workbench?mode=copilot&sessionId=s2');
       await flushPromises();
-      expect(wrapper.get<HTMLSelectElement>(databaseSelect).element.value).toBe('');
+      expect(databaseSelect(wrapper).props('modelValue')).toBe('');
       finish({ ...session, messages: [reply('one')] });
       await flushPromises();
       expect(wrapper.text()).not.toContain('摘要 one');
@@ -223,7 +233,7 @@ describe('copilot read-only database scope', () => {
     const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue({ ...reply('two'), session_id: 's2' });
     const { wrapper, router } = await openPage('/workbench?mode=copilot&sessionId=s1');
     try {
-      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      const selector = databaseSelect(wrapper);
       await selector.setValue('db1');
       await ask(wrapper, '查订单');
       await router.push('/workbench?mode=copilot&sessionId=s2');
@@ -232,16 +242,42 @@ describe('copilot read-only database scope', () => {
       finish([]);
       await flushPromises();
       expect(send).not.toHaveBeenCalled();
-      expect(selector.element.value).toBe('db1');
+      expect(selector.props('modelValue')).toBe('db1');
       await ask(wrapper, '计数');
       expect(send).toHaveBeenCalledWith('s2', { content: '计数', database_id: 'db1', host_id: 'h1', app_id: null });
-      expect(selector.element.value).toBe('');
+      expect(selector.props('modelValue')).toBe('');
     } finally { wrapper.unmount(); }
   });
 
   const viaContainer = { host_id: 'h1', target: 'container' } as const;
   const viaAddress = { host_id: 'h1', target: 'address' } as const;
   const mysql: DatabaseProfile = { ...database, engine: 'mysql', host: 'dong-mysql', port: 3306 };
+
+  it('filters the database menu by schema and clears the read-only scope from the menu', async () => {
+    vi.mocked(api.listDatabases).mockResolvedValue([{ ...mysql, available_databases: ['shop', 'billing'] }]);
+    // ElSelect resets filtered options in the popup transition hooks when reopened.
+    const { wrapper } = await openPage('/workbench?mode=copilot&new=1', document.body, { transition: false });
+    try {
+      const input = wrapper.get<HTMLInputElement>('#copilot-database');
+      expect(input.attributes('aria-label')).toBe('只读数据库');
+      await input.trigger('click');
+      const menu = document.getElementById(input.attributes('aria-controls') ?? '');
+      expect(menu?.getAttribute('role')).toBe('listbox');
+      const visibleOptions = () => Array.from(menu!.querySelectorAll<HTMLElement>('[role="option"]'))
+        .filter(option => option.style.display !== 'none');
+      await input.setValue('billing');
+      await vi.waitFor(() => expect(visibleOptions().map(option => option.textContent)).toEqual([expect.stringContaining('billing')]));
+      visibleOptions()[0].click();
+      await flushPromises();
+      expect(wrapper.get('#database-scope').text()).toContain('billing');
+      expect(input.attributes('aria-describedby')).toBe('database-scope');
+      await input.trigger('click');
+      visibleOptions().find(option => option.textContent === '不使用数据库')!.click();
+      await flushPromises();
+      expect(wrapper.find('#database-scope').exists()).toBe(false);
+      expect(input.attributes('aria-describedby')).toBeUndefined();
+    } finally { wrapper.unmount(); }
+  });
 
   it.each(['', 'shop'])('offers two distinct databases on one MySQL connection with default "%s"', async defaultName => {
     const shared = { ...mysql, ssh: viaContainer, database: defaultName, available_databases: ['shop', 'billing'] };
@@ -250,12 +286,12 @@ describe('copilot read-only database scope', () => {
     const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('one'));
     const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
     try {
-      const select = wrapper.get<HTMLSelectElement>(databaseSelect);
-      const options = Array.from(select.element.options).filter(option => option.value);
-      expect(options.map(option => option.text)).toEqual([
+      const select = databaseSelect(wrapper);
+      const options = databaseOptions(wrapper).filter(option => option.value);
+      expect(options.map(option => option.label)).toEqual([
         expect.stringMatching(/orders-db.*shop.*SSH 容器/), expect.stringMatching(/orders-db.*billing.*SSH 容器/),
       ]);
-      expect(select.element.value).toBe('');
+      expect(select.props('modelValue')).toBe('');
       for (const [index, name] of ['shop', 'billing'].entries()) {
         await select.setValue(options[index].value);
         expect(wrapper.get('#database-scope').text()).toContain(name);
@@ -263,12 +299,12 @@ describe('copilot read-only database scope', () => {
         expect(send).toHaveBeenNthCalledWith(index + 1, 's1', {
           content: '查看表', host_id: 'h1', app_id: null, database_id: 'db1', database_name: name,
         });
-        expect(select.element.value).toBe(options[index].value);
+        expect(select.props('modelValue')).toBe(options[index].value);
       }
       vi.mocked(api.listDatabases).mockResolvedValue([{ ...shared, available_databases: ['shop'] }]);
       await ask(wrapper, '继续查这个库');
       expect(send).toHaveBeenCalledTimes(2);
-      expect(select.element.value).toBe('');
+      expect(select.props('modelValue')).toBe('');
       expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe('继续查这个库');
       expect(wrapper.text()).toContain('未发送');
     } finally { wrapper.unmount(); }
@@ -278,9 +314,8 @@ describe('copilot read-only database scope', () => {
     vi.mocked(api.listDatabases).mockResolvedValue([{ ...mysql, database: 'orders', available_databases: [] }]);
     const { wrapper } = await openPage('/workbench?mode=copilot&new=1');
     try {
-      const select = wrapper.get<HTMLSelectElement>(databaseSelect);
-      expect(select.element.disabled).toBe(true);
-      expect(select.text()).not.toContain('orders');
+      expect(wrapper.get<HTMLInputElement>('#copilot-database').element.disabled).toBe(true);
+      expect(databaseOptions(wrapper)).toEqual([]);
       expect(wrapper.text()).toContain('同步库名');
     } finally { wrapper.unmount(); }
   });
@@ -291,11 +326,12 @@ describe('copilot read-only database scope', () => {
     ]);
     const { wrapper } = await openPage('/workbench?mode=copilot&new=1');
     try {
-      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
-      expect(selector.get('[value="db1"]').text()).toContain('直连');
-      expect(selector.get('[value="db2"]').text()).toMatch(/SSH 内网地址.*node/);
-      expect(selector.get('[value="db3"]').text()).toMatch(/SSH 容器.*node.*orders_net/);
-      expect(selector.text()).not.toContain('dong-mysql');
+      const selector = databaseSelect(wrapper);
+      const labels = Object.fromEntries(databaseOptions(wrapper).map(option => [option.value, option.label]));
+      expect(labels.db1).toContain('直连');
+      expect(labels.db2).toMatch(/SSH 内网地址.*node/);
+      expect(labels.db3).toMatch(/SSH 容器.*node.*orders_net/);
+      expect(Object.values(labels).join(' ')).not.toContain('dong-mysql');
       await selector.setValue('db3');
       expect(wrapper.get('#database-scope').text()).toContain('SSH 容器');
       expect(wrapper.getComponent({ name: 'ElSelect' }).props('modelValue')).toBeNull();
@@ -316,12 +352,12 @@ describe('copilot read-only database scope', () => {
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
     const { wrapper } = await openPage('/workbench?mode=copilot&new=1');
     try {
-      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      const selector = databaseSelect(wrapper);
       await selector.setValue('db1');
       await ask(wrapper, '查订单');
       expect(create).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
-      expect(selector.element.value).toBe('');
+      expect(selector.props('modelValue')).toBe('');
       expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe('查订单');
       expect(wrapper.text()).toContain('未发送');
     } finally { wrapper.unmount(); }
@@ -337,7 +373,7 @@ describe('copilot read-only database scope', () => {
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, host_id: null });
     const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
     try {
-      await wrapper.get(databaseSelect).setValue('db1');
+      await databaseSelect(wrapper).setValue('db1');
       await ask(wrapper, '查订单');
       expect(send).toHaveBeenCalledWith('s1', { content: '查订单', host_id: null, app_id: null, database_id: 'db1' });
     } finally { wrapper.unmount(); }
@@ -349,11 +385,11 @@ describe('copilot read-only database scope', () => {
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
     const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
     try {
-      const selector = wrapper.get<HTMLSelectElement>(databaseSelect);
+      const selector = databaseSelect(wrapper);
       await selector.setValue('db1');
       await ask(wrapper, '查订单');
       expect(send).not.toHaveBeenCalled();
-      expect(selector.element.value).toBe('');
+      expect(selector.props('modelValue')).toBe('');
       expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe('查订单');
       expect(wrapper.text()).toContain('未发送');
     } finally { wrapper.unmount(); }
