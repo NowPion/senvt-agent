@@ -248,6 +248,17 @@ async def test_backup_keeps_legacy_identity_but_never_dumps_an_ssh_route(
     run = (await client.get(BASE)).json()['runs'][0]
     assert run['trigger'] == trigger and run['status'] == 'failed' and 'SSH' in run['message']
     assert calls == ['orders']
+    assert (await client.patch(f'{BASE}/{task_id}', json={'enabled': False})).status_code == 200
+    if trigger == 'manual':
+        enabled = await client.patch(f'{BASE}/{task_id}', json={'enabled': True})
+        assert enabled.status_code == 422 and 'SSH' in enabled.text
+    else:
+        legacy_body = {key: value for key, value in body.items() if key != 'backup'}
+        for update in [legacy_body, {**legacy_body, 'backup': None}]:
+            edited = await client.put(f'{BASE}/{task_id}', json=update)
+            assert edited.status_code == 422 and 'SSH' in edited.text
+    current = (await client.get(BASE)).json()['schedules'][0]
+    assert not current['enabled'] and current['backup']['database_id'] == profile['id']
 
 
 async def test_timer_run_is_claimed_once_and_uses_edited_targets(client, plane, db_session, sample_prod_host):

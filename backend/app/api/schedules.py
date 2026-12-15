@@ -50,6 +50,22 @@ async def _available(session: AsyncSession, schedule_id: UUID) -> Schedule:
         raise HTTPException(409, '任务已排队或运行中，请完成后再操作')
     return task
 
+async def _check_retained_backup(session: AsyncSession, schedule_id: UUID) -> None:
+    # Older clients omit the backup details when editing or enabling a schedule.
+    database_id = await session.scalar(select(ScheduleBackup.database_id).where(ScheduleBackup.schedule_id == schedule_id))
+    if database_id is not None:
+        await _direct_database(session, database_id)
+
+
+async def _direct_database(session: AsyncSession, database_id: UUID) -> DatabaseConnection:
+    database = await session.get(DatabaseConnection, database_id)
+    if database is None or database.engine != 'postgresql':
+        raise HTTPException(422, '请选择仍可用的 PostgreSQL 连接')
+    if database.ssh:
+        raise HTTPException(422, '本机备份不支持 SSH 内网或容器连接，请选择直连 PostgreSQL')
+    return database
+
+
 async def _configure(session: AsyncSession, task: Schedule, body: ScheduleInput) -> None:
     rule = body.rule.model_dump(exclude_none=True)
     if not body.enabled:
@@ -61,13 +77,11 @@ async def _configure(session: AsyncSession, task: Schedule, body: ScheduleInput)
     task.rule = rule
     task.inspection = body.inspection.model_dump(mode='json') if body.inspection else None
     task.retention = body.retention
-    if body.kind == 'backup' and body.backup is not None:
+    if body.kind == 'backup' and body.backup is None:
+        await _check_retained_backup(session, task.id)
+    elif body.kind == 'backup':
         await session.flush()
-        database = await session.get(DatabaseConnection, body.backup.database_id) if body.backup.database_id else None
-        if body.backup.database_id and (database is None or database.engine != 'postgresql'):
-            raise HTTPException(422, '请选择仍可用的 PostgreSQL 连接')
-        if database is not None and database.ssh:
-            raise HTTPException(422, '本机备份不支持 SSH 内网或容器连接，请选择直连 PostgreSQL')
+        database = await _direct_database(session, body.backup.database_id) if body.backup.database_id else None
         config = await session.scalar(select(ScheduleBackup).where(ScheduleBackup.schedule_id == task.id))
         if config is None:
             config = ScheduleBackup(schedule_id=task.id)
@@ -141,6 +155,8 @@ async def edit_schedule(schedule_id: UUID, body: ScheduleInput, session: AsyncSe
 @router.patch('/{schedule_id}')
 async def toggle_schedule(schedule_id: UUID, body: Switch, session: AsyncSession = Depends(get_session)) -> ScheduleRead:
     task = await _available(session, schedule_id)
+    if body.enabled and task.kind == 'backup':
+        await _check_retained_backup(session, task.id)
     if body.enabled != task.enabled:
         task.next_run_at = next_time(ScheduleRead.model_validate(task).rule, utcnow()) if body.enabled else None
     await session.commit()
