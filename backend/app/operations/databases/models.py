@@ -53,7 +53,7 @@ class DatabaseConnection(Record):
 _DOCKER_NAME = r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$'
 
 
-def valid_mysql_ip(value: str, *, container: bool = False) -> bool:
+def valid_database_ip(value: str, *, container: bool = False) -> bool:
     address = ip_address(value)
     address = getattr(address, 'ipv4_mapped', None) or address
     if address.is_loopback:
@@ -110,7 +110,7 @@ class Profile(BaseModel):
             if self.ssh and re.fullmatch(r'[0-9.]+', self.host):
                 raise ValueError('请填写完整的 IP 地址')
         else:
-            if '%' in self.host or (self.ssh and not valid_mysql_ip(self.host)):
+            if '%' in self.host or (self.ssh and not valid_database_ip(self.host)):
                 raise ValueError('请检查目标地址')
         return self
 

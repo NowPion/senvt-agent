@@ -1,6 +1,6 @@
-"""Per-operation MySQL access over one pinned, registered SSH host."""
+"""Per-operation database access over one pinned, registered SSH host."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, AsyncExitStack
 from dataclasses import dataclass
 import shlex
 import socket
@@ -14,7 +14,7 @@ from app.assets.models import AssetHost
 from app.assets.schemas import HostConnectionSecret
 from app.assets.service import AssetService
 from app.integrations.ssh import bounded_stdout, ssh_connection
-from .models import DatabaseConnection, Profile, valid_mysql_ip
+from .models import DatabaseConnection, Profile, valid_database_ip
 
 
 async def verified_host(session: AsyncSession, host_id: UUID, *, lock: bool = False) -> AssetHost:
@@ -36,7 +36,7 @@ async def _container_address(conn, name: str, network: str | None) -> str:
         async with asyncio.timeout(5):
             output = await bounded_stdout(conn, command, 16384)
     except (RuntimeError, ValueError):
-        raise HTTPException(502, '无法读取指定 MySQL 容器的网络信息，请核对容器名和 Docker 权限') from None
+        raise HTTPException(502, '无法读取指定数据库容器的网络信息，请核对容器名和 Docker 权限') from None
     lines = output.splitlines()
     if lines[:2] != ['/' + name, 'true']:
         raise HTTPException(409, '容器名称不匹配或容器没有运行，请核对目标')
@@ -54,11 +54,11 @@ async def _container_address(conn, name: str, network: str | None) -> str:
     if not address:
         raise HTTPException(409, '找不到指定网络或容器地址，请核对 Docker 网络名，或改用 SSH 内网地址')
     try:
-        if valid_mysql_ip(address, container=True):
+        if valid_database_ip(address, container=True):
             return address
     except ValueError:
         pass
-    raise HTTPException(502, '容器没有可用的 MySQL 网络地址')
+    raise HTTPException(502, '容器没有可用的数据库网络地址')
 
 
 async def _copy(reader, writer):
@@ -71,7 +71,7 @@ async def _copy(reader, writer):
 
 
 @dataclass(repr=False, frozen=True)
-class MySQLSSH:
+class DatabaseSSHRoute:
     host: AssetHost
     credentials: HostConnectionSecret
 
@@ -81,7 +81,7 @@ class MySQLSSH:
         try:
             Profile.model_validate(profile)
         except ValueError:
-            raise HTTPException(409, '请检查已保存的 MySQL SSH 连接设置') from None
+            raise HTTPException(409, '请检查已保存的数据库 SSH 连接设置') from None
         host = await verified_host(session, profile.ssh.host_id)
         try:
             credentials = await assets.get_decrypted_host_credentials(session, host.id)
@@ -90,36 +90,44 @@ class MySQLSSH:
         return cls(host, credentials)
 
     @asynccontextmanager
-    async def mysql_socket(self, profile: DatabaseConnection):
+    async def tunnel(self, profile: DatabaseConnection):
         route = profile.ssh
-        if profile.engine != 'mysql' or not route or self.host.id != route.host_id:
+        if not route or self.host.id != route.host_id:
             raise HTTPException(409, '数据库 SSH 主机与已选连接不一致')
         try:
-            async with ssh_connection(self.host, self.credentials) as conn:
+            async with ssh_connection(self.host, self.credentials) as conn, AsyncExitStack() as channels:
                 destination = profile.host
                 if route.target == 'container':
                     destination = await _container_address(conn, profile.host, route.network)
-                reader, writer = await conn.open_connection(destination, profile.port)
-                try:
-                    # aiomysql upgrades an existing socket for TLS. Keep the socket pair private
-                    # and leave the original MySQL hostname intact for certificate verification.
-                    client, relay = socket.socketpair()
-                    with client, relay:
-                        local_reader, local_writer = await asyncio.open_connection(sock=relay)
-                        tasks = [asyncio.create_task(_copy(reader, local_writer)),
-                                 asyncio.create_task(_copy(local_reader, writer))]
-                        try:
-                            yield client
-                        finally:
-                            for task in tasks:
-                                task.cancel()
-                            local_writer.close()
-                            await asyncio.gather(*tasks, return_exceptions=True)
-                finally:
-                    writer.close()
+
+                # Cancellation and reconnects use fresh channels to the same resolved target.
+                async def open_socket():
+                    return await channels.enter_async_context(_channel(conn, destination, profile.port))
+
+                yield open_socket
         except TimeoutError:
             raise
         except asyncssh.ChannelOpenError:
-            raise HTTPException(502, 'SSH 主机无法连接 MySQL，请检查内网地址、端口及 SSH 转发权限') from None
+            raise HTTPException(502, 'SSH 主机无法连接数据库，请检查内网地址、端口及 SSH 转发权限') from None
         except asyncssh.Error:
             raise HTTPException(502, 'SSH 连接失败，请核对主机指纹、凭据与访问权限') from None
+
+
+@asynccontextmanager
+async def _channel(conn, destination: str, port: int):
+    reader, writer = await conn.open_connection(destination, port)
+    try:
+        client, relay = socket.socketpair()
+        with client, relay:
+            local_reader, local_writer = await asyncio.open_connection(sock=relay)
+            tasks = [asyncio.create_task(_copy(reader, local_writer)),
+                     asyncio.create_task(_copy(local_reader, writer))]
+            try:
+                yield client
+            finally:
+                for task in tasks:
+                    task.cancel()
+                local_writer.close()
+                await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        writer.close()

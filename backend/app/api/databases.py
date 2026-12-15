@@ -13,7 +13,7 @@ from app.operations.databases.access import DatabaseReader
 from app.operations.databases.models import (
     DatabaseCatalog, DatabaseConnection, DatabaseSSH, Probe, Profile, ProfileRead, ProfileWrite, Snapshot, SSHRoute,
 )
-from app.operations.databases.mysql_ssh import verified_host
+from app.operations.databases.ssh import verified_host
 from app.runtime.container import AppContainer
 
 

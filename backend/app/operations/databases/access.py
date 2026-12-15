@@ -14,7 +14,7 @@ from app.assets.service import AssetService
 from app.security.vault import VaultService
 from . import mysql, postgres, query, redis
 from .models import DatabaseConnection, Probe
-from .mysql_ssh import MySQLSSH
+from .ssh import DatabaseSSHRoute
 
 
 _LIMIT = asyncio.Semaphore(4)
@@ -23,14 +23,14 @@ _ADAPTERS = {'postgresql': postgres, 'mysql': mysql, 'redis': redis}
 
 class DatabaseReader:
     """One registered target, shared by the console and a single Copilot turn."""
-    def __init__(self, profile: DatabaseConnection, vault: VaultService, ssh: MySQLSSH | None):
+    def __init__(self, profile: DatabaseConnection, vault: VaultService, ssh: DatabaseSSHRoute | None):
         self.profile = profile
         self.vault = vault
         self.ssh = ssh
 
     @classmethod
     async def prepare(cls, session: AsyncSession, profile: DatabaseConnection, assets: AssetService):
-        ssh = await MySQLSSH.load(session, profile, assets) if profile.ssh else None
+        ssh = await DatabaseSSHRoute.load(session, profile, assets) if profile.ssh else None
         return cls(profile, assets.vault, ssh)
 
     async def inspect(self, *, full: bool) -> Probe:

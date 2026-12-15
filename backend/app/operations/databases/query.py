@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, OnErrorOmit, TypeAdapter
 from app.security.vault import scrub_sensitive_text
 from . import mysql, postgres
 from .models import DatabaseConnection
+from .ssh import DatabaseSSHRoute
 
 
 _NAME = r'^[\p{L}_][\p{L}\p{N}_$]{0,63}$'
@@ -90,7 +91,7 @@ _DATABASE_NAMES = TypeAdapter(list[OnErrorOmit[Name]])
 _MY_SYSTEM_DATABASES = {'mysql', 'information_schema', 'performance_schema', 'sys'}
 
 
-async def database_names(profile: DatabaseConnection, password: str, *, ssh: mysql.MySQLSSH | None = None) -> list[str]:
+async def database_names(profile: DatabaseConnection, password: str, *, ssh: DatabaseSSHRoute | None = None) -> list[str]:
     async with mysql.connect(profile, password, ssh=ssh) as cursor:
         await cursor.execute('''
             SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA
@@ -104,7 +105,7 @@ async def database_names(profile: DatabaseConnection, password: str, *, ssh: mys
     return sorted({name for name in names if name.lower() not in _MY_SYSTEM_DATABASES and scrub_sensitive_text(name) == name})
 
 
-async def read(profile: DatabaseConnection, password: str, body: Search | Table, *, ssh: mysql.MySQLSSH | None = None) -> dict:
+async def read(profile: DatabaseConnection, password: str, body: Search | Table, *, ssh: DatabaseSSHRoute | None = None) -> dict:
     if profile.engine not in ('postgresql', 'mysql') or not profile.database:
         raise HTTPException(422, '只读查询需要指定 MySQL 或 PostgreSQL 数据库名')
     if profile.engine == 'postgresql':

@@ -192,9 +192,9 @@ class Remote:
 
 @pytest.fixture
 async def remote(monkeypatch):
-    from app.operations.databases import mysql_ssh
+    from app.operations.databases import ssh
     peer = Remote()
-    monkeypatch.setattr(mysql_ssh, 'ssh_connection', peer.connect)
+    monkeypatch.setattr(ssh, 'ssh_connection', peer.connect)
     return peer
 
 
@@ -409,6 +409,31 @@ async def test_container_certificate_is_private_to_one_connection(console, targe
     assert pinned.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN
     assert remote.targets == [('172.18.0.5', 3306)] * 2
     assert 'mysql-generated.test' not in (await client.get(BASE)).text
+
+
+async def test_common_pin_precedes_legacy_and_requires_matching_engine(console, target, remote, monkeypatch, pin_dir):
+    client, _ = console
+    saved = (await client.post(BASE, json=target)).json()
+    name = f"{saved['id']}.json"
+    pin = _pin(target)
+    (pin_dir / name).write_text(json.dumps(pin), encoding='utf-8')
+    common = pin_dir.parent / 'database-tls' / name
+    common.parent.mkdir()
+    names = []
+
+    async def handshake(connection):
+        names.append(connection.host)
+        raise ssl.SSLCertVerificationError('test')
+
+    monkeypatch.setattr(mysql.MonitorConnection, '_get_server_information', handshake)
+    path = f"{BASE}/{saved['id']}/test"
+    for invalid in [pin, {**pin, 'engine': 'redis'}, {**pin, 'engine': 'mysql', 'certificate': 'invalid'}]:
+        common.write_text(json.dumps(invalid), encoding='utf-8')
+        assert (await client.post(path)).status_code == 409
+    assert not remote.hosts
+    common.write_text(json.dumps({**pin, 'engine': 'mysql', 'server_name': 'new.test'}), encoding='utf-8')
+    assert (await client.post(path)).status_code == 502
+    assert names == ['new.test']
 
 
 async def test_stale_or_invalid_container_pin_blocks_login(console, target, remote, driver, pin_dir):
