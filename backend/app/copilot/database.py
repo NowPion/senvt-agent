@@ -100,7 +100,10 @@ class DatabaseTurn:
                     tables = data['tables']
                     summary = {'tables': tables[:40], 'more': data['more'] or len(tables) > 40}
                 elif isinstance(body, query.Query):
-                    result = QueryResult(source=self.profile.name, schema_name=body.schema_name, table=body.table,
+                    source = self.profile.name
+                    if self.profile.available_databases is not None:
+                        source = f'{source} · {self.profile.database}'
+                    result = QueryResult(source=source, schema_name=body.schema_name, table=body.table,
                                          columns=body.columns, order=body.order, descending=body.descending,
                                          rows=data['rows'], more=data['more'], truncated=data['truncated'])
                     self.results.append(result)

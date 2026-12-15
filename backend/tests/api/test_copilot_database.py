@@ -156,6 +156,7 @@ async def test_postgres_synced_catalog_scopes_real_queries_and_history(chat, ord
     model.calls = [('database_query_rows', {**table, 'columns': ['id'], 'order': 'id'})]
     result = await client.post(path + '/messages', json=msg)
     assert result.status_code == 200 and result.json()['query_results'][0]['rows']
+    assert result.json()['query_results'][0]['source'] == f'订单只读库 · {url.database}'
     if 'postgres' in synced.json()['available_databases']:
         model.calls = [('database_list_tables', {'search': 'orders'})]
         other = await client.post(path + '/messages', json={**msg, 'database_name': 'postgres', 'content': '列出表'})
@@ -302,6 +303,40 @@ async def test_switching_connections_does_not_reuse_previous_query_context(chat,
     assert '当前有哪些表' in str(model.requests[-1])
     assert '统计上一个库的订单' not in str(model.requests[-1]) and 'orders' not in str(model.requests[-1])
     assert '订单只读库' not in str(model.requests[-1])
+
+
+async def test_interleaved_replies_do_not_cross_database_boundaries(chat, orders, monkeypatch):
+    import asyncio
+    client, model, path, _ = chat
+    profile, _ = orders
+    url = make_url(Settings().test_database_url.get_secret_value())
+    synced = await client.post(f'/api/v1/databases/{profile}/sync-databases')
+    assert synced.status_code == 200 and 'postgres' in synced.json()['available_databases']
+    original = model.ainvoke
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(messages):
+        if messages[-1].content == 'first scope':
+            waiting.set()
+            await release.wait()
+            return AIMessage(content='late answer for scope A')
+        return await original(messages)
+
+    monkeypatch.setattr(model, 'ainvoke', delayed)
+    payload = {'database_id': profile, 'database_name': url.database, 'content': 'first scope'}
+    other = {**payload, 'database_name': 'postgres', 'content': 'scope B'}
+    pending = asyncio.create_task(client.post(path + '/messages', json=payload))
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=3)
+        assert (await client.post(path + '/messages', json=other)).status_code == 200
+    finally:
+        release.set()
+        await pending
+    response = await client.post(path + '/messages', json={**other, 'content': 'followup'})
+    assert response.status_code == 200 and 'followup' in str(model.requests[-1])
+    assert 'late answer for scope A' not in str(model.requests[-1])
+    history = (await client.get(path)).json()['messages']
+    assert len(history) == 6 and all(not row['tool_runs'] for row in history)
 
 
 async def test_database_clarification_is_scoped_even_without_any_tool_calls(chat, orders):

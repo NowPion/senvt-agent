@@ -2,7 +2,7 @@ from datetime import datetime
 import re
 import time
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -116,19 +116,22 @@ class CopilotSessionDetailRead(CopilotSessionRead):
     messages: list[CopilotMessageRead] = Field(default_factory=list)
 
 
-def _history_for_target(recent: list[CopilotMessage], database_id: UUID | None) -> list[CopilotMessage]:
-    """Keep complete turns for the current selection, newest first, including the new question."""
-    selected = str(database_id) if database_id else None
-    end = 0
-    for index, message in enumerate(recent):
-        if message.role == 'user':
-            # User messages carry the selection even for clarifications with no tool calls.
-            if message.tool_runs != recent[0].tool_runs:
-                break
-            end = index + 1
-        elif message.tool_runs and message.tool_runs[0].get('args', {}).get('database_id') != selected:
+def _history_for_target(recent: list[CopilotMessage]) -> list[CopilotMessage]:
+    """Replay linked turns only. Concurrent replies can arrive in a different order than their questions."""
+    current = recent[0]
+    scope = current.tool_runs[0]
+    replies = {str(item.id): item for item in recent if item.role == 'assistant'}
+    history = [current]
+    for question in recent[1:]:
+        if question.role != 'user':
+            continue
+        context = (question.tool_runs or [{}])[0]
+        if any(context.get(key) != scope.get(key) for key in ('database_id', 'target')):
             break
-    return recent[:end]
+        reply = replies.get(context.get('reply_id'))
+        if reply is not None:
+            history.extend((reply, question))
+    return history
 
 
 class CopilotService:
@@ -364,8 +367,10 @@ class CopilotService:
             chat_session.title = clean_text[:36]
         chat_session.updated_at = utcnow()
 
-        # The existing JSON field is unused on questions. Keep the target here even if the model never replies.
-        context = [database.history_context()] if database else []
+        # The question's private JSON links both messages even for a reply with no tools.
+        reply_id = uuid4()
+        scope = database.history_context() if database else {}
+        context = [{**scope, 'reply_id': str(reply_id)}]
         user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=context)
         session.add(user_msg)
         await session.commit()
@@ -423,7 +428,7 @@ class CopilotService:
                 .order_by(CopilotMessage.created_at.desc())
                 .limit(11)
             )
-            for h in reversed(_history_for_target([user_msg, *history], database_id)):
+            for h in reversed(_history_for_target([user_msg, *history])):
                 if h.role == 'user':
                     messages.append(HumanMessage(content=h.content))
                 else:
@@ -575,6 +580,7 @@ class CopilotService:
 
         total_ms = max(1, int((time.perf_counter() - started) * 1000))
         assistant_msg = CopilotMessage(
+            id=reply_id,
             session_id=session_id,
             role='assistant',
             content=reply_text,
