@@ -279,8 +279,9 @@ describe('copilot read-only database scope', () => {
     } finally { wrapper.unmount(); }
   });
 
-  it.each(['', 'shop'])('offers two distinct databases on one MySQL connection with default "%s"', async defaultName => {
-    const shared = { ...mysql, ssh: viaContainer, database: defaultName, available_databases: ['shop', 'billing'] };
+  it.each([{ ...mysql, database: '' }, { ...mysql, database: 'shop' }, { ...database, database: 'postgres' }])(
+    'offers distinct synced options for $engine with default $database', async profile => {
+    const shared = { ...profile, ssh: viaContainer, available_databases: ['shop', 'billing'] };
     vi.mocked(api.listDatabases).mockResolvedValue([shared]);
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
     const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('one'));
@@ -310,8 +311,8 @@ describe('copilot read-only database scope', () => {
     } finally { wrapper.unmount(); }
   });
 
-  it('never falls back to the default when a sync finds no visible MySQL database', async () => {
-    vi.mocked(api.listDatabases).mockResolvedValue([{ ...mysql, database: 'orders', available_databases: [] }]);
+  it.each([mysql, database])('never falls back to the default when no $engine database is visible', async profile => {
+    vi.mocked(api.listDatabases).mockResolvedValue([{ ...profile, database: 'orders', available_databases: [] }]);
     const { wrapper } = await openPage('/workbench?mode=copilot&new=1');
     try {
       expect(wrapper.get<HTMLInputElement>('#copilot-database').element.disabled).toBe(true);

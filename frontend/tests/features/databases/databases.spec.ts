@@ -49,7 +49,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('MySQL 连接方式', () => {
+describe('数据库连接方式', () => {
   const hostSelect = 'select[aria-label="SSH 主机"]';
   const target = 'input[name="host"]';
   const network = 'input[name="network"]';
@@ -77,7 +77,7 @@ describe('MySQL 连接方式', () => {
     vi.mocked(api.listDatabases).mockResolvedValue([]);
     await open();
     await button('新建连接').trigger('click');
-    expect(page.find('[aria-label="连接方式"]').exists()).toBe(false);
+    expect(button('直连').attributes('aria-pressed')).toBe('true');
     await button('MySQL').trigger('click');
     await page.get('input[name="name"]').setValue('库存');
     await page.get('input[name="username"]').setValue('reader');
@@ -267,19 +267,26 @@ describe('MySQL 连接方式', () => {
     expect(api.updateDatabase).not.toHaveBeenCalled();
   });
 
-  it('clears SSH and container fields when changing engine and explicitly removes the stored route', async () => {
+  it.each([
+    ['Redis', 'redis', 6379, '0'], ['PostgreSQL', 'postgresql', 5432, 'postgres'],
+  ] as const)('keeps the SSH route when switching to %s and resets engine defaults', async (title, engine, port, database) => {
     await open();
     await button('编辑').trigger('click');
-    await button('Redis').trigger('click');
-    expect(page.find('[aria-label="连接方式"]').exists()).toBe(false);
-    expect(page.find(hostSelect).exists()).toBe(false);
-    expect(page.find(network).exists()).toBe(false);
-    expect(page.get<HTMLInputElement>(target).element.value).toBe('');
-    await page.get(target).setValue('redis.test');
+    await page.get('input[type="password"]').setValue('test-only');
+    await button(title).trigger('click');
+    expect(button('SSH 容器').attributes('aria-pressed')).toBe('true');
+    expect(page.get<HTMLSelectElement>(hostSelect).element.value).toBe('h1');
+    expect(page.get<HTMLInputElement>(network).element.value).toBe('orders_net');
+    expect(page.get<HTMLInputElement>('input[type="password"]').element.value).toBe('');
+    expect(page.get('form').text()).toContain(`${title} 端口`);
+    expect(saveDisabled()).toBe(true);
+    await page.get(target).setValue('new-server');
     await page.get('input[type="checkbox"]').setValue(true);
     await button('保存连接').trigger('click');
     await flushPromises();
-    expect(api.updateDatabase).toHaveBeenCalledWith('primary', expect.objectContaining({ engine: 'redis', ssh: null, port: 6379 }));
+    expect(api.updateDatabase).toHaveBeenCalledWith('primary', expect.objectContaining({
+      engine, host: 'new-server', port, database, ssh: container.ssh, clear_password: true,
+    }));
   });
 });
 
@@ -318,9 +325,9 @@ describe('数据库管理', () => {
     expect(api.databaseStatus).toHaveBeenCalledTimes(1);
   });
 
-  it('syncs the visible MySQL database names only on request and keeps the default database', async () => {
-    vi.mocked(api.listDatabases).mockResolvedValue([mysql, secondary]);
-    const sync = vi.spyOn(api, 'syncDatabaseNames').mockResolvedValue({ ...mysql, available_databases: ['orders', 'billing'] });
+  it.each([mysql, saved])('syncs $engine database names only on request and keeps the default database', async profile => {
+    vi.mocked(api.listDatabases).mockResolvedValue([profile, secondary]);
+    const sync = vi.spyOn(api, 'syncDatabaseNames').mockResolvedValue({ ...profile, available_databases: ['orders', 'billing'] });
     await open();
     expect(sync).not.toHaveBeenCalled();
     await button('同步库名').trigger('click');

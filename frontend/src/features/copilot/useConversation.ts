@@ -10,7 +10,7 @@ interface DatabaseOption extends DatabaseProfile {
 function databaseOptions(profile: DatabaseProfile): DatabaseOption[] {
   const { id, engine, database, available_databases } = profile;
   if (!id?.trim() || (engine !== 'mysql' && engine !== 'postgresql')) return [];
-  if (engine === 'mysql' && available_databases) {
+  if (available_databases) {
     return available_databases.map(name => ({ ...profile, key: `${id}:${name}`, database: name }));
   }
   return database?.trim() ? [{ ...profile, key: id }] : [];

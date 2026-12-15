@@ -38,7 +38,8 @@ const thresholds = ref(source ? { ...source.thresholds } : { disk_pct: 85, memor
 const hostIds = ref([...(source?.host_ids ?? [])]);
 const appIds = ref([...(source?.app_ids ?? [])]);
 const targetCount = computed(() => hostIds.value.length + appIds.value.length);
-const targetsValid = computed(() => kind.value === 'backup' || (targetCount.value > 0 && targetCount.value <= 100));
+const missingDatabase = computed(() => !!backupDatabaseId.value && !databases.value.some(item => item.id === backupDatabaseId.value));
+const targetsValid = computed(() => kind.value === 'backup' ? !missingDatabase.value : targetCount.value > 0 && targetCount.value <= 100);
 const loading = ref(false);
 const loadError = ref('');
 const query = ref('');
@@ -63,7 +64,7 @@ const groups = computed(() => {
 async function loadDatabases() {
   databaseLoadError.value = '';
   try {
-    databases.value = (await api.listDatabases()).filter((profile) => profile.engine === 'postgresql');
+    databases.value = (await api.listDatabases()).filter(profile => profile.engine === 'postgresql' && !profile.ssh);
   } catch {
     databaseLoadError.value = '数据库连接列表读取失败，请重试。';
   }
@@ -194,8 +195,7 @@ onMounted(() => {
           <label class="field section-line">备份目标
             <select v-model="backupDatabaseId" aria-label="备份目标">
               <option value="">控制台数据库（兼容既有任务）</option>
-              <option v-if="backupDatabaseId && !databases.some((profile) => profile.id === backupDatabaseId)"
-                      :value="backupDatabaseId">{{ initial?.backup?.database_name || '已删除的数据库连接' }} · 需重新选择</option>
+              <option v-if="missingDatabase" disabled :value="backupDatabaseId">{{ initial?.backup?.database_name || '原数据库连接' }} · 需重新选择</option>
               <option v-for="profile in databases" :key="profile.id" :value="profile.id">
                 {{ profile.name }} · {{ profile.database }} · {{ profile.host }}:{{ profile.port }}
               </option>
@@ -210,7 +210,7 @@ onMounted(() => {
             <input v-model.number="retention" type="number" aria-label="保留份数" min="1" max="90" required />
           </label>
           <div class="hint space-y-1">
-            <p>可选择已登记的 PostgreSQL 连接；不选时沿用控制台数据库。凭据只从受管连接读取，不写入任务。</p>
+            <p>仅支持直连 PostgreSQL，SSH 内网和容器连接无法用于本机备份。不选时沿用控制台数据库。凭据只从受管连接读取，不写入任务。</p>
             <p>先校验归档，再用无网络、无端口、无卷挂载的临时 PostgreSQL 容器还原，并读取恢复库中的表数据。验证通过后才轮换最后有效备份。</p>
             <p>文件保存在后端用户的 <span class="mono">~/.senvt-agent/backups/</span>。异地目录可在此设置，也可由后端环境变量 <span class="mono">SENVT_BACKUP_REPLICA_DIR</span> 提供默认值；复制后会校验 SHA-256。</p>
             <p>备份文件未额外加密，请妥善保管，并单独保存控制台的主加密密钥。</p>

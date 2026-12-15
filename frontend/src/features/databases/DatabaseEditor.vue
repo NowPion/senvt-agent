@@ -85,7 +85,6 @@ function switchHost(event: Event) {
 }
 function switchEngine(engine: Engine) {
   if (fields.engine === engine) return;
-  switchMode('direct');
   Object.assign(fields, { engine, ...defaults[engine] });
   resetPasswordChoice();
 }
@@ -121,7 +120,7 @@ async function save() {
           @click="switchEngine(engine)">{{ title }}</button>
       </div>
       <label>连接名称<input v-model.trim="fields.name" name="name" required maxlength="80" placeholder="例如，订单只读库" /></label>
-      <div v-if="fields.engine === 'mysql'" class="modes">
+      <div class="modes">
         <span>连接方式</span>
         <div class="segmented" role="group" aria-label="连接方式">
           <button v-for="(title, key) in connectionModes" :key="key" type="button" class="segmented-btn"
@@ -143,15 +142,15 @@ async function save() {
           {{ hosts.length ? '原 SSH 主机已移除或指纹未验证，请重新选择。' : '暂无可用主机，请先在资产页验证 SSH 指纹。' }}
           <el-button text @click="emit('loadHosts')">刷新主机</el-button>
         </div>
-        <p id="ssh-hint" class="muted">{{ container ? '填写该主机上的 Docker 容器名和容器内 MySQL 端口。' : '填写从 SSH 主机可访问的内网 IP 或内部域名和 MySQL 端口。' }}无需开放 MySQL 公网端口。</p>
+        <p id="ssh-hint" class="muted">{{ container ? '填写该主机上的 Docker 容器名和容器内端口。' : '填写从 SSH 主机可访问的内网 IP 或内部域名和端口。' }}无需向公网开放 {{ engines[fields.engine] }} 端口。</p>
       </div>
       <div class="address">
         <label>{{ container ? 'Docker 容器名' : ssh ? '内网地址' : '主机' }}
           <input v-model.trim="fields.host" name="host" autocomplete="off" required :maxlength="container ? 128 : 253"
             :aria-invalid="!!targetError" :aria-describedby="targetError ? 'target-error' : undefined"
-            :placeholder="container ? '例如 dong-mysql' : ssh ? '例如 db.internal' : '域名或 IP 地址'" />
+            :placeholder="container ? `例如 ${fields.engine}-server` : ssh ? '例如 db.internal' : '域名或 IP 地址'" />
         </label>
-        <label>{{ ssh ? 'MySQL 端口' : '端口' }}<input v-model.number="fields.port" name="port" type="number" inputmode="numeric" min="1" max="65535" required /></label>
+        <label>{{ ssh ? `${engines[fields.engine]} 端口` : '端口' }}<input v-model.number="fields.port" name="port" type="number" inputmode="numeric" min="1" max="65535" required /></label>
       </div>
       <p v-if="targetError" id="target-error" role="alert" class="text-[var(--danger)]">{{ targetError }}</p>
       <div v-if="container" class="space-y-2">
@@ -170,7 +169,8 @@ async function save() {
           <input v-model.trim="fields.username" name="username" autocomplete="off" :required="!redis" maxlength="128" />
         </label>
       </div>
-      <p v-if="fields.engine === 'mysql'" class="muted">请使用只读账号。保存后可点击“同步库名”，在运维助手中分别选择各个业务库。</p>
+      <p v-if="redis" class="muted">仅提供运行状态、键空间统计、活动连接和慢日志诊断，不读取键值。</p>
+      <p v-else class="muted">{{ fields.engine === 'postgresql' ? '请填写可连接的默认库，并使用只读账号。' : '请使用只读账号。' }}保存后可点击“同步库名”，在运维助手中分别选择各个数据库。</p>
       <label>{{ passwordTargetChanged ? '新密码' : profile?.has_password ? '新密码（留空保留原密码）' : '密码（可选）' }}
         <input v-model="password" type="password" autocomplete="new-password" :disabled="clearPassword" maxlength="4096" />
       </label>
@@ -178,7 +178,7 @@ async function save() {
         <input v-model="clearPassword" type="checkbox" @change="password = ''" />清除已存密码
       </label>
       <label class="choice"><input v-model="fields.tls" type="checkbox" />使用 TLS，验证证书和{{ container ? '服务器名称（默认使用容器名）' : ssh ? '原目标地址' : '主机名' }}</label>
-      <p v-if="!fields.tls" class="warning">{{ ssh ? 'SSH 主机到 MySQL 的连接未使用 TLS。' : '连接未加密，' }}密码和诊断信息可能在网络中暴露。仅在可信网络使用。</p>
+      <p v-if="!fields.tls" class="warning">{{ ssh ? `SSH 主机到 ${engines[fields.engine]} 的连接未使用 TLS。` : '连接未加密，' }}密码和诊断信息可能在网络中暴露。仅在可信网络使用。</p>
       <p v-if="requireDecision" class="warning" role="status">连接方式、目标、账号或 TLS 设置有变化，请重新填写密码或勾选清除已存密码。</p>
       <p class="muted">密码由本机密钥加密保存。保存后可单独测试连接，不会自动访问数据库。</p>
       <p v-if="error" role="alert" class="text-[var(--danger)]">{{ error }}</p>

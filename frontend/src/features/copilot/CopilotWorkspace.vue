@@ -172,7 +172,7 @@ function submit(event?: KeyboardEvent) {
           本轮仅只读查询 {{ selectedDatabase.name }}（{{ selectedDatabase.database }} · {{ engines[selectedDatabase.engine] }} · {{ connectionLabel(selectedDatabase.ssh, hosts) }}），支持条件筛选、计数和最新记录，最多 10 列 / 20 行。
           明细仅在本页临时显示。清除数据库后恢复主机和应用工具。
         </p>
-        <p v-else-if="databaseState === 'ready' && !databases.length" class="muted text-sm">请在数据库管理中为 MySQL 连接点击“同步库名”，或填写 MySQL、PostgreSQL 的默认库名。</p>
+        <p v-else-if="databaseState === 'ready' && !databases.length" class="muted text-sm">请在数据库管理中为 MySQL 或 PostgreSQL 连接填写默认库名，或点击“同步库名”。</p>
         <p v-if="requiresNewSession" class="muted text-sm">目标绑定已变更，发送时会新建对话，原对话保留在历史记录中。</p>
         <p v-else-if="targetChanged" class="muted text-sm">目标变更将在发送后生效。历史审批仍对应原目标，请先核对。</p>
         <p v-if="unavailable && !loadingTargets" role="alert" class="text-[var(--danger)]">目标不可用，请重新选择主机或应用。</p>

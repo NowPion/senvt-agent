@@ -230,13 +230,13 @@ onBeforeUnmount(() => {
           <div class="flex gap-2 flex-wrap">
             <el-button :loading="pending === 'test'" :disabled="!!pending" @click="inspect('test')">测试连接</el-button>
             <el-button type="primary" :loading="pending === 'status'" :disabled="!!pending" @click="inspect('status')">刷新状态</el-button>
-            <el-button v-if="active.engine === 'mysql'" :loading="pending === 'sync'" :disabled="!!pending" @click="inspect('sync')">同步库名</el-button>
+            <el-button v-if="active.engine !== 'redis'" :loading="pending === 'sync'" :disabled="!!pending" @click="inspect('sync')">同步库名</el-button>
             <el-button v-if="active.engine !== 'redis'" :disabled="!!pending || !active.database" :aria-expanded="querying"
               @click="querying = !querying; error = message = ''">{{ querying ? '关闭查询' : '只读查询' }}</el-button>
           </div>
           <p v-if="pending || message" class="feedback" role="status">{{ pending ? '正在连接数据库…' : message }}</p>
           <p v-if="error" role="alert" class="error">{{ error }}</p>
-          <template v-if="active.engine === 'mysql'">
+          <template v-if="active.engine !== 'redis'">
             <p v-if="active.available_databases" class="muted text-sm break-words">运维助手可选库 · {{ active.available_databases.join('、') || '未发现可用业务库，请检查账号权限' }}</p>
             <p v-else class="muted text-sm">点击“同步库名”，即可在运维助手中分别选择此账号可见的业务库。</p>
             <p v-if="!active.database" class="muted text-sm">如需在本页使用只读查询，请编辑连接并指定默认库。</p>

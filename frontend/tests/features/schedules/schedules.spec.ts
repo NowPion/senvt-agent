@@ -136,11 +136,17 @@ describe('定时任务中心', () => {
       id: 'db-1', name: '订单库', engine: 'postgresql', host: 'db.local', port: 5432,
       database: 'orders', username: 'backup', tls: true, has_password: true,
     };
-    vi.mocked(api.listDatabases).mockResolvedValue([profile]);
+    vi.mocked(api.listDatabases).mockResolvedValue([
+      profile, { ...profile, id: 'hidden-address', ssh: { host_id: 'h1', target: 'address' } },
+      { ...profile, id: 'hidden-container', ssh: { host_id: 'h1', target: 'container' } },
+    ]);
     await openPage();
     await button('新建任务').trigger('click');
     await button('数据库备份').trigger('click');
     await flushPromises();
+    const select = wrapper.get<HTMLSelectElement>('select[aria-label="备份目标"]');
+    expect(Array.from(select.element.options, option => option.value)).toEqual(['', 'db-1']);
+    expect(wrapper.text()).toMatch(/直连.*SSH/);
     await wrapper.get('input[aria-label="任务名称"]').setValue('订单库备份');
     await wrapper.get('select[aria-label="备份目标"]').setValue('db-1');
     await wrapper.get('input[aria-label="异地副本目录"]').setValue('/mnt/offsite/senvt');
@@ -149,6 +155,26 @@ describe('定时任务中心', () => {
     expect(api.createSchedule).toHaveBeenCalledWith(expect.objectContaining({
       kind: 'backup', backup: { database_id: 'db-1', replica_directory: '/mnt/offsite/senvt' },
     }));
+  });
+
+  it('requires reselection when an existing backup target becomes SSH', async () => {
+    const backup = { database_id: 'changed', database_name: '订单库', database: 'orders', replica_directory: null };
+    vi.mocked(api.listSchedules).mockResolvedValue({ schedules: [
+      { ...paused, kind: 'backup', inspection: null, retention: 3, backup },
+    ], runs: [] });
+    vi.mocked(api.listDatabases).mockResolvedValue([{
+      id: 'changed', name: '订单库', engine: 'postgresql', host: 'db.local', port: 5432, database: 'orders',
+      username: 'backup', tls: true, has_password: true, ssh: { host_id: 'h1', target: 'container' },
+    }]);
+    await openPage();
+    await button('编辑').trigger('click');
+    await flushPromises();
+    const target = wrapper.get<HTMLSelectElement>('select[aria-label="备份目标"]');
+    expect(target.element.value).toBe('changed');
+    expect(target.element.selectedOptions[0].text).toContain('需重新选择');
+    expect(button('保存任务').element.disabled).toBe(true);
+    await target.setValue('');
+    expect(button('保存任务').element.disabled).toBe(false);
   });
 
   it('shows file generation separately from a failed restore verification', async () => {
