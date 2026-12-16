@@ -64,7 +64,7 @@ const incident: IncidentDetailRead = {
 async function openPage(url: string, attachTo?: HTMLElement, stubs: Record<string, boolean> = {}) {
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: [{ path: '/workbench', component: IncidentWorkbenchPage }],
+    routes: [{ path: '/workbench', component: IncidentWorkbenchPage }, { path: '/automation', component: { template: '<div />' } }],
   });
   await router.push(url);
   const wrapper = mount(IncidentWorkbenchPage, { attachTo, global: { plugins: [createPinia(), router, ElementPlus], stubs } });
@@ -593,6 +593,46 @@ describe('工作台长期记忆', () => {
     const [url, init] = request.mock.calls[index];
     expect([url, init?.method, JSON.parse(String(init?.body))]).toEqual([path, method, body]);
   }
+
+  it('links a review reference back to its incident review without opening memory management', async () => {
+    const review = { id: 'rev&1', kind: 'review', topic: '<em>入口超时</em>' } as const;
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages: [
+      { ...reply('answer'), memory_refs: [review, { id: term.id, kind: 'term', topic: term.topic }] },
+    ] });
+    const page = await openPage('/workbench?mode=copilot&sessionId=s1');
+    wrapper = page.wrapper;
+    const refs = wrapper.get('[aria-label="本轮历史参考"]');
+    expect(refs.text()).toContain('非实时证据');
+    expect(refs.findAll('button').map(button => button.text())).toEqual(['业务术语 · 订单金额']);
+    const link = refs.get('a');
+    expect(link.text()).toContain('故障复盘');
+    expect(link.text()).toContain(review.topic);
+    expect(link.find('em').exists()).toBe(false);
+    expect(link.attributes('href')).toBe('/automation?kind=incident&reviewId=rev%261');
+    expect(wrapper.get<HTMLInputElement>(remember).element.checked).toBe(false);
+    expect(wrapper.get('#copilot-recall').text()).toContain('复盘');
+    await link.trigger('click');
+    await flushPromises();
+    expect(page.router.currentRoute.value.path).toBe('/automation');
+    expect(page.router.currentRoute.value.query).toEqual({ kind: 'incident', reviewId: review.id });
+    expect(request).not.toHaveBeenCalled();
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+  });
+
+  it('keeps a review reference when deleting an ordinary memory with the same id', async () => {
+    await visit([{ ...reply('answer'), memory_refs: [
+      { id: note.id, kind: 'note', topic: note.topic }, { id: note.id, kind: 'review', topic: '历史限流' },
+    ] }]);
+    request.mockResolvedValueOnce(Response.json([note])).mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await click('管理记忆 长期备注 支付网关');
+    const dialog = wrapper.get('[role="dialog"]');
+    expect(dialog.text()).toContain('AI 自动化');
+    expect(dialog.text()).not.toContain('历史限流');
+    await click('删除记忆 支付网关');
+    await click('确认删除记忆');
+    expect(wrapper.find('[aria-label="本轮历史参考"] button').exists()).toBe(false);
+    expect(wrapper.get('[aria-label="本轮历史参考"] a').text()).toContain('历史限流');
+  });
 
   it('only requests recall when enabled and retains live references through a lagging sync', async () => {
     await visit();

@@ -118,6 +118,7 @@ function remove(id: string) {
       <p class="muted text-xs leading-relaxed">
         仅录入非敏感信息，不会自动保存回复或工具输出原文。删除来源会话会一并删除其记忆。
         在「回答偏好」中启用参考后，才会向模型提供同一目标的相关记忆。
+        <template v-if="!source && !editing">复盘经验请在「AI 自动化」的故障复盘详情中采纳或撤回。</template>
       </p>
       <p v-if="failure" role="alert" class="text-[var(--danger)]">{{ failure }}</p>
       <form v-if="source || editing" class="space-y-3" autocomplete="off" @submit.prevent="save">

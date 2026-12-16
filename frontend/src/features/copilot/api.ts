@@ -1,7 +1,15 @@
 import { request, requestVoid } from '../../shared/api/http';
-import type { ProposedTicketRead, CopilotSessionRead, CopilotMessageRead, CopilotSessionDetailRead, MemoryInput, MemoryItem } from './types';
+import type { ProposedTicketRead, CopilotSessionRead, CopilotMessageRead, CopilotSessionDetailRead, MemoryInput, MemoryItem, ReviewCaseStatus } from './types';
+
+const reviewCasePath = (reviewId: string) => `/api/v1/copilot/reviews/${encodeURIComponent(reviewId)}/case`;
 
 export const copilotApi = {
+  getReviewCase: (reviewId: string, signal: AbortSignal) =>
+    request<ReviewCaseStatus>(reviewCasePath(reviewId), { signal }),
+  adoptReviewCase: (reviewId: string, input: { topic: string; detail: string; confirmed: true }, signal: AbortSignal) =>
+    request<ReviewCaseStatus>(reviewCasePath(reviewId), { method: 'POST', body: JSON.stringify(input), signal }),
+  withdrawReviewCase: (reviewId: string, entryId: string, signal: AbortSignal) =>
+    requestVoid(`${reviewCasePath(reviewId)}/${encodeURIComponent(entryId)}`, { method: 'DELETE', signal }),
   listCopilotMemories: () => request<MemoryItem[]>('/api/v1/copilot/memories'),
   createCopilotMemory: (sessionId: string, messageId: string, payload: MemoryInput) =>
     request<MemoryItem>(`/api/v1/copilot/sessions/${sessionId}/messages/${messageId}/memories`, {

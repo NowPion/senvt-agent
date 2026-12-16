@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import { RouterLink } from 'vue-router';
 import { formatDuration, localTime, ticketNames, toolLabel } from '../incidents/labels';
 import { memoryLabels, type CopilotMessageRead, type MemorySource, type ProposedTicketRead } from './types';
 import AssistantReply from './AssistantReply.vue';
@@ -116,10 +117,15 @@ function stepStatus(role: string) {
           @click="$emit('remember', { sessionId: message.session_id, messageId: message.id, target: message.memory_target })">纠正 / 记住</button>
         <div v-if="message.memory_refs?.length" role="group" aria-label="本轮历史参考" class="muted flex min-w-0 flex-wrap items-center gap-x-3">
           <span>本轮历史参考（非实时证据）</span>
-          <button v-for="item in message.memory_refs" :key="item.id" type="button" aria-haspopup="dialog"
-            :aria-label="`管理记忆 ${memoryLabels[item.kind]} ${item.topic}`" @click="$emit('reference', item.id)">
-            {{ memoryLabels[item.kind] }} · {{ item.topic }}
-          </button>
+          <template v-for="item in message.memory_refs" :key="`${item.kind}:${item.id}`">
+            <RouterLink v-if="item.kind === 'review'" :to="{ path: '/automation', query: { kind: 'incident', reviewId: item.id } }">
+              故障复盘 · {{ item.topic }}
+            </RouterLink>
+            <button v-else type="button" aria-haspopup="dialog"
+              :aria-label="`管理记忆 ${memoryLabels[item.kind]} ${item.topic}`" @click="$emit('reference', item.id)">
+              {{ memoryLabels[item.kind] }} · {{ item.topic }}
+            </button>
+          </template>
         </div>
       </div>
     </template>
@@ -127,10 +133,10 @@ function stepStatus(role: string) {
 </template>
 
 <style scoped>
-.memory-actions button { min-height:28px; color:var(--accent); text-align:left; overflow-wrap:anywhere }
-.memory-actions button:hover { text-decoration:underline }
+.memory-actions :is(button, a) { min-height:28px; color:var(--accent); text-align:left; overflow-wrap:anywhere; align-content:center }
+.memory-actions :is(button, a):hover { text-decoration:underline }
 .memory-actions button:disabled { color:var(--muted) }
-@media (max-width:767px), (pointer:coarse) { .memory-actions button { min-height:44px } }
+@media (max-width:767px), (pointer:coarse) { .memory-actions :is(button, a) { min-height:44px } }
 .query-scroll { max-width:100%; overflow-x:auto; overscroll-behavior-x:contain; border:1px solid var(--line); border-radius:var(--control-radius) }
 .query-scroll:focus-visible { outline-offset:-3px }
 table { min-width:100%; border-collapse:collapse; text-align:left }

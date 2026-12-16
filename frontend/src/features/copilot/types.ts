@@ -79,13 +79,20 @@ export type MemoryInput = { topic: string; detail: string } & (
   | { kind: Exclude<MemoryKind, 'term'> }
 );
 
+export interface ReviewCaseStatus {
+  eligible: boolean;
+  reason: string;
+  target_label: string;
+  entry: { id: string; topic: string; detail: string; updated_at: string } | null;
+}
+
 export interface CopilotMessageRead {
   id: string;
   session_id: string;
   role: 'user' | 'assistant';
   content: string;
   memory_target?: MemoryTarget | null;
-  memory_refs?: Pick<MemoryItem, 'id' | 'kind' | 'topic'>[];
+  memory_refs?: { id: string; kind: MemoryKind | 'review'; topic: string }[];
   query_results?: CopilotQueryResult[];
   clarification?: { question: string; options: string[] } | null;
   task?: {

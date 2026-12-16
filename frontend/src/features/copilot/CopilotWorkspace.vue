@@ -57,7 +57,7 @@ const memory = shallowRef<{ source?: MemorySource; referenceId?: string }>();
 watch(() => active.value?.id, () => { memory.value = undefined; });
 function invalidateReference(id: string) {
   for (const message of active.value?.messages ?? []) {
-    if (message.memory_refs?.length) message.memory_refs = message.memory_refs.filter(ref => ref.id !== id);
+    if (message.memory_refs?.length) message.memory_refs = message.memory_refs.filter(ref => ref.kind === 'review' || ref.id !== id);
   }
 }
 const historyAction = computed(() => historyOpen.value ? '收起历史对话' : '展开历史对话');
@@ -280,7 +280,7 @@ function submit(event?: KeyboardEvent) {
               </select>
               <label class="flex items-center gap-2">
                 <input v-model="remember" type="checkbox" aria-label="参考历史工具" aria-describedby="copilot-recall" :disabled="busy" />
-                <span id="copilot-recall">启用后，向模型提供同一目标的相关长期记忆和近 30 天成功用过的工具名</span>
+                <span id="copilot-recall">启用后，向模型提供同一目标的相关长期记忆、已采纳的复盘经验和近 30 天成功用过的工具名</span>
               </label>
             </div>
           </details>
