@@ -12,7 +12,7 @@ const emit = defineEmits<{ select: [id: string, replace?: boolean] }>();
 const { apps, hosts, errors, load, loading: loadingTargets } = useTargets(false);
 const {
   sessions, active, draft, hostId, appId, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
-  listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession,
+  listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession, investigate,
   loadList, open, newChat, remove, send, decide,
 } = useConversation(props, (id, replace) => emit('select', id, replace));
 const containerName = computed(() => {
@@ -174,7 +174,10 @@ function submit(event?: KeyboardEvent) {
             </div>
           </div>
         </div>
-        <p v-if="selectedDatabase" id="database-scope" class="muted text-sm" role="status">
+        <p v-if="investigate" id="database-scope" class="muted text-sm" role="status">
+          综合排查会结合所选主机、应用和数据库并行取证。仅检查状态、指标和表结构等摘要，不读取业务行或 Redis 键值，不执行变更。
+        </p>
+        <p v-else-if="selectedDatabase" id="database-scope" class="muted text-sm" role="status">
           本轮仅只读查询 {{ selectedDatabase.name }}（{{ selectedDatabase.database }} · {{ engines[selectedDatabase.engine] }} · {{ connectionLabel(selectedDatabase.ssh, hosts) }}），支持条件筛选、计数和最新记录，最多 10 列 / 20 行。
           明细仅在本页临时显示。清除数据库后恢复主机和应用工具。
         </p>
@@ -207,6 +210,11 @@ function submit(event?: KeyboardEvent) {
         <div v-if="error" role="alert" class="text-[var(--danger)]">
           {{ error }} <el-button v-if="failedId" @click="open(failedId)">重试</el-button>
         </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" class="mode" aria-label="综合排查" :aria-pressed="investigate" :disabled="busy"
+            @click="investigate = !investigate">综合排查</button>
+          <span class="muted text-xs">{{ investigate ? '多专家只读协作 · 切换模式会清除数据库选择' : '按需开启多专家只读排查' }}</span>
+        </div>
         <div class="flex items-center gap-2">
           <el-input v-model="draft" data-testid="copilot-input" placeholder="输入问题或指令" aria-label="消息内容" :disabled="busy || !!failedId" @keydown.enter="submit" />
           <el-button data-testid="btn-copilot-send" type="primary" :loading="sending" :disabled="busy || !!failedId || !draft.trim() || unavailable" @click="submit()">发送</el-button>
@@ -217,6 +225,8 @@ function submit(event?: KeyboardEvent) {
 </template>
 
 <style scoped>
+.mode { border-radius:var(--control-radius); border:1px solid var(--line); padding:5px 10px; font-size:.8125rem; color:var(--muted) }
+.mode[aria-pressed='true'], .mode:hover { background:var(--selection); border-color:var(--accent); color:var(--accent) }
 .history .panel-head { gap:8px; padding-inline:16px }
 .history-toggle { display:flex; align-items:center; gap:6px; min-height:var(--el-component-size); border-radius:var(--control-radius) }
 .history-toggle .app-icon, .history-toggle:hover { color:var(--accent) }

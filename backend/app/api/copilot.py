@@ -1,3 +1,4 @@
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -31,6 +32,7 @@ class SendCopilotMessageRequest(BaseModel):
     database_id: UUID | None = None
     database_name: str | None = None
     clarification_id: UUID | None = None
+    mode: Literal['chat', 'investigate'] = 'chat'
 
 
 class InlineTicketDecisionRequest(BaseModel):
@@ -104,6 +106,7 @@ async def send_copilot_message(
             database_id=body.database_id,
             database_name=body.database_name,
             clarification_id=body.clarification_id,
+            mode=body.mode,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

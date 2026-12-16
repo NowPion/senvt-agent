@@ -18,6 +18,7 @@ export const copilotApi = {
     database_id?: string;
     database_name?: string;
     clarification_id?: string;
+    mode?: 'investigate' | 'project';
   }) =>
     request<CopilotMessageRead>(`/api/v1/copilot/sessions/${sessionId}/messages`, {
       method: 'POST',

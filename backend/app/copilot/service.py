@@ -21,6 +21,8 @@ from app.approvals.service import ApprovalService, StructuredActionPayload
 from app.assets.models import AssetHost, EnvironmentType
 from app.assets.service import AssetService
 from app.config import Settings
+from app.copilot.catalog import Catalog, host_catalog
+from app.copilot.supervisor import Task, investigate
 from app.copilot.clarification import (
     ASK_RULE, ASK_TOOL, Clarification, ask_user, interruption, missing_detail, resume_question, saved_question,
 )
@@ -110,6 +112,7 @@ class CopilotMessageRead(BaseModel):
     content: str
     tool_runs: list[ToolRunItem] = Field(default_factory=list)
     clarification: Clarification | None = None
+    task: Task | None = None
     query_results: list[QueryResult] = Field(default_factory=list)
     proposed_ticket: ProposedTicketRead | None = None
     duration_ms: int = 0
@@ -153,6 +156,7 @@ class CopilotService:
         mcp_registry: OpenSourceMCPRegistry | None = None,
         llm_factory: Any = None,
         max_tool_calls: int = 6,
+        session_factory=None,
     ):
         self.settings = settings
         self.assets = asset_service
@@ -163,6 +167,7 @@ class CopilotService:
         self.mcp_registry = mcp_registry
         self.llm_factory = llm_factory
         self.max_tool_calls = max_tool_calls
+        self.session_factory = session_factory
 
     def build_llm(self) -> Any | None:
         if self.llm_factory is not None:
@@ -241,13 +246,19 @@ class CopilotService:
                     execution_output=audit.output if audit else None,
                     execution_succeeded=audit.succeeded if audit else None,
                 )
+        saved_task = (msg.tool_runs or [{}])[-1].get('task')
+        task = Task.model_validate(saved_task) if saved_task else None
+        runs = [ToolRunItem.model_validate(r) for r in msg.tool_runs or [] if 'tool_name' in r]
+        if task:
+            runs = [ToolRunItem.model_validate(item.model_dump()) for item in task.observations]
         return CopilotMessageRead(
             id=msg.id,
+            task=task,
             session_id=msg.session_id,
             role=msg.role,
             content=msg.content,
             clarification=saved_question(msg),
-            tool_runs=[ToolRunItem.model_validate(r) for r in (msg.tool_runs or []) if 'tool_name' in r] if msg.role == 'assistant' else [],
+            tool_runs=runs if msg.role == 'assistant' else [],
             proposed_ticket=proposed,
             duration_ms=msg.duration_ms,
             created_at=msg.created_at,
@@ -354,11 +365,13 @@ class CopilotService:
         database_id: UUID | None = None,
         database_name: str | None = None,
         clarification_id: UUID | None = None,
+        mode: str = 'chat',
     ) -> CopilotMessageRead:
         chat_session = await required(session, CopilotSession, session_id)
         if database_name is not None and database_id is None:
             raise HTTPException(422, '请同时选择数据库连接和库名')
-        database = (await DatabaseTurn.select(session, database_id, self.assets, database_name)
+        multi = mode == 'investigate' or (not database_id and bool(re.search(r'综合排查|联合诊断|多维排查|全面排查', content)))
+        database = (await DatabaseTurn.select(session, database_id, self.assets, database_name, diagnostics=multi)
                     if database_id is not None else None)
         if host_id is not None:
             chat_session.host_id = host_id
@@ -378,6 +391,8 @@ class CopilotService:
         scope = database.history_context() if database else {
             'target': f'ops:{chat_session.host_id}:{chat_session.app_id}:{chat_session.cluster_id}',
         }
+        if multi:
+            scope['target'] = f"investigate:{chat_session.host_id}:{chat_session.app_id}:{chat_session.cluster_id}:{scope['target']}"
         goal = clean_text
         if clarification_id:
             goal = await resume_question(session, session_id, clarification_id, scope, clean_text)
@@ -387,16 +402,63 @@ class CopilotService:
         await session.commit()
 
         started = time.perf_counter()
+        task = question = None
+        tool_runs = []
+        created_ticket_ids: list[UUID] = []
+        if clarification_id and clean_text in ('取消', '取消本次', '不用了', '算了'):
+            reply_text = '已取消本次追问，未继续执行。'
+        elif multi:
+            async def checkpoint(current: Task):
+                user_msg.tool_runs = [{**context[0], 'task': current.model_dump(mode='json')}]
+                await session.commit()
+
+            catalog = Catalog(self, chat_session, database, goal)
+            result = await investigate(session, self.build_llm(), catalog, checkpoint)
+            user_msg.tool_runs = context
+            if isinstance(result, Clarification):
+                question = result
+                reply_text = question.question
+            else:
+                task, reply_text = result
+        else:
+            reply_text, question, tool_runs = await self._chat(session, chat_session, user_msg, goal, database, created_ticket_ids)
+
+        total_ms = max(1, int((time.perf_counter() - started) * 1000))
+        records = [r.model_dump(mode='json') for r in tool_runs]
+        if task:
+            records.append({'task': task.model_dump(mode='json')})
+        if question:
+            records.append({'clarification': question.model_dump()})
+        assistant_msg = CopilotMessage(
+            id=reply_id,
+            session_id=session_id,
+            role='assistant',
+            content=reply_text,
+            tool_runs=records,
+            proposed_ticket_id=created_ticket_ids[-1] if created_ticket_ids else None,
+            duration_ms=total_ms,
+        )
+        chat_session.updated_at = utcnow()
+        session.add(assistant_msg)
+        await session.commit()
+        await session.refresh(assistant_msg)
+        reply = await self._enrich_message(session, assistant_msg)
+        # Rows are transient. Only the redacted tool summaries belong in chat history.
+        if database:
+            reply.query_results = database.results
+        return reply
+
+    async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids):
         host_env = EnvironmentType.DEV
         host_context_desc = '当前会话未绑定主机。'
         tools: list[BaseTool] = []
         container_tools: set[str] = set()
-        created_ticket_ids: list[UUID] = []
+        session_id = chat_session.id
+        clean_text = user_msg.content
 
-        cancelled = clarification_id and clean_text in ('取消', '取消本次', '不用了', '算了')
         question = missing_detail(goal, bool(database), bool(chat_session.host_id or chat_session.app_id))
         guide = not database and needs_database(goal)
-        if cancelled or question:
+        if question:
             pass
         elif database:
             tools = database.tools(goal)
@@ -405,15 +467,12 @@ class CopilotService:
             if host_obj is not None:
                 host_env = host_obj.env
                 host_context_desc = f'目标主机：{host_obj.name} ({host_obj.ip}:{host_obj.port}, 环境={host_obj.env.value}, 用户={host_obj.username})'
-                tools.extend(self.host_toolset.build_tools(session, host_obj.id))
-                if host_obj.host_key_fingerprint:
-                    diagnostics = self.host_toolset.build_container_tools(session, host_obj.id)
-                    container_tools.update(tool.name for tool in diagnostics)
-                    tools.extend(diagnostics)
+                tools, container_tools = host_catalog(self.host_toolset, session, host_obj)
+                if container_tools:
                     host_context_desc += ('\n容器诊断可查看进程、应用目录、非敏感配置、应用日志和文件系统用量。'
                                           '文件相关工具需要容器内的 Python 3，失败时说明限制，不要尝试任意命令。')
 
-        if not (database or guide or question or cancelled) and self.mcp_registry is not None:
+        if not (database or guide or question) and self.mcp_registry is not None:
             ds_row = await resolve_incident_datasource(
                 session,
                 app_id=chat_session.app_id,
@@ -423,16 +482,14 @@ class CopilotService:
             if ds_row is not None:
                 tools.extend(await self.mcp_registry.get_prometheus_readonly_tools(session, ds_row.id))
 
-        if not database and not guide and (chat_session.host_id is not None or chat_session.app_id is not None):
+        if not (database or guide or question) and (chat_session.host_id or chat_session.app_id):
             tools.append(self._build_propose_action_tool(session, chat_session, host_env, created_ticket_ids))
 
         tool_runs: list[ToolRunItem] = []
         reply_text = ''
-        llm = None if guide or question or cancelled else self.build_llm()
+        llm = None if guide or question else self.build_llm()
 
-        if cancelled:
-            reply_text = '已取消本次追问，未继续执行。'
-        elif question:
+        if question:
             reply_text = question.question
         elif guide:
             reply_text = DATABASE_GUIDE
@@ -619,28 +676,7 @@ class CopilotService:
             else:
                 reply_text = '请先在顶部选择一台已连通的 SSH 主机，再发起巡检或运维对话。'
 
-        total_ms = max(1, int((time.perf_counter() - started) * 1000))
-        records = [r.model_dump(mode='json') for r in tool_runs]
-        if question:
-            records.append({'clarification': question.model_dump()})
-        assistant_msg = CopilotMessage(
-            id=reply_id,
-            session_id=session_id,
-            role='assistant',
-            content=reply_text,
-            tool_runs=records,
-            proposed_ticket_id=created_ticket_ids[-1] if created_ticket_ids else None,
-            duration_ms=total_ms,
-        )
-        chat_session.updated_at = utcnow()
-        session.add(assistant_msg)
-        await session.commit()
-        await session.refresh(assistant_msg)
-        reply = await self._enrich_message(session, assistant_msg)
-        # Rows are transient. Only the redacted tool summaries belong in chat history.
-        if database:
-            reply.query_results = database.results
-        return reply
+        return reply_text, question, tool_runs
 
     async def approve_inline_ticket(
         self,

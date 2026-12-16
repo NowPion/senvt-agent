@@ -101,6 +101,26 @@ describe('copilot read-only database scope', () => {
     vi.mocked(api.listDatabases).mockResolvedValue([database]);
   });
 
+  it('only offers Redis metrics in explicit investigations and resets scope when leaving', async () => {
+    vi.mocked(api.listDatabases).mockResolvedValue([{ ...database, id: 'cache', engine: 'redis', database: '0' }]);
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages: [] });
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('m1'));
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      const toggle = wrapper.get('button[aria-label="综合排查"]');
+      await toggle.trigger('click');
+      await flushPromises();
+      expect(databaseOptions(wrapper).map(o => o.value)).toContain('cache');
+      await databaseSelect(wrapper).setValue('cache');
+      expect(wrapper.text()).toContain('不读取业务行');
+      await ask(wrapper, '检查缓存');
+      expect(send).toHaveBeenCalledWith('s1', { mode: 'investigate', database_id: 'cache', content: '检查缓存', host_id: 'h1', app_id: null });
+      await toggle.trigger('click');
+      expect(databaseSelect(wrapper).props('modelValue')).toBe('');
+      expect(databaseOptions(wrapper).map(o => o.value)).not.toContain('cache');
+    } finally { wrapper.unmount(); }
+  });
+
   it('offers only named SQL databases and never selects one from a link, container or session', async () => {
     vi.mocked(api.listDatabases).mockResolvedValue([
       database, { ...database, id: 'db2', name: '账单', engine: 'mysql', database: 'bills' },

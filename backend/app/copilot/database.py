@@ -152,10 +152,13 @@ class DatabaseTurn:
         self._summaries: dict[tuple[str, str], str] = {}
 
     @classmethod
-    async def select(cls, session: AsyncSession, database_id: UUID, assets: AssetService, database_name: str | None = None):
+    async def select(cls, session: AsyncSession, database_id: UUID, assets: AssetService, database_name: str | None = None,
+                     *, diagnostics: bool = False):
         profile = await session.get(DatabaseConnection, database_id)
         if profile is None:
             raise HTTPException(404, '数据库连接已删除，请刷新并重新选择')
+        if diagnostics and profile.engine == 'redis' and database_name is None:
+            return cls(await DatabaseReader.prepare(session, profile, assets))
         if database_name is not None or profile.available_databases is not None:
             if profile.engine not in ('mysql', 'postgresql') or database_name not in (profile.available_databases or []):
                 raise HTTPException(422, '所选库不在此连接的同步列表中，请同步库名并重新选择')

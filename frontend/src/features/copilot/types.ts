@@ -52,6 +52,12 @@ export interface CopilotMessageRead {
   content: string;
   query_results?: CopilotQueryResult[];
   clarification?: { question: string; options: string[] } | null;
+  task?: {
+    status: 'running' | 'completed' | 'partial';
+    steps: { role: string; objective: string; depends_on: string[] }[];
+    observations: { role: string; succeeded: boolean; tool_name: string; output: string; duration_ms: number }[];
+    evidence_ids: number[];
+  } | null;
   tool_runs: ToolRunItem[];
   proposed_ticket: ProposedTicketRead | null;
   duration_ms: number;

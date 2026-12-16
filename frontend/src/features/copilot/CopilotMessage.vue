@@ -14,6 +14,15 @@ const failed = computed(() => props.message.tool_runs.filter((run) => !run.succe
 
 <template>
   <article data-testid="copilot-message" class="min-w-0 space-y-2 [overflow-wrap:anywhere]">
+    <details v-if="message.task" class="panel p-3 text-sm" :open="message.task.status !== 'completed'">
+      <summary class="cursor-pointer font-medium">排查计划 · {{ { running: '进行中', partial: '部分完成', completed: '已完成' }[message.task.status] }}</summary>
+      <ol class="mt-2 space-y-1">
+        <li v-for="(step, index) in message.task.steps" :key="step.role">
+          {{ index + 1 }}. {{ step.objective }}
+          <span class="muted"> · {{ message.task.observations.some(item => item.role === step.role && item.succeeded) ? '已取证' : '未核实' }}</span>
+        </li>
+      </ol>
+    </details>
     <div v-if="message.role === 'user'" class="user-message">{{ message.content }}</div>
     <template v-else>
       <div class="muted flex flex-wrap items-center gap-2 text-xs">

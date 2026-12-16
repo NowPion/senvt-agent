@@ -50,7 +50,11 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const hostId = ref<string | null>(null);
   const appId = ref<string | null>(null);
   const databaseKey = ref('');
-  const databases = shallowRef<DatabaseOption[]>([]);
+  const investigate = ref(false);
+  const profiles = shallowRef<DatabaseProfile[]>([]);
+  const databases = computed<DatabaseOption[]>(() => profiles.value.flatMap(profile =>
+    investigate.value && profile.engine === 'redis' ? [{ ...profile, key: profile.id }] : databaseOptions(profile)));
+  watch(investigate, () => { databaseKey.value = ''; }, { flush: 'sync' });
   const selectedDatabase = computed(() => databases.value.find(item => item.key === databaseKey.value));
   const databaseState = ref<'loading' | 'ready' | 'failed'>('loading');
   watch([() => hostId.value || null, () => appId.value || null], () => { databaseKey.value = ''; }, { flush: 'sync' });
@@ -77,10 +81,10 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   // Initial loading is independent of the chat. A pre-send check belongs to one selection only.
   async function loadDatabases(version?: number) {
     if (version === undefined) databaseState.value = 'loading';
-    const profiles = await api.listDatabases().catch(() => null);
+    const available = await api.listDatabases().catch(() => null);
     if (disposed || (version !== undefined && version !== selection)) return;
-    databases.value = profiles?.flatMap(databaseOptions) ?? [];
-    databaseState.value = profiles ? 'ready' : 'failed';
+    profiles.value = available ?? [];
+    databaseState.value = available ? 'ready' : 'failed';
   }
 
   async function loadList() {
@@ -127,6 +131,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     active.value = null;
     loading.value = sending.value = false;
     deciding.value = failedId.value = error.value = draft.value = '';
+    investigate.value = false;
     hostId.value = appId.value = null;
     databaseKey.value = '';
   }
@@ -218,6 +223,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       const latest = active.value.messages.at(-1);
       const answer = await api.sendCopilotMessage(id, {
         content: text, ...target, ...(selected && { database_id: selected.id }),
+        ...(investigate.value && { mode: 'investigate' as const }),
         ...(latest?.clarification && { clarification_id: latest.id }),
         ...(selected?.available_databases && { database_name: selected.database }),
       });
@@ -274,7 +280,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   }
 
   return {
-    sessions, active, draft, hostId, appId, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
+    sessions, active, draft, hostId, appId, investigate, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
     listError, error, listing, loading, failedId, deleting, sending, deciding,
     busy, requiresNewSession, loadList, open, newChat, remove, send, decide,
   };

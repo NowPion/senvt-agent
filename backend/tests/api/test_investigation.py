@@ -1,0 +1,166 @@
+import asyncio
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from langchain_core.messages import AIMessage
+from langchain_core.tools import StructuredTool
+
+from app.main import create_app
+from app.operations.databases.access import DatabaseReader
+from app.operations.databases.models import Snapshot
+
+
+class Investigator:
+    def __init__(self):
+        self.seen = []
+        self.plans = []
+        self.reviews = []
+        self.roles = []
+
+    def with_structured_output(self, schema, **options):
+        async def invoke(messages):
+            self.seen.extend(messages)
+            if schema.__name__ == 'Plan':
+                return self.plans.pop(0)
+            if schema.__name__ == 'Review':
+                return self.reviews.pop(0)
+            return dict(agent_role='made-up', tool_name='made-up', summary='已读取', findings=['invented'])
+        return SimpleNamespace(ainvoke=invoke)
+
+    def bind_tools(self, tools):
+        names = {t.name for t in tools}
+        self.roles.append(names)
+
+        async def invoke(messages):
+            self.seen.extend(messages)
+            if any(m.type == 'tool' for m in messages):
+                return AIMessage(content='已完成')
+            name = next((name for name in ['host_disk_inode', 'docker_logs_stats', 'docker_ps_inspect', 'database_status'] if name in names), 'missing')
+            args = {'container_name': 'api'} if name == 'docker_logs_stats' else {}
+            return AIMessage(content='', tool_calls=[dict(name=name, args=args, id=str(uuid4()))])
+        return SimpleNamespace(ainvoke=invoke)
+
+    async def ainvoke(self, messages):
+        return AIMessage(content='普通对话')
+
+
+@pytest.fixture
+async def workspace(session_factory, master_key, sample_prod_host):
+    app = create_app(session_factory=session_factory, master_key=master_key, signing_key='test', webhook_token='test')
+    model = Investigator()
+    service = app.state.container.copilot_service
+    service.llm_factory = lambda: model
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
+        url = '/api/v1/copilot/sessions'
+        session = (await client.post(url, json={'host_id': str(sample_prod_host.id)})).json()
+        yield client, url + '/' + session['id'], service, model
+
+
+def step(role, *requires):
+    return {'role': role, 'objective': '检查' + role, 'depends_on': list(requires)}
+
+
+async def test_dispatch_in_parallel_review_then_collect_missing_evidence(workspace):
+    client, path, service, model = workspace
+    model.plans = [{'steps': [step('host'), step('docker'), step('logs', 'docker')]}]
+    model.reviews = [dict(summary='需要补查', evidence_ids=[1, 2], retry=['logs']),
+                     dict(summary='容器日志已补查', evidence_ids=[1, 2, 4], retry=[])]
+    started = set()
+    gate = asyncio.Event()
+    logs = []
+
+    def tools(session, host):
+        async def disk():
+            started.add('host')
+            if 'docker' in started:
+                gate.set()
+            await asyncio.wait_for(gate.wait(), 2)
+            return 'disk=40%'
+
+        async def docker():
+            started.add('docker')
+            if 'host' in started:
+                gate.set()
+            await asyncio.wait_for(gate.wait(), 2)
+            return 'api running'
+
+        async def log(container_name: str):
+            logs.append((started.copy(), container_name))
+            if len(logs) == 1:
+                raise RuntimeError('private exception')
+            return 'HTTP 503'
+
+        return [StructuredTool.from_function(name=n, description=n, coroutine=f) for n, f in (
+            ('host_disk_inode', disk), ('docker_ps_inspect', docker), ('docker_logs_stats', log))]
+
+    service.host_toolset.build_tools = tools
+    result = await client.post(path + '/messages', json={'content': '综合排查主机磁盘、容器和日志'})
+    assert result.status_code == 200
+    data = result.json()
+    assert logs == [({'host', 'docker'}, 'api')] * 2
+    assert [r['succeeded'] for r in data['tool_runs']] == [True, True, False, True]
+    assert data['task']['status'] == 'completed' and not data['proposed_ticket']
+    assert '容器日志已补查' in data['content'] and 'HTTP 503' in result.text
+    assert 'private exception' not in result.text and 'invented' not in result.text
+    assert all('propose_remediation_action' not in names and 'ssh_readonly_exec' not in names for names in model.roles)
+    assert (await client.get(path)).json()['messages'][-1]['task'] == data['task']
+
+
+async def test_redis_metrics_only_explicit_mode_and_review_cannot_cite_missing_evidence(workspace, monkeypatch):
+    client, path, service, model = workspace
+    profile = (await client.post('/api/v1/databases', json={'engine': 'redis', 'name': 'cache', 'host': 'db.test',
+        'port': 6379, 'username': 'reader', 'database': '0'})).json()
+    model.plans = [dict(steps=[step('database')])]
+    model.reviews = [dict(summary='虚构结论', evidence_ids=[200], retry=[])]
+
+    async def inspect(reader, *, full):
+        return Snapshot(metrics={'used_memory': 1234}, warnings=['sensitive details'])
+
+    monkeypatch.setattr(DatabaseReader, 'inspect', inspect)
+    payload = dict(content='检查 Redis 状态', database_id=profile['id'])
+    assert (await client.post(path + '/messages', json=payload)).status_code == 422
+    result = await client.post(path + '/messages', json={**payload, 'mode': 'investigate'})
+    assert result.status_code == 200
+    assert model.roles == [{'database_status'}] and '1234' in result.text
+    assert 'sensitive details' not in str(model.seen) + result.text
+    assert '虚构结论' not in result.text and result.json()['task']['status'] == 'partial'
+
+
+async def test_planner_cannot_request_unbound_assets_or_circular_work(workspace):
+    client, path, _, model = workspace
+    model.plans = [dict(steps=[step('database')]), dict(steps=[step('docker', 'host'), step('host', 'docker')])]
+    for _ in range(2):
+        reply = await client.post(path + '/messages', json=dict(content='执行综合排查'))
+        assert reply.status_code == 200
+        assert reply.json()['clarification'] and not reply.json()['tool_runs'] and not model.roles
+
+
+async def test_container_listing_alone_cannot_satisfy_log_check(workspace):
+    client, path, service, model = workspace
+    model.plans = [dict(steps=[step('logs')])]
+    model.reviews = [dict(summary='日志正常', evidence_ids=[1], retry=[])] * 2
+    async def containers():
+        return 'api running'
+    service.host_toolset.build_tools = lambda *_: [StructuredTool.from_function(
+        name='docker_ps_inspect', description='containers', coroutine=containers)]
+    reply = (await client.post(path + '/messages', json=dict(content='综合排查应用日志'))).json()
+    assert reply['task']['status'] == 'partial' and '日志正常' not in reply['content']
+
+
+async def test_mixed_question_and_ticket_is_an_interruption_only(workspace):
+    client, path, service, _ = workspace
+    class Mixed:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            return AIMessage(content='', tool_calls=[
+                dict(id='ticket', name='propose_remediation_action', args=dict(action_type='docker_restart_container',
+                     display_command='restart', container_name='app')),
+                dict(id='ask', name='ask_user', args={'question': '要操作哪个容器？'}),
+            ])
+    service.llm_factory = Mixed
+    reply = (await client.post(path + '/messages', json=dict(content='应用处理一下'))).json()
+    assert reply['clarification'] and not reply['tool_runs'] and not reply['proposed_ticket']

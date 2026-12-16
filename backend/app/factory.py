@@ -108,6 +108,7 @@ def create_app(
     host_toolset = HostReadonlyToolset(asset_service=asset_service)
     host_ops_service = HostOpsService(asset_service=asset_service, deployment_service=deployment_service)
     copilot_service = CopilotService(
+        session_factory=session_factory,
         settings=cfg,
         asset_service=asset_service,
         deployment_service=deployment_service,
