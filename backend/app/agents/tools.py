@@ -114,16 +114,12 @@ async def execute_bounded_tool_loop(
     calls_used = 0
     used_tools: list[str] = []
     collected_outputs: list[str] = []
-    last_ai_text = ''
 
     if tool_map:
         bound = llm.bind_tools(list(tool_map.values()))
         while calls_used < max_tool_calls:
             ai_msg = await bound.ainvoke(messages)
             messages.append(ai_msg)
-            ai_content = getattr(ai_msg, 'content', '')
-            if isinstance(ai_content, str) and ai_content.strip():
-                last_ai_text = ai_content.strip()
             raw_calls = getattr(ai_msg, 'tool_calls', None) or []
             if not raw_calls:
                 break
@@ -141,17 +137,24 @@ async def execute_bounded_tool_loop(
                 if tool_name not in used_tools:
                     used_tools.append(tool_name)
                 tool_obj = tool_map.get(tool_name)
+                ok = False
                 if tool_obj is None:
                     out = sanitize_and_wrap_tool_output(f'Unknown tool: {tool_name}')
                 else:
                     try:
                         out = _ensure_wrapped_tool_output(str(await tool_obj.ainvoke(call.get('args') or {})))
+                        ok = True
                     except Exception as exc:
                         out = sanitize_and_wrap_tool_output(f'Tool error: {exc}')
                 unwrapped = _unwrap_tool_output(out)
-                if unwrapped:
+                if ok and unwrapped:
                     collected_outputs.append(f'[{tool_name}] {unwrapped[:400]}')
-                messages.append(ToolMessage(tool_call_id=call['id'], content=out))
+                messages.append(ToolMessage(tool_call_id=call['id'], content=out, status='success' if ok else 'error'))
+
+    if not collected_outputs:
+        return SpecialistEvidence(agent_role=role_label, tool_name=', '.join(used_tools) or 'readonly_inspect',
+                                  summary='未获取有效的只读检查结果，请核对目标、权限和工具状态。',
+                                  duration_ms=max(1, int((time.perf_counter() - started) * 1000)))
 
     messages.append(
         HumanMessage(
@@ -160,13 +163,8 @@ async def execute_bounded_tool_loop(
     )
 
     def _fallback_evidence(raw_text: str) -> SpecialistEvidence:
-        summary_text = (raw_text or last_ai_text or '').strip()
-        if not summary_text:
-            if collected_outputs:
-                summary_text = f'{role_label} 已完成只读巡检，共调用 {len(used_tools)} 个工具采集实时数据。'
-            else:
-                summary_text = f'{role_label} 本次未获取到可用只读工具输出。'
-        findings = collected_outputs[:5] if collected_outputs else [summary_text]
+        summary_text = f'{role_label} 采集到 {len(collected_outputs)} 项只读结果，模型未能完成总结。'
+        findings = collected_outputs[:5]
         return SpecialistEvidence(
             agent_role=role_label,
             tool_name=', '.join(used_tools) if used_tools else 'readonly_inspect',
@@ -182,12 +180,12 @@ async def execute_bounded_tool_loop(
         fallback_factory=_fallback_evidence,
     )
     elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
-    if not evidence.duration_ms:
-        evidence.duration_ms = elapsed_ms
-    if used_tools and (not evidence.tool_name or evidence.tool_name in {'SpecialistEvidence', 'readonly_inspect'}):
-        evidence.tool_name = ', '.join(used_tools)
-    if not evidence.findings and collected_outputs:
-        evidence.findings = collected_outputs[:5]
+    # The dispatcher and the measured outputs own provenance, not the summarizer.
+    evidence.agent_role = role_label
+    evidence.tool_name = ', '.join(used_tools)
+    evidence.findings = collected_outputs[:5]
+    evidence.output_preview = '\n'.join(evidence.findings)[:1200]
+    evidence.duration_ms = elapsed_ms
     return evidence
 
 

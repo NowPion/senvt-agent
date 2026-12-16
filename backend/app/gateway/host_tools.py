@@ -61,7 +61,9 @@ class HostReadonlyToolset:
         creds = await self.assets.get_decrypted_host_credentials(session, host_id)
         async with ssh_connection(host, creds) as conn:
             result = await conn.run(command, timeout=15)
-            return (result.stdout or '') + ('\n' + result.stderr if result.stderr else '')
+            if result.exit_status != 0:
+                raise RuntimeError(f'远程检查未完成，退出状态 {result.exit_status}')
+            return result.stdout or ''
 
     async def _run_on_host(self, session: AsyncSession, host_id: UUID, command: str) -> str:
         return sanitize_and_wrap_tool_output(await self._exec_raw(session, host_id, command))

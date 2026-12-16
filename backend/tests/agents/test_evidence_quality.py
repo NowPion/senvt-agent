@@ -1,0 +1,98 @@
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.tools import StructuredTool
+
+from app.agents.model import ModelBackend
+from app.agents.tools import ROLE_LABELS, execute_bounded_tool_loop
+from app.assets.models import EnvironmentType
+from app.assets.schemas import HostCreate
+from app.copilot.service import CopilotService
+from app.gateway.host_tools import HostReadonlyToolset
+
+
+@pytest.mark.parametrize('bad', [False, True])
+async def test_triage_requires_distinct_successful_roles_even_after_two_returns(bad):
+    class Triage:
+        def with_structured_output(self, schema, **options):
+            return self
+
+        async def ainvoke(self, messages):
+            return dict(need_more_evidence=True, dispatch_specialists=['k8s', 'k8s'])
+
+    model = ModelBackend(Triage(), None, None, None, 1)
+    host = dict(agent_role=ROLE_LABELS['host'], summary='已读取', findings=['load=1'])
+    second = dict(agent_role=ROLE_LABELS['k8s'], summary='读取失败', findings=[]) if bad else host
+    state = dict(round_count=1, host_id='h', cluster_id='c', evidences=[host, second])
+    decision = await model.triage(state)
+    assert decision.need_more_evidence and decision.dispatch_specialists == ['k8s']
+    state['evidences'].append(dict(host, agent_role=ROLE_LABELS['k8s']))
+    assert not (await model.triage(state)).need_more_evidence
+
+
+@pytest.mark.parametrize('mode', ['empty', 'failure', 'invented'])
+async def test_failed_or_empty_probe_cannot_create_findings(mode):
+    async def probe():
+        if mode == 'empty':
+            return ''
+        raise RuntimeError('unavailable')
+
+    class Model:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            return AIMessage(content='', tool_calls=[dict(name='probe', args={}, id='p')])
+
+        def with_structured_output(self, schema, **options):
+            async def answer(messages):
+                if mode == 'invented':
+                    return schema(agent_role='host', tool_name='probe', summary='正常', findings=['ok'])
+            return SimpleNamespace(ainvoke=answer)
+
+    evidence = await execute_bounded_tool_loop(llm=Model(), tools=[StructuredTool.from_function(
+        name='probe', description='test', coroutine=probe)], system_prompt='', user_payload={}, max_tool_calls=1)
+    assert not evidence.findings and '正常' not in evidence.summary
+    decision = await ModelBackend(Model(), None, None, None, 1).planner({'evidences': [evidence.model_dump()]})
+    assert not decision.requires_mutation and decision.rca.confidence == 0
+
+
+async def test_remote_nonzero_exit_is_not_a_successful_tool(monkeypatch, db_session, asset_service, sample_prod_host):
+    @asynccontextmanager
+    async def failed_command(*args):
+        async def run(*args, **kwargs):
+            return SimpleNamespace(exit_status=2, stdout='incomplete', stderr='private error')
+        yield SimpleNamespace(run=run)
+
+    monkeypatch.setattr('app.gateway.host_tools.ssh_connection', failed_command)
+    tools = HostReadonlyToolset(asset_service).build_tools(db_session, sample_prod_host.id)
+    with pytest.raises(RuntimeError, match='2') as error:
+        await next(t for t in tools if t.name == 'docker_ps_inspect').ainvoke({})
+    assert 'private error' not in str(error.value)
+
+
+async def test_changing_host_excludes_other_targets_from_model_history(db_session, asset_service, sample_prod_host):
+    seen = []
+
+    class Model:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            seen.append([m.content for m in messages if m.type != 'system'])
+            return AIMessage(content='已完成')
+
+    service = CopilotService(settings=None, asset_service=asset_service, deployment_service=None,
+                             approval_service=None, executor=None, host_toolset=HostReadonlyToolset(asset_service),
+                             llm_factory=Model)
+    other = await asset_service.create_host(db_session, HostCreate(name='node2', ip='10.1.1.16', username='ops',
+        auth_type='password', secret_material=uuid4().hex, env=EnvironmentType.PROD))
+    chat = await service.create_session(db_session, host_id=sample_prod_host.id)
+    await service.send_message(db_session, chat.id, '原主机信息')
+    await service.send_message(db_session, chat.id, '现在检查', host_id=other.id)
+    assert seen[-1] == ['现在检查']
+    await service.send_message(db_session, chat.id, '再看看')
+    assert seen[-1] == ['现在检查', '已完成', '再看看']

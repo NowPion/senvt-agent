@@ -369,7 +369,9 @@ class CopilotService:
 
         # The question's private JSON links both messages even for a reply with no tools.
         reply_id = uuid4()
-        scope = database.history_context() if database else {}
+        scope = database.history_context() if database else {
+            'target': f'ops:{chat_session.host_id}:{chat_session.app_id}:{chat_session.cluster_id}',
+        }
         context = [{**scope, 'reply_id': str(reply_id)}]
         user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=context)
         session.add(user_msg)

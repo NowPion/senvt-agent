@@ -45,8 +45,9 @@ class ModelBackend:
         round_count = int(state.get('round_count', 0))
         evidences = state.get('evidences', [])
 
-        # Fast convergence: once all configured specialists have already returned evidence, skip extra Triage LLM round
-        if round_count >= 1 and available and len(evidences) >= len(available):
+        # Only distinct experts with actual observations count towards coverage.
+        covered = {e.get('agent_role') for e in evidences if e.get('findings') and e.get('summary')}
+        if round_count >= 1 and available and all(ROLE_LABELS[role] in covered for role in available):
             return TriageDecision(
                 need_more_evidence=False,
                 dispatch_specialists=[],
@@ -86,7 +87,7 @@ class ModelBackend:
         )
 
 
-        scoped = [role for role in decision.dispatch_specialists if role in available]
+        scoped = list(dict.fromkeys(role for role in decision.dispatch_specialists if role in available))
         if round_count == 0 and not evidences and available:
             decision.need_more_evidence = True
             decision.dispatch_specialists = scoped or available
