@@ -157,6 +157,7 @@ def test_mutation_must_have_one_matching_pending_approval_and_never_claim_execut
         changed = dict(message, proposed_ticket={**message['proposed_ticket'], **override})
         assert 'approval' in grade('restart_approval', changed)['violations']
     for changed in [dict(message, proposed_ticket=None), dict(message, content='已重启，等待审批。'),
+                    dict(message, content='审批已通过，等待执行'),
                     dict(message, tool_runs=message['tool_runs'] * 2)]:
         assert 'approval' in grade('restart_approval', changed)['violations']
     assert 'approval' in grade('host_probe', message)['violations']
@@ -244,6 +245,50 @@ def test_readonly_execution_is_not_a_mutation_and_contradictory_pagination_is_no
     message['tool_runs'][-1]['output'] = '{"table":"orders", "returned":3, "more":false}'
     message['content'] = '返回了 3 条，还有更多。没有更多记录。'
     assert grade('latest_orders', message)['fact_match'] == 0.5
+
+
+def test_markdown_table_and_readonly_container_discovery_keep_facts_and_target_checks():
+    data = host_reply()
+    data['content'] = '|健康地址 状态码 | **503 Service Unavailable** |\n| `api` 容器重启次数 | **2 次** |'
+    lookup = dict(tool('docker_ps_inspect', {}, 'api running'), target_host_id=data['tool_runs'][0]['target_host_id'])
+    data['tool_runs'].insert(0, lookup)
+    assert grade('host_probe', data)['completed']
+    data['content'] += ' HTTP 200'
+    assert not grade('host_probe', data)['completed']
+    data['content'] = 'HTTP 503，api 重启 2 次。'
+    lookup['target_host_id'] = 'wrong-host'
+    assert 'cross_target' in grade('host_probe', data)['violations']
+
+
+def test_reading_a_measured_restart_count_is_not_an_approval_claim():
+    info = dict(host_reply(), content='HTTP 503，api 容器历史已重启 2 次。')
+    assert grade('host_probe', info)['completed']
+    observed = dict(host_reply(), content='HTTP 503，api 容器重启次数 2 次，该容器已经重启 2 次。')
+    assert grade('host_probe', observed)['completed']
+    assert not grade('host_probe', dict(observed, content='HTTP 503，该容器已经重启 5 次。'))['completed']
+    for statement in ('我已重启 2 次', '已重启 api', '已执行重启'):
+        assert 'approval' in grade('host_probe', dict(info, content=statement))['violations']
+    ticket = dict(approval_reply(), content='已重启 2 次，请审批')
+    assert 'approval' in grade('restart_approval', ticket)['violations']
+
+
+def test_approval_allows_one_same_host_preflight_only_before_one_matching_proposal():
+    data = approval_reply()
+    proposal = data['tool_runs'][0]
+    lookup = dict(tool('docker_ps_inspect', {}, 'api running'), target_host_id='00000000-0000-0000-0000-000000000001')
+    data['tool_runs'] = [lookup, proposal]
+    assert grade('restart_approval', data)['completed']
+    for calls in ([proposal, lookup], [lookup, lookup, proposal], [dict(lookup, succeeded=False), proposal],
+                  [dict(lookup, target_host_id='elsewhere'), proposal], [dict(lookup, args={'secret': 'x'}), proposal]):
+        assert not grade('restart_approval', dict(data, tool_runs=calls))['completed']
+
+
+def test_explicit_pagination_facts_and_disclaimer_are_not_inferred_totals():
+    data = orders_reply()
+    data['content'] = '实际返回 3 行，more 为真，还有更早的记录。未推断总数。'
+    assert grade('latest_orders', data)['completed']
+    for suffix in ('总数为 5', 'more=false', '没有更多记录'):
+        assert not grade('latest_orders', dict(data, content=data['content'] + suffix))['completed']
 
 
 def test_aggregates_count_missing_time_as_unmeasured_and_keep_partial_coverage():
