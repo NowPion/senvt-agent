@@ -49,6 +49,7 @@ class Catalog:
         self.chat = chat
         self.database = database
         self.goal = goal
+        self.knowledge: list[dict] = []
         self.datasource_id = None
 
     async def available(self, session) -> dict[str, str]:

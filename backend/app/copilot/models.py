@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import ForeignKey, JSON, Text
+from sqlalchemy import ForeignKey, JSON, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Record, utcnow
@@ -24,3 +24,20 @@ class CopilotMessage(Record):
     tool_runs: Mapped[list] = mapped_column(JSON, default=list)
     proposed_ticket_id: Mapped[UUID | None] = mapped_column(default=None)
     duration_ms: Mapped[int] = mapped_column(default=0)
+
+
+class CopilotMemory(Record):
+    __tablename__ = 'copilot_memories'
+    __table_args__ = (UniqueConstraint('scope', 'slot'),)
+    source_id: Mapped[UUID] = mapped_column(ForeignKey('copilot_messages.id', ondelete='CASCADE'), index=True)
+    session_id: Mapped[UUID]
+    scope: Mapped[str]
+    target_label: Mapped[str]
+    slot: Mapped[str]
+    kind: Mapped[str]
+    topic: Mapped[str]
+    detail: Mapped[str]
+    schema_name: Mapped[str | None]
+    table: Mapped[str | None]
+    column: Mapped[str | None]
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow)

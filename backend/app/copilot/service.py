@@ -1,4 +1,5 @@
 from datetime import datetime
+import json
 import re
 import time
 from typing import Any
@@ -15,12 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.backends import recovery_verifier
 from app.agents.tools import _unwrap_tool_output, resolve_incident_datasource, run_tools
-from app.agents.prompts import UNTRUSTED_DATA_RULE
+from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
 from app.approvals.models import ApprovalTicket, AuditLog, TicketStatus
 from app.approvals.service import ApprovalService, StructuredActionPayload
 from app.assets.models import AssetHost, EnvironmentType
 from app.assets.service import AssetService
 from app.config import Settings
+from app.copilot import knowledge
 from app.copilot.project import analyze_project
 from app.copilot.control import Stopped, check_stop
 from app.copilot.memory import recall, resume
@@ -37,7 +39,7 @@ from app.deployments.service import DeploymentService
 from app.gateway.executor import ControlledExecutor
 from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
-from app.gateway.policy import RemediationActionType
+from app.gateway.policy import RemediationActionType, sanitize_and_wrap_tool_output
 from app.security.vault import scrub_sensitive_text
 
 COPILOT_SYSTEM_PROMPT = f"""你是 senvt-agent 极速智能运维助手（Ops Copilot）。
@@ -132,6 +134,8 @@ class CopilotMessageRead(BaseModel):
     tool_runs: list[ToolRunItem] = Field(default_factory=list)
     clarification: Clarification | None = None
     task: Task | None = None
+    memory_target: knowledge.MemoryTarget | None = None
+    memory_refs: list[knowledge.MemoryRef] = Field(default_factory=list)
     query_results: list[QueryResult] = Field(default_factory=list)
     proposed_ticket: ProposedTicketRead | None = None
     duration_ms: int = 0
@@ -295,7 +299,16 @@ class CopilotService:
                 .order_by(CopilotMessage.created_at)
             )
         )
-        enriched = [await self._enrich_message(session, m) for m in msgs]
+        originals = {meta['reply_id']: meta for m in msgs if m.role == 'user'
+                     for meta in (m.tool_runs or [])[:1] if meta.get('reply_id')}
+        known = await knowledge.referenced(session, originals)
+        enriched = []
+        for message in msgs:
+            item = await self._enrich_message(session, message)
+            if meta := originals.get(str(message.id)):
+                item.memory_target = knowledge.target(meta, item.task)
+                item.memory_refs = [known[key] for key in meta.get('memory_versions', {}).items() if key in known]
+            enriched.append(item)
         return CopilotSessionDetailRead(
             **CopilotSessionRead.model_validate(row).model_dump(),
             messages=enriched,
@@ -438,6 +451,10 @@ class CopilotService:
             goal, previous = await resume(session, session_id, resume_id, scope)
         preferences = await recall(session, scope, session_id, remember=remember, style=style, goal=goal)
         context = [{**scope, 'reply_id': str(reply_id)}]
+        if not local_scan:
+            context[0]['memory_label'] = await knowledge.describe_target(session, chat_session, database, multi)
+            if database:
+                context[0].update(database_name=database_name, relational=database.profile.engine != 'redis')
         if goal != clean_text:
             context[0]['goal'] = goal
         user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=context)
@@ -448,6 +465,7 @@ class CopilotService:
         task = question = None
         tool_runs = []
         created_ticket_ids: list[UUID] = []
+        recalled = []
         if clarification_id and clean_text in ('取消', '取消本次', '不用了', '算了'):
             reply_text = '已取消本次追问，未继续执行。'
         elif local_scan:
@@ -460,8 +478,12 @@ class CopilotService:
                 await session.commit()
 
             catalog = Catalog(self, chat_session, database, goal)
+            llm = self.build_llm()
+            if remember and llm is not None:
+                recalled = await knowledge.retrieve(session, context[0], goal, database)
+                catalog.knowledge = knowledge.context(recalled)
             try:
-                result = await investigate(session, self.build_llm(), catalog, checkpoint, previous, preferences)
+                result = await investigate(session, llm, catalog, checkpoint, previous, preferences)
                 if isinstance(result, Clarification):
                     question = result
                     reply_text = question.question
@@ -473,9 +495,11 @@ class CopilotService:
                 reply_text = ('排查已暂停，已保存进度。' if task.status == 'paused' else '排查已取消，不再派发新步骤。')
             user_msg.tool_runs = context
         else:
-            reply_text, question, tool_runs = await self._chat(
-                session, chat_session, user_msg, goal, database, created_ticket_ids, preferences)
+            reply_text, question, tool_runs, recalled = await self._chat(
+                session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember)
 
+        if recalled:
+            user_msg.tool_runs = [{**context[0], 'memory_versions': knowledge.versions(recalled)}]
         total_ms = max(1, int((time.perf_counter() - started) * 1000))
         records = [r.model_dump(mode='json') for r in tool_runs]
         if task:
@@ -496,12 +520,15 @@ class CopilotService:
         await session.commit()
         await session.refresh(assistant_msg)
         reply = await self._enrich_message(session, assistant_msg)
+        reply.memory_target = knowledge.target(context[0], reply.task)
+        reply.memory_refs = [knowledge.MemoryRef.model_validate(row) for row in recalled]
         # Rows are transient. Only the redacted tool summaries belong in chat history.
         if database:
             reply.query_results = database.results
         return reply
 
-    async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids, preferences):
+    async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember):
+        recalled = []
         host_env = EnvironmentType.DEV
         host_context_desc = '当前会话未绑定主机。'
         tools: list[BaseTool] = []
@@ -561,7 +588,19 @@ class CopilotService:
                 .limit(11)
             )
             scoped_history = _history_for_target([user_msg, *history])
+            ambiguous = (database and len(scoped_history) > 1
+                         and ambiguous_user_followup(clean_text, scoped_history[1].tool_runs or []))
+            if remember and not ambiguous:
+                recalled = await knowledge.retrieve(session, user_msg.tool_runs[0], goal, database)
+            corrected = {str(row.source_id) for row in recalled if row.kind == 'correction'}
+            if recalled:
+                messages[0] = SystemMessage(content=f'{messages[0].content}\n{MEMORY_RULE}')
             for h in reversed(scoped_history):
+                if corrected and (str(h.id) in corrected or (h.tool_runs or [{}])[0].get('reply_id') in corrected):
+                    continue
+                if h is user_msg and recalled:
+                    hints = json.dumps(knowledge.context(recalled), ensure_ascii=False)
+                    messages.append(HumanMessage(content='历史参考：' + sanitize_and_wrap_tool_output(hints)))
                 if h.role == 'user':
                     messages.append(HumanMessage(content=goal if h is user_msg else h.content))
                 else:
@@ -606,7 +645,7 @@ class CopilotService:
                 if database and database.answer and all(run.succeeded for run in tool_runs):
                     return database.answer
 
-            if database and len(scoped_history) > 1 and ambiguous_user_followup(clean_text, scoped_history[1].tool_runs or []):
+            if ambiguous:
                 question = ask_user('你想查看用户资料，还是这些用户的订单记录？', ['用户资料', '订单记录'])
                 last_text = question.question
             else:
@@ -677,7 +716,7 @@ class CopilotService:
         if not (database or question or created_ticket_ids):
             if values := _observed_values(goal, tool_runs):
                 reply_text = f'本轮实测\n\n{values}\n\n{reply_text}'
-        return reply_text, question, tool_runs
+        return reply_text, question, tool_runs, recalled
 
     async def approve_inline_ticket(
         self,

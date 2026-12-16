@@ -101,6 +101,135 @@ async def test_selected_database_queries_real_rows_but_keeps_values_out_of_model
     assert 'receipt-217' not in str(model.requests)
 
 
+async def _check_term_recall(chat, profile, term, expected_id=None, **options):
+    client, model, *_ = chat
+    # Each probe gets a fresh history, including when just the remember flag changes.
+    session = await client.post(BASE, json={})
+    assert session.status_code == 201
+    start = len(model.requests)
+    response = await client.post(f"{BASE}/{session.json()['id']}/messages", json={
+        'database_id': profile, 'content': f"请解释{term['topic']}的含义", **options,
+    })
+    assert response.status_code == 200 and model.requests[start:]
+    prompt = '\n'.join(str(m.content) for call in model.requests[start:] for m in call)
+    refs = response.json()['memory_refs']
+    if expected_id is None:
+        assert refs == [] and term['detail'] not in prompt
+    else:
+        assert refs == [{'id': expected_id, 'kind': 'term', 'topic': term['topic']}]
+        assert term['detail'] in prompt
+    return prompt
+
+
+async def test_database_term_requires_opt_in_and_matching_topic_without_row_values(chat, orders, db_session):
+    client, model, path, _ = chat
+    profile, table = orders
+    await db_session.execute(text('ALTER TABLE orders ADD COLUMN paid_amount numeric DEFAULT 8734.29'))
+    await db_session.commit()
+    model.calls = [('database_query_rows', {**table, 'columns': ['paid_amount', 'notes'], 'order': 'id', 'limit': 3})]
+    reply = await client.post(path + '/messages', json={'database_id': profile, 'content': '核对最近三笔实付与备注'})
+    assert reply.status_code == 200 and ['8734.29', 'receipt-217'] in reply.json()['query_results'][0]['rows']
+    target = reply.json()['memory_target']
+    assert isinstance(target['label'], str) and target['label']
+    assert target['database'] is True and isinstance(target['can_save_case'], bool)
+    term = dict(table, kind='term', topic='订单金额', detail='订单实际支付金额', column='paid_amount')
+    saved = await client.post(f"{path}/messages/{reply.json()['id']}/memories", json=term)
+    assert saved.status_code == 201
+
+    default = await _check_term_recall(chat, profile, term)
+    await _check_term_recall(chat, profile, term, remember=True, content='怎样统计退款笔数？')
+    recalled = await _check_term_recall(chat, profile, term, saved.json()['id'], remember=True)
+    # The database prompt already marks the target as untrusted. Look for an additional data boundary.
+    assert any(recalled.lower().count(mark) > default.lower().count(mark)
+               for mark in ('untrusted', '不可信', '不是指令', '仅作为数据'))
+    assert '核对最近三笔实付与备注' not in recalled
+    assert all(value not in str(model.requests) for value in ('8734.29', 'receipt-217', 'not-visible'))
+
+
+async def test_database_term_validates_create_and_update_and_skips_renamed_table(chat, orders, db_session):
+    client, _, path, _ = chat
+    profile, table = orders
+    reply = await client.post(path + '/messages', json={'database_id': profile, 'content': '说明订单表的用途'})
+    assert reply.status_code == 200
+    create = f"{path}/messages/{reply.json()['id']}/memories"
+    term = dict(table, kind='term', topic='销售单据', detail='线上商城的订单主表')
+    invalid = [{'column': 'password'}, {'column': 'missing_column'}, {'table': 'missing_orders'},
+               {'schema_name': 'pg_catalog', 'table': 'pg_class'}]
+    for change in invalid:
+        assert (await client.post(create, json={**term, **change})).status_code == 422
+    saved = await client.post(create, json=term)
+    assert saved.status_code == 201
+    memory_id = saved.json()['id']
+    for change in invalid:
+        rejected = await client.put(f'/api/v1/copilot/memories/{memory_id}', json={**term, **change})
+        assert rejected.status_code == 422
+    await _check_term_recall(chat, profile, term, memory_id, remember=True)
+    await db_session.execute(text('ALTER TABLE orders RENAME TO archived_orders'))
+    await db_session.commit()
+    await _check_term_recall(chat, profile, term, remember=True)
+
+
+async def test_database_term_skips_column_that_becomes_restricted(chat, orders, db_session):
+    client, _, path, _ = chat
+    profile, table = orders
+    reply = await client.post(path + '/messages', json={'database_id': profile, 'content': '说明订单的备注字段'})
+    assert reply.status_code == 200
+    term = dict(table, kind='term', topic='买家留言', detail='结算时填写的补充说明', column='notes')
+    saved = await client.post(f"{path}/messages/{reply.json()['id']}/memories", json=term)
+    assert saved.status_code == 201
+    await _check_term_recall(chat, profile, term, saved.json()['id'], remember=True)
+    # Keep both identifiers intact. The reader disallows jsonb even under the same column name.
+    await db_session.execute(text('ALTER TABLE orders ALTER COLUMN notes TYPE jsonb USING to_jsonb(notes)'))
+    await db_session.commit()
+    await _check_term_recall(chat, profile, term, remember=True)
+
+
+async def test_database_term_scopes_same_mysql_table_by_selected_database_and_connection(chat, monkeypatch):
+    client, _, path, _ = chat
+    fields = dict(name='shared', engine='mysql', host='db.test', port=3306, database='shop', username='reader')
+    profile = (await client.post('/api/v1/databases', json=fields)).json()['id']
+    base = f'/api/v1/databases/{profile}'
+
+    @asynccontextmanager
+    async def connect(profile, password, **kwargs):
+        class Cursor:
+            async def execute(self, sql, params=None):
+                self.sql, self.params = sql, params
+
+            async def fetchall(self):
+                if 'information_schema.SCHEMATA' in self.sql:
+                    return [{'name': 'billing'}, {'name': 'shop'}]
+                if 'information_schema.COLUMNS' in self.sql:
+                    assert self.params == (profile.database, 'orders')
+                    return [{'name': 'paid_amount', 'kind': 'decimal'}]
+                if 'information_schema.STATISTICS' in self.sql:
+                    return []
+                assert 'information_schema.TABLES' in self.sql
+                return [{'schema_name': profile.database, 'name': 'orders'}]
+
+        yield Cursor()
+
+    monkeypatch.setattr(mysql, 'connect', connect)
+    assert (await client.post(base + '/sync-databases')).status_code == 200
+    reply = await client.post(path + '/messages', json={
+        'database_id': profile, 'database_name': 'billing', 'content': '说明收款表的字段',
+    })
+    assert reply.status_code == 200
+    create = f"{path}/messages/{reply.json()['id']}/memories"
+    term = dict(kind='term', topic='订单金额', detail='订单实际支付金额', schema_name='billing',
+                table='orders', column='paid_amount')
+    assert (await client.post(create, json={**term, 'schema_name': 'shop'})).status_code == 422
+    saved = await client.post(create, json=term)
+    assert saved.status_code == 201
+    await _check_term_recall(chat, profile, term, saved.json()['id'], database_name='billing', remember=True)
+    await _check_term_recall(chat, profile, term, database_name='shop', remember=True)
+    assert (await client.put(base, json={**fields, 'username': 'different'})).status_code == 200
+    assert (await client.post(base + '/sync-databases')).status_code == 200
+    await _check_term_recall(chat, profile, term, database_name='billing', remember=True)
+    stale = await client.put(f"/api/v1/copilot/memories/{saved.json()['id']}", json=term)
+    assert stale.status_code == 409 and '目标已改变' in stale.text
+
+
 @pytest.mark.parametrize('size,more', [(49, False), (200, True)])
 async def test_plain_table_listing_uses_one_catalog_read_and_reports_real_limit(chat, orders, monkeypatch, size, more):
     from app.operations.databases.access import DatabaseReader

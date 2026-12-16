@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.copilot_memory import router as memory_router
 from app.api.deps import get_container, get_session
 from app.runtime.container import AppContainer
 from app.approvals.service import DriftDetectedError, TicketConflictError
@@ -17,6 +18,7 @@ from app.copilot.service import (
 )
 
 router = APIRouter(prefix='/api/v1/copilot', tags=['copilot'])
+router.include_router(memory_router)
 
 
 class CreateCopilotSessionRequest(BaseModel):
