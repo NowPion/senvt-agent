@@ -135,8 +135,9 @@ async def test_explicit_page_summary_uses_measured_count_and_more_without_a_seco
     model.calls = [('database_query_rows', {**table, 'columns': ['id'], 'order': 'id', 'limit': limit}),
                    ('database_count_rows', table)]
     answer = (await client.post(path + '/messages', json={'database_id': profile,
-        'content': f'只查 orders，按 id 降序取最近 {limit} 行。只说明实际返回几行，是否还有更多，不要推断总数。'})).json()
+        'content': f'只查 orders，按 id 降序取最近 {limit} 行。只说明实际返回几行，是否还有更多，不要复述明细或推断总数。'})).json()
     assert f'返回 {count} 行' in answer['content'] and flag in answer['content']
+    assert 'database_count_rows' not in model.tools
     assert len(answer['tool_runs']) == 1 and len(answer['query_results'][0]['rows']) == count
 
 

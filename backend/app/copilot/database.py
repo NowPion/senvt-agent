@@ -194,6 +194,11 @@ class DatabaseTurn:
     def tools(self, question: str = '') -> list[BaseTool]:
         listing = _LIST_TABLES.fullmatch(re.sub(r'\s+', '', question))
         lookup = _IdLookup(question)
+        no_total = bool(re.search(r'(?:不要|无需|不)(?:复述明细[或和、])?(?:推断|统计|计算)总数', question))
+        page_only = (no_total and not _ID_LIST.search(question)
+                     and re.search(r'返回(?:了)?(?:几|多少)(?:条|行)', question)
+                     and re.search(r'是否还有更多|还有更多吗', question)
+                     and not re.search(r'分别|对比|比较|分析|解释|同时|另外', question))
 
         def tool(name, schema, description):
             async def run(**kwargs) -> str:
@@ -223,11 +228,7 @@ class DatabaseTurn:
                     summary = {**result.model_dump(exclude={'rows', 'filter_label'}), 'returned': len(result.rows)}
                     lookup.associate(body.condition, result, summary)
                     self.answer = lookup.answer(self.results)
-                    if (not self.answer and len(self.results) == 1 and not _ID_LIST.search(question)
-                            and re.search(r'返回(?:了)?(?:几|多少)(?:条|行)', question)
-                            and re.search(r'是否还有更多|还有更多吗', question)
-                            and re.search(r'(?:不要|无需|不)(?:推断|统计|计算)总数', question)
-                            and not re.search(r'分别|对比|比较|分析|解释|同时|另外', question)):
+                    if page_only and not self.answer and len(self.results) == 1:
                         # A page length and a next-page flag are measurements, not an inferred table size.
                         page = '还有更多记录' if result.more else '没有更多记录'
                         self.answer = f'本次实际返回 {len(result.rows)} 行，{page}。明细见本次查询结果。'
@@ -245,7 +246,7 @@ class DatabaseTurn:
         return [
             tool('database_list_tables', query.Search, '在当前选定库中按名称片段列出普通表，返回 schema_name 与 table。'),
             tool('database_describe_table', query.Table, '查看指定表可读取、排序和筛选的字段及数据类型。'),
-            tool('database_count_rows', query.Count, '统计单表总数或符合一个条件的行数，condition.value 是字符串。'),
+            *([] if no_total else [tool('database_count_rows', query.Count, '统计单表总数或符合一个条件的行数，condition.value 是字符串。')]),
             tool('database_query_rows', Rows, '按 order 字段排序，默认降序取最新 10 行。最多 10 列、20 行，可选单个筛选条件。明细仅在界面显示。'),
         ]
 
