@@ -21,6 +21,7 @@ from app.approvals.service import ApprovalService, StructuredActionPayload
 from app.assets.models import AssetHost, EnvironmentType
 from app.assets.service import AssetService
 from app.config import Settings
+from app.copilot.memory import recall, resume
 from app.copilot.catalog import Catalog, host_catalog
 from app.copilot.supervisor import Task, investigate
 from app.copilot.clarification import (
@@ -366,10 +367,15 @@ class CopilotService:
         database_name: str | None = None,
         clarification_id: UUID | None = None,
         mode: str = 'chat',
+        resume_id: UUID | None = None,
+        style: str = 'default',
+        remember: bool = False,
     ) -> CopilotMessageRead:
         chat_session = await required(session, CopilotSession, session_id)
         if database_name is not None and database_id is None:
             raise HTTPException(422, '请同时选择数据库连接和库名')
+        if resume_id and (clarification_id or mode != 'investigate'):
+            raise HTTPException(422, '只能在综合排查模式下继续未完成的任务')
         multi = mode == 'investigate' or (not database_id and bool(re.search(r'综合排查|联合诊断|多维排查|全面排查', content)))
         database = (await DatabaseTurn.select(session, database_id, self.assets, database_name, diagnostics=multi)
                     if database_id is not None else None)
@@ -396,7 +402,13 @@ class CopilotService:
         goal = clean_text
         if clarification_id:
             goal = await resume_question(session, session_id, clarification_id, scope, clean_text)
+        previous = None
+        if resume_id:
+            goal, previous = await resume(session, session_id, resume_id, scope)
+        preferences = await recall(session, scope, session_id, remember=remember, style=style)
         context = [{**scope, 'reply_id': str(reply_id)}]
+        if multi and goal != clean_text:
+            context[0]['goal'] = goal
         user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=context)
         session.add(user_msg)
         await session.commit()
@@ -413,7 +425,7 @@ class CopilotService:
                 await session.commit()
 
             catalog = Catalog(self, chat_session, database, goal)
-            result = await investigate(session, self.build_llm(), catalog, checkpoint)
+            result = await investigate(session, self.build_llm(), catalog, checkpoint, previous, preferences)
             user_msg.tool_runs = context
             if isinstance(result, Clarification):
                 question = result
@@ -421,7 +433,8 @@ class CopilotService:
             else:
                 task, reply_text = result
         else:
-            reply_text, question, tool_runs = await self._chat(session, chat_session, user_msg, goal, database, created_ticket_ids)
+            reply_text, question, tool_runs = await self._chat(
+                session, chat_session, user_msg, goal, database, created_ticket_ids, preferences)
 
         total_ms = max(1, int((time.perf_counter() - started) * 1000))
         records = [r.model_dump(mode='json') for r in tool_runs]
@@ -448,7 +461,7 @@ class CopilotService:
             reply.query_results = database.results
         return reply
 
-    async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids):
+    async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids, preferences):
         host_env = EnvironmentType.DEV
         host_context_desc = '当前会话未绑定主机。'
         tools: list[BaseTool] = []
@@ -498,7 +511,7 @@ class CopilotService:
         elif llm is not None:
             prompt = database.prompt() if database else f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'
             tools.append(ASK_TOOL)
-            messages: list[Any] = [SystemMessage(content=f'{prompt}\n{ASK_RULE}')]
+            messages: list[Any] = [SystemMessage(content=f'{prompt}\n{ASK_RULE}\n{preferences}')]
             history = await session.scalars(
                 select(CopilotMessage)
                 .where(CopilotMessage.session_id == session_id, CopilotMessage.created_at < user_msg.created_at)

@@ -1,5 +1,6 @@
 """Bounded, read-only investigations for the Copilot, with dependencies and one review pass."""
 import asyncio
+from datetime import datetime
 import json
 from typing import Literal
 
@@ -10,6 +11,7 @@ from app.agents.prompts import UNTRUSTED_DATA_RULE
 from app.agents.tools import execute_bounded_tool_loop, invoke_structured
 from app.copilot.catalog import Catalog, LABELS, Role
 from app.copilot.clarification import Clarification, ask_user
+from app.db import utcnow
 from app.gateway.policy import sanitize_and_wrap_tool_output
 from app.security.vault import scrub_sensitive_text
 
@@ -49,6 +51,7 @@ class Observation(BaseModel):
 
 
 class Task(BaseModel):
+    started_at: datetime = Field(default_factory=utcnow)
     steps: list[Step]
     status: Literal['running', 'partial', 'completed'] = 'running'
     observations: list[Observation] = Field(default_factory=list)
@@ -121,7 +124,7 @@ async def _collect(llm, catalog, task, steps, retry, checkpoint):
         await checkpoint(task)
 
 
-async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task | None = None):
+async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task | None = None, preferences: str = ''):
     available = await catalog.available(session)
     if not available:
         return ask_user('要检查哪个目标？请先在上方选择主机、应用或数据库，再发送排查要求。')
@@ -130,7 +133,7 @@ async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task
     plan = Plan(steps=previous.steps) if previous else await _ask(llm, Plan,
         '为用户的只读排查规划步骤。仅从 available 选相关专家，每种一次。依赖项放在前面，独立步骤不要加依赖。'
         '覆盖用户所问的每个检查项。需要更多信息时仅返回 clarification，问一个具体问题。不要询问凭据。',
-        {'goal': catalog.goal, 'available': available})
+        {'goal': catalog.goal, 'available': available, 'preferences': preferences})
     if plan and plan.clarification:
         return plan.clarification
     if not plan or not plan.valid(available):
@@ -148,7 +151,7 @@ async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task
                 review = await _ask(llm, Review,
                     '作为独立审查员，对照原问题逐项检查覆盖和矛盾。只引用成功的证据编号，区分已核实、推测和缺口。'
                     '如缺少证据，retry 指定最多两名专家补查，优先使用原计划内角色。最终轮只汇总，不再请求补查。',
-                    {'goal': catalog.goal, 'final': bool(round_number), 'available': available,
+                    {'goal': catalog.goal, 'preferences': preferences, 'final': bool(round_number), 'available': available,
                      'steps': [s.model_dump() for s in task.steps],
                      'observations': [dict(id=i, **o.model_dump()) for i, o in enumerate(task.observations, 1)]})
                 if round_number or not review:

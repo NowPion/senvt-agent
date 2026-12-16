@@ -149,6 +149,45 @@ async def test_container_listing_alone_cannot_satisfy_log_check(workspace):
     assert reply['task']['status'] == 'partial' and '日志正常' not in reply['content']
 
 
+async def test_resume_only_missing_steps_on_same_target_and_reuse_opt_in_experience(workspace, sample_prod_host):
+    client, path, service, model = workspace
+    model.plans = [dict(steps=[step('host'), step('docker')])]
+    model.reviews = [dict(summary='尚未完成', evidence_ids=[1], retry=[])] * 2
+    calls = []
+
+    async def disk():
+        calls.append('disk')
+        return 'first-private-observation'
+
+    async def docker():
+        calls.append('docker')
+        if calls.count('docker') <= 2:
+            raise RuntimeError('unavailable')
+        return 'api running'
+
+    service.host_toolset.build_tools = lambda *_: [StructuredTool.from_function(name=n, description=n, coroutine=f)
+        for n, f in [('host_disk_inode', disk), ('docker_ps_inspect', docker)]]
+    first = (await client.post(path + '/messages', json=dict(content='综合排查主机和容器'))).json()
+    assert first['task']['status'] == 'partial'
+    model.reviews = [dict(summary='补查完成', evidence_ids=[1, 2], retry=[])]
+    payload = dict(content='继续排查', mode='investigate', resume_id=first['id'])
+    res = await client.post(path + '/messages', json=payload)
+    assert res.status_code == 200 and res.json()['task']['status'] == 'completed'
+    assert calls.count('disk') == 1 and calls.count('docker') == 3
+    assert (await client.post(path + '/messages', json=payload)).status_code == 409
+    for same, remember in [(True, True), (True, False), (False, True)]:
+        fresh = (await client.post('/api/v1/copilot/sessions', json={'host_id': str(sample_prod_host.id)} if same else {})).json()
+        model.seen.clear()
+        model.plans = [dict(clarification=dict(question='检查哪一项？'))]
+        answer = await client.post(f"/api/v1/copilot/sessions/{fresh['id']}/messages", json=dict(
+            content='综合排查', remember=remember, style='brief'))
+        assert answer.status_code == 200
+        assert ('host_disk_inode' in str(model.seen)) == (same and remember)
+        assert 'first-private-observation' not in str(model.seen)
+        if same:
+            assert '简短' in str(model.seen)
+
+
 async def test_mixed_question_and_ticket_is_an_interruption_only(workspace):
     client, path, service, _ = workspace
     class Mixed:

@@ -101,6 +101,25 @@ describe('copilot read-only database scope', () => {
     vi.mocked(api.listDatabases).mockResolvedValue([database]);
   });
 
+  it('resumes only a partial investigation and persists explicit response preferences', async () => {
+    const pending = { ...reply('retry'), task: { status: 'partial' as const, steps: [], observations: [], evidence_ids: [] } };
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages: [pending] });
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('m1'));
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      await wrapper.get('select[aria-label="回答偏好"]').setValue('brief');
+      await wrapper.get('input[aria-label="参考历史工具"]').setValue(true);
+      await wrapper.get('button[aria-label="继续排查"]').trigger('click');
+      await flushPromises();
+      expect(send).toHaveBeenCalledWith('s1', expect.objectContaining({ mode: 'investigate', resume_id: 'retry', style: 'brief', remember: true }));
+      expect(localStorage.getItem('senvt.copilot.style')).toBe('brief');
+    } finally {
+      wrapper.unmount();
+      localStorage.removeItem('senvt.copilot.style');
+      localStorage.removeItem('senvt.copilot.remember');
+    }
+  });
+
   it('only offers Redis metrics in explicit investigations and resets scope when leaving', async () => {
     vi.mocked(api.listDatabases).mockResolvedValue([{ ...database, id: 'cache', engine: 'redis', database: '0' }]);
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages: [] });

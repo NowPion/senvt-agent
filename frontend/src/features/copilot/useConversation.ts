@@ -51,6 +51,19 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const appId = ref<string | null>(null);
   const databaseKey = ref('');
   const investigate = ref(false);
+  const style = ref<'brief' | 'detailed' | 'default'>('default');
+  const remember = ref(false);
+  try {
+    const saved = localStorage.getItem('senvt.copilot.style');
+    if (saved === 'brief' || saved === 'detailed') style.value = saved;
+    remember.value = localStorage.getItem('senvt.copilot.remember') === 'true';
+  } catch { /* Storage is optional in private windows. */ }
+  watch([style, remember], () => {
+    try {
+      localStorage.setItem('senvt.copilot.style', style.value);
+      localStorage.setItem('senvt.copilot.remember', String(remember.value));
+    } catch { /* Keep the preference for this page only. */ }
+  });
   const profiles = shallowRef<DatabaseProfile[]>([]);
   const databases = computed<DatabaseOption[]>(() => profiles.value.flatMap(profile =>
     investigate.value && profile.engine === 'redis' ? [{ ...profile, key: profile.id }] : databaseOptions(profile)));
@@ -193,7 +206,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     }
   }
 
-  async function send() {
+  async function send(resumeId?: string) {
     const text = draft.value.trim();
     if (!text || busy.value || failedId.value) return;
     const version = selection;
@@ -224,6 +237,9 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       const answer = await api.sendCopilotMessage(id, {
         content: text, ...target, ...(selected && { database_id: selected.id }),
         ...(investigate.value && { mode: 'investigate' as const }),
+        ...(resumeId && { resume_id: resumeId }),
+        ...(style.value !== 'default' && { style: style.value }),
+        ...(remember.value && { remember: true }),
         ...(latest?.clarification && { clarification_id: latest.id }),
         ...(selected?.available_databases && { database_name: selected.database }),
       });
@@ -280,7 +296,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   }
 
   return {
-    sessions, active, draft, hostId, appId, investigate, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
+    sessions, active, draft, hostId, appId, investigate, style, remember, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
     listError, error, listing, loading, failedId, deleting, sending, deciding,
     busy, requiresNewSession, loadList, open, newChat, remove, send, decide,
   };

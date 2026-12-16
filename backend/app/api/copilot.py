@@ -33,6 +33,9 @@ class SendCopilotMessageRequest(BaseModel):
     database_name: str | None = None
     clarification_id: UUID | None = None
     mode: Literal['chat', 'investigate'] = 'chat'
+    resume_id: UUID | None = None
+    style: Literal['default', 'brief', 'detailed'] = 'default'
+    remember: bool = False
 
 
 class InlineTicketDecisionRequest(BaseModel):
@@ -106,7 +109,7 @@ async def send_copilot_message(
             database_id=body.database_id,
             database_name=body.database_name,
             clarification_id=body.clarification_id,
-            mode=body.mode,
+            mode=body.mode, resume_id=body.resume_id, style=body.style, remember=body.remember,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

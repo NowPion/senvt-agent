@@ -13,7 +13,7 @@ const { apps, hosts, errors, load, loading: loadingTargets } = useTargets(false)
 const {
   sessions, active, draft, hostId, appId, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
   listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession, investigate,
-  loadList, open, newChat, remove, send, decide,
+  loadList, open, newChat, remove, send, decide, style, remember,
 } = useConversation(props, (id, replace) => emit('select', id, replace));
 const containerName = computed(() => {
   const app = apps.value.find(item => item.id === appId.value);
@@ -91,6 +91,16 @@ const unavailable = computed(() => (!active.value || requiresNewSession.value) &
   (!!hostId.value && !hosts.value.some((item) => item.id === hostId.value)) ||
   (!!appId.value && !apps.value.some((item) => item.id === appId.value))
 ));
+
+const latestTask = computed(() => active.value?.messages.at(-1));
+function resumeTask() {
+  const item = latestTask.value;
+  if (!item?.task || busy.value || targetChanged.value) return;
+  if (!investigate.value && databaseKey.value) return;
+  investigate.value = true;
+  draft.value = '继续排查';
+  void send(item.id);
+}
 
 function answerQuestion(text: string) {
   if (busy.value || targetChanged.value) return;
@@ -213,7 +223,17 @@ function submit(event?: KeyboardEvent) {
         <div class="flex flex-wrap items-center gap-2">
           <button type="button" class="mode" aria-label="综合排查" :aria-pressed="investigate" :disabled="busy"
             @click="investigate = !investigate">综合排查</button>
-          <span class="muted text-xs">{{ investigate ? '多专家只读协作 · 切换模式会清除数据库选择' : '按需开启多专家只读排查' }}</span>
+          <button v-if="latestTask?.task && latestTask.task.status !== 'completed'" type="button" class="mode" aria-label="继续排查"
+            :disabled="busy || !!targetChanged || (!investigate && !!databaseKey)" @click="resumeTask">继续排查</button>
+          <details class="muted text-xs">
+            <summary class="cursor-pointer">回答偏好</summary>
+            <div class="mt-2 flex flex-wrap items-center gap-3">
+              <select v-model="style" aria-label="回答偏好" class="mode" :disabled="busy">
+                <option value="default">默认</option><option value="brief">简短</option><option value="detailed">详细</option>
+              </select>
+              <label class="flex items-center gap-1"><input v-model="remember" type="checkbox" aria-label="参考历史工具" :disabled="busy" />参考同一目标近 30 天成功用过的工具名</label>
+            </div>
+          </details>
         </div>
         <div class="flex items-center gap-2">
           <el-input v-model="draft" data-testid="copilot-input" placeholder="输入问题或指令" aria-label="消息内容" :disabled="busy || !!failedId" @keydown.enter="submit" />
