@@ -188,6 +188,21 @@ async def test_resume_only_missing_steps_on_same_target_and_reuse_opt_in_experie
             assert '简短' in str(model.seen)
 
 
+async def test_local_project_report_is_isolated_from_model_and_operational_tools(workspace, tmp_path, monkeypatch):
+    from app.copilot import project
+    client, path, service, model = workspace
+    root = tmp_path / 'backend/app'
+    root.mkdir(parents=True)
+    (root / 'reports.py').write_text('def check():\n    return "LOCAL_CONTENT"\n')
+    monkeypatch.setattr(project, '_ROOT', tmp_path)
+    url = path + '/messages'
+    res = await client.post(url, json=dict(content='分析本机项目源码', mode='project'))
+    assert res.status_code == 200 and 'reports.py:1' in res.json()['content']
+    assert 'LOCAL_CONTENT' not in res.text and not model.roles and not model.seen
+    await client.post(url, json=dict(content='查看主机磁盘'))
+    assert 'reports.py' not in str(model.seen)
+
+
 async def test_mixed_question_and_ticket_is_an_interruption_only(workspace):
     client, path, service, _ = workspace
     class Mixed:

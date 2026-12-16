@@ -32,7 +32,7 @@ class SendCopilotMessageRequest(BaseModel):
     database_id: UUID | None = None
     database_name: str | None = None
     clarification_id: UUID | None = None
-    mode: Literal['chat', 'investigate'] = 'chat'
+    mode: Literal['chat', 'investigate', 'project'] = 'chat'
     resume_id: UUID | None = None
     style: Literal['default', 'brief', 'detailed'] = 'default'
     remember: bool = False

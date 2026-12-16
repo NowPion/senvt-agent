@@ -93,6 +93,12 @@ const unavailable = computed(() => (!active.value || requiresNewSession.value) &
 ));
 
 const latestTask = computed(() => active.value?.messages.at(-1));
+function inspectProject() {
+  if (busy.value || databaseKey.value || draft.value || targetChanged.value) return;
+  draft.value = '分析本机 senvt-agent 项目源码';
+  void send(undefined, true);
+}
+
 function resumeTask() {
   const item = latestTask.value;
   if (!item?.task || busy.value || targetChanged.value) return;
@@ -225,6 +231,8 @@ function submit(event?: KeyboardEvent) {
             @click="investigate = !investigate">综合排查</button>
           <button v-if="latestTask?.task && latestTask.task.status !== 'completed'" type="button" class="mode" aria-label="继续排查"
             :disabled="busy || !!targetChanged || (!investigate && !!databaseKey)" @click="resumeTask">继续排查</button>
+          <button type="button" class="mode" aria-label="本机项目分析" title="离线扫描当前 senvt-agent 源码，不访问远程主机"
+            :disabled="busy || !!databaseKey || !!draft || !!targetChanged || !!latestTask?.clarification" @click="inspectProject">本机项目分析</button>
           <details class="muted text-xs">
             <summary class="cursor-pointer">回答偏好</summary>
             <div class="mt-2 flex flex-wrap items-center gap-3">

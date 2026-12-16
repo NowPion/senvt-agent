@@ -101,6 +101,18 @@ describe('copilot read-only database scope', () => {
     vi.mocked(api.listDatabases).mockResolvedValue([database]);
   });
 
+  it('only submits an explicit local source scan from its dedicated action', async () => {
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('m1'));
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      await wrapper.get('button[aria-label="本机项目分析"]').trigger('click');
+      await flushPromises();
+      expect(send).toHaveBeenCalledWith('s1', expect.objectContaining({ mode: 'project', content: '分析本机 senvt-agent 项目源码' }));
+      expect(send.mock.calls[0][1].database_id).toBeUndefined();
+    } finally { wrapper.unmount(); }
+  });
+
   it('resumes only a partial investigation and persists explicit response preferences', async () => {
     const pending = { ...reply('retry'), task: { status: 'partial' as const, steps: [], observations: [], evidence_ids: [] } };
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages: [pending] });

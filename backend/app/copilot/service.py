@@ -21,6 +21,7 @@ from app.approvals.service import ApprovalService, StructuredActionPayload
 from app.assets.models import AssetHost, EnvironmentType
 from app.assets.service import AssetService
 from app.config import Settings
+from app.copilot.project import analyze_project
 from app.copilot.memory import recall, resume
 from app.copilot.catalog import Catalog, host_catalog
 from app.copilot.supervisor import Task, investigate
@@ -376,6 +377,9 @@ class CopilotService:
             raise HTTPException(422, '请同时选择数据库连接和库名')
         if resume_id and (clarification_id or mode != 'investigate'):
             raise HTTPException(422, '只能在综合排查模式下继续未完成的任务')
+        local_scan = mode == 'project'
+        if local_scan and (database_id or clarification_id):
+            raise HTTPException(422, '本机源码分析不能混用其他任务目标')
         multi = mode == 'investigate' or (not database_id and bool(re.search(r'综合排查|联合诊断|多维排查|全面排查', content)))
         database = (await DatabaseTurn.select(session, database_id, self.assets, database_name, diagnostics=multi)
                     if database_id is not None else None)
@@ -397,7 +401,9 @@ class CopilotService:
         scope = database.history_context() if database else {
             'target': f'ops:{chat_session.host_id}:{chat_session.app_id}:{chat_session.cluster_id}',
         }
-        if multi:
+        if local_scan:
+            scope = {'target': 'project:senvt-agent'}
+        elif multi:
             scope['target'] = f"investigate:{chat_session.host_id}:{chat_session.app_id}:{chat_session.cluster_id}:{scope['target']}"
         goal = clean_text
         if clarification_id:
@@ -419,6 +425,8 @@ class CopilotService:
         created_ticket_ids: list[UUID] = []
         if clarification_id and clean_text in ('取消', '取消本次', '不用了', '算了'):
             reply_text = '已取消本次追问，未继续执行。'
+        elif local_scan:
+            reply_text = await analyze_project()
         elif multi:
             async def checkpoint(current: Task):
                 user_msg.tool_runs = [{**context[0], 'task': current.model_dump(mode='json')}]

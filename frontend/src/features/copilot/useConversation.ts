@@ -206,7 +206,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     }
   }
 
-  async function send(resumeId?: string) {
+  async function send(resumeId?: string, localScan = false) {
     const text = draft.value.trim();
     if (!text || busy.value || failedId.value) return;
     const version = selection;
@@ -236,11 +236,11 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       const latest = active.value.messages.at(-1);
       const answer = await api.sendCopilotMessage(id, {
         content: text, ...target, ...(selected && { database_id: selected.id }),
-        ...(investigate.value && { mode: 'investigate' as const }),
+        ...(localScan ? { mode: 'project' as const } : investigate.value && { mode: 'investigate' as const }),
         ...(resumeId && { resume_id: resumeId }),
         ...(style.value !== 'default' && { style: style.value }),
         ...(remember.value && { remember: true }),
-        ...(latest?.clarification && { clarification_id: latest.id }),
+        ...(!localScan && latest?.clarification && { clarification_id: latest.id }),
         ...(selected?.available_databases && { database_name: selected.database }),
       });
       if (version !== selection) return;
