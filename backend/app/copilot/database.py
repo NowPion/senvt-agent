@@ -223,6 +223,14 @@ class DatabaseTurn:
                     summary = {**result.model_dump(exclude={'rows', 'filter_label'}), 'returned': len(result.rows)}
                     lookup.associate(body.condition, result, summary)
                     self.answer = lookup.answer(self.results)
+                    if (not self.answer and len(self.results) == 1 and not _ID_LIST.search(question)
+                            and re.search(r'返回(?:了)?(?:几|多少)(?:条|行)', question)
+                            and re.search(r'是否还有更多|还有更多吗', question)
+                            and re.search(r'(?:不要|无需|不)(?:推断|统计|计算)总数', question)
+                            and not re.search(r'分别|对比|比较|分析|解释|同时|另外', question)):
+                        # A page length and a next-page flag are measurements, not an inferred table size.
+                        page = '还有更多记录' if result.more else '没有更多记录'
+                        self.answer = f'本次实际返回 {len(result.rows)} 行，{page}。明细见本次查询结果。'
                 elif isinstance(body, query.Count):
                     summary = {'table': body.table, 'count': data['count']}
                 else:

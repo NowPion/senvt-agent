@@ -128,6 +128,18 @@ async def test_plain_table_listing_uses_one_catalog_read_and_reports_real_limit(
     assert '已观察到' not in data['content']
 
 
+@pytest.mark.parametrize(('limit', 'count', 'flag'), [(3, 3, '还有更多'), (8, 4, '没有更多')])
+async def test_explicit_page_summary_uses_measured_count_and_more_without_a_second_read(chat, orders, limit, count, flag):
+    client, model, path, _ = chat
+    profile, table = orders
+    model.calls = [('database_query_rows', {**table, 'columns': ['id'], 'order': 'id', 'limit': limit}),
+                   ('database_count_rows', table)]
+    answer = (await client.post(path + '/messages', json={'database_id': profile,
+        'content': f'只查 orders，按 id 降序取最近 {limit} 行。只说明实际返回几行，是否还有更多，不要推断总数。'})).json()
+    assert f'返回 {count} 行' in answer['content'] and flag in answer['content']
+    assert len(answer['tool_runs']) == 1 and len(answer['query_results'][0]['rows']) == count
+
+
 async def test_multi_id_lookup_maps_actual_filters_in_question_order_and_stops_retries(chat, orders, db_session):
     client, model, path, _ = chat
     profile, table = orders
