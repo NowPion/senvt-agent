@@ -3,41 +3,30 @@ import asyncio
 from datetime import datetime
 import re
 from typing import Literal
-from unicodedata import normalize
 from uuid import UUID
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 
 from app.assets.models import AssetHost
+from app.copilot import review_cases
 from app.copilot.database import DatabaseTurn
+from app.copilot.knowledge_input import ManualText, clean
 from app.copilot.models import CopilotMemory, CopilotMessage
 from app.copilot.retrieval import Symptoms, matches, normalized
 from app.copilot.supervisor import Task
 from app.db import utcnow
 from app.deployments.models import Application
 from app.operations.databases.query import Name, Table
-from app.security.vault import scrub_sensitive_text
 
 
 Kind = Literal['note', 'correction', 'case', 'term']
-_PRIVATE = re.compile(
-    r'密码|私钥|密钥|令牌|口令|验证码|身份证|passw|pwd|token|cookie|api[ _-]?key|credential|secret|'
-    r'private[ _-]?key|authorization|bearer|://|[<>@]|-----BEGIN|[\x00-\x1f\x7f]|[\u200b-\u200f\u2028-\u202e\ufeff]', re.I)
 
 
-def _clean(value: str) -> bool:
-    text = normalize('NFKC', value)
-    return not _PRIVATE.search(text) and scrub_sensitive_text(text) == text
-
-
-class MemoryInput(BaseModel):
-    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True, hide_input_in_errors=True)
+class MemoryInput(ManualText):
     kind: Kind
-    topic: str = Field(min_length=2, max_length=48)
-    detail: str = Field(min_length=2, max_length=240)
     schema_name: Name | None = None
     table: Name | None = None
     column: Name | None = None
@@ -49,7 +38,7 @@ class MemoryInput(BaseModel):
                 raise ValueError('请填写模式和表名')
         elif self.schema_name or self.table or self.column:
             raise ValueError('仅业务术语允许绑定字段')
-        if not all(_clean(s) for s in (self.topic, self.detail, self.schema_name, self.table, self.column) if s):
+        if not all(clean(s) for s in (self.schema_name, self.table, self.column) if s):
             raise ValueError('请勿填写敏感信息')
         return self
 
@@ -70,7 +59,7 @@ class MemoryItem(MemoryInput):
 class MemoryRef(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
-    kind: Kind
+    kind: Kind | Literal['review']
     topic: str
 
 
@@ -85,12 +74,12 @@ async def describe_target(session, chat, database, multi):
     if not database or multi:
         for model, key in [(AssetHost, chat.host_id), (Application, chat.app_id)]:
             if key and (row := await session.get(model, key)):
-                labels.append(row.name if _clean(row.name) else str(key)[:8])
+                labels.append(row.name if clean(row.name) else str(key)[:8])
         if chat.cluster_id:
             labels.append('集群 ' + str(chat.cluster_id)[:8])
     if database:
         profile = database.profile
-        labels.extend(s if _clean(s) else '数据库' for s in (profile.name, profile.database) if s)
+        labels.extend(s if clean(s) else '数据库' for s in (profile.name, profile.database) if s)
     return ' · '.join(labels)
 
 
@@ -205,7 +194,7 @@ async def forget(session, item_id):
 
 
 def _relevance(item, goal: Symptoms):
-    if item.kind == 'case':
+    if item.kind in ('case', 'review'):
         return goal.similarity(item.topic)
     topic = normalized(item.topic)
     if item.kind in ('note', 'correction') and topic == '通用偏好':
@@ -222,10 +211,11 @@ async def retrieve(session, meta, goal, database):
     selected = CopilotMemory.scope == scope
     if database and (db_scope := _scope(meta, term=True)) != scope:
         selected |= (CopilotMemory.scope == db_scope) & (CopilotMemory.kind == 'term')
-    rows = await session.scalars(select(CopilotMemory).where(selected).order_by(CopilotMemory.updated_at.desc()))
+    rows = list(await session.scalars(select(CopilotMemory).where(selected)))
+    rows.extend(await review_cases.available(session, scope=scope))
     question = Symptoms.parse(goal)
     ranked = [(score, row) for row in rows if (score := _relevance(row, question))]
-    ranked.sort(key=lambda hit: -hit[0])
+    ranked.sort(key=lambda hit: (hit[0], hit[1].updated_at), reverse=True)
     # Validate only matched terms. A stale mapping or slow catalog must not block a turn.
     candidates = [row for _, row in ranked[:5]]
     tables, result = {}, []
@@ -247,18 +237,33 @@ async def retrieve(session, meta, goal, database):
 
 def context(rows):
     # Keep identifiers, connection details, source text and raw outputs out of the model.
-    return [MemoryInput.model_validate(row, from_attributes=True).model_dump(exclude_none=True) for row in rows]
+    return [dict(kind='case', topic=row.topic, detail=row.detail) if row.kind == 'review'
+            else MemoryInput.model_validate(row, from_attributes=True).model_dump(exclude_none=True) for row in rows]
+
+
+def _version(row):
+    if row.kind == 'review':
+        return f'review:{row.id}', str(row.version)
+    return str(row.id), row.updated_at.isoformat()
 
 
 def versions(rows):
-    return {str(row.id): row.updated_at.isoformat() for row in rows}
+    return dict(_version(row) for row in rows)
 
 
 async def referenced(session, originals):
-    # A reference to an edited or forgotten entry must never resolve to its replacement.
-    ids = {UUID(key) for meta in originals.values() for key in meta.get('memory_versions', {})}
-    if not ids:
-        return {}
-    rows = await session.execute(select(CopilotMemory.id, CopilotMemory.kind, CopilotMemory.topic,
-                                        CopilotMemory.updated_at).where(CopilotMemory.id.in_(ids)))
-    return {(str(r.id), r.updated_at.isoformat()): MemoryRef.model_validate(r) for r in rows}
+    # Resolve a specific adoption, so re-adopting a withdrawn case cannot change old answers.
+    ids, adoptions = set(), set()
+    for meta in originals.values():
+        for key, version in meta.get('memory_versions', {}).items():
+            if key.startswith('review:'):
+                adoptions.add(UUID(version))
+            else:
+                ids.add(UUID(key))
+    known = {_version(row): MemoryRef.model_validate(row)
+             for row in await review_cases.available(session, versions=adoptions)}
+    if ids:
+        rows = await session.execute(select(CopilotMemory.id, CopilotMemory.kind, CopilotMemory.topic,
+                                            CopilotMemory.updated_at).where(CopilotMemory.id.in_(ids)))
+        known.update({(str(r.id), r.updated_at.isoformat()): MemoryRef.model_validate(r) for r in rows})
+    return known

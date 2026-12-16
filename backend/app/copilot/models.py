@@ -41,3 +41,13 @@ class CopilotMemory(Record):
     table: Mapped[str | None]
     column: Mapped[str | None]
     updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class AdoptedReview(Record):
+    __tablename__ = 'copilot_review_cases'
+    review_id: Mapped[UUID] = mapped_column(ForeignKey('automation_reviews.id', ondelete='CASCADE'), unique=True)
+    incident_id: Mapped[UUID] = mapped_column(ForeignKey('incidents.id', ondelete='CASCADE'))
+    scope: Mapped[str] = mapped_column(index=True)
+    environment: Mapped[str]
+    topic: Mapped[str]
+    detail: Mapped[str]
