@@ -81,6 +81,25 @@ class ToolRunItem(BaseModel):
     succeeded: bool = True
 
 
+def _observed_values(goal: str, runs: list[ToolRunItem]) -> str:
+    """Quote bounded measurements, never text from the HTTP body or a different container."""
+    lines = []
+    for run in runs:
+        if run.tool_name == 'host_http_probe' and '状态码' in goal:
+            match = re.match(r'^HTTP/\d(?:\.\d)?\s+([1-5]\d\d)\b', run.output) if run.succeeded else None
+            port = run.args.get('port', 80)
+            if str(port).isdigit():
+                lines.append(f'- 端口 {port} · HTTP 状态码 ' + (match[1] if match else '未核实'))
+        elif run.tool_name == 'docker_inspect_container' and re.search(r'重启次数|RestartCount', goal, re.I):
+            name = run.args.get('container_name')
+            if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', name):
+                continue
+            match = re.match(r'Name=/?(\S+) State=\S+ (?:Running=\S+ )?RestartCount=(\d+)\b', run.output)
+            value = f'{match[2]} 次' if run.succeeded and match and match[1] == name else '未核实'
+            lines.append(f'- `{name}` 容器 · 重启次数 {value}')
+    return '\n'.join(dict.fromkeys(lines))
+
+
 class ProposedTicketRead(BaseModel):
     id: UUID
     action_type: str
@@ -655,6 +674,9 @@ class CopilotService:
             else:
                 reply_text = '请先在顶部选择一台已连通的 SSH 主机，再发起巡检或运维对话。'
 
+        if not (database or question or created_ticket_ids):
+            if values := _observed_values(goal, tool_runs):
+                reply_text = f'本轮实测\n\n{values}\n\n{reply_text}'
         return reply_text, question, tool_runs
 
     async def approve_inline_ticket(

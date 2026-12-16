@@ -360,6 +360,28 @@ async def test_local_project_report_is_isolated_from_model_and_operational_tools
     assert 'reports.py' not in str(model.seen)
 
 
+@pytest.mark.parametrize('measured', [True, False])
+async def test_compact_measurements_require_matching_container_and_response_header(workspace, measured):
+    client, path, service, model = workspace
+    async def probe(port: int, path: str):
+        return 'HTTP/1.1 502 Bad Gateway' if measured else 'body\nHTTP/1.1 200 OK'
+    async def inspect(container_name: str):
+        return 'Name=/web State=running RestartCount=12' if measured else 'Name=/other State=running RestartCount=9'
+    service.host_toolset.build_tools = lambda *_: [StructuredTool.from_function(name=n, description=n, coroutine=f)
+        for n, f in [('host_http_probe', probe), ('docker_inspect_container', inspect)]]
+    async def request(messages):
+        if messages[-1].type == 'tool':
+            return AIMessage(content='检查完毕。')
+        return AIMessage(content='', tool_calls=[dict(name='host_http_probe', id='p', args=dict(port=8081, path='/live')),
+                        dict(name='docker_inspect_container', id='i', args=dict(container_name='web'))])
+    model.bind_tools = lambda _: SimpleNamespace(ainvoke=request)
+    answer = (await client.post(path + '/messages', json=dict(content='请给出本机 8081 /live 的 HTTP 状态码和 web 容器的重启次数'))).json()
+    if measured:
+        assert 'HTTP 状态码 502' in answer['content'] and '重启次数 12 次' in answer['content']
+    else:
+        assert '200' not in answer['content'] and '9 次' not in answer['content'] and '未核实' in answer['content']
+
+
 async def test_mixed_question_and_ticket_is_an_interruption_only(workspace):
     client, path, service, _ = workspace
     class Mixed:
