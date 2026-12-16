@@ -4,8 +4,8 @@ import { formatDuration, localTime, ticketNames, toolLabel } from '../incidents/
 import type { CopilotMessageRead, ProposedTicketRead } from './types';
 import AssistantReply from './AssistantReply.vue';
 
-const props = defineProps<{ message: CopilotMessageRead; busy: boolean; deciding: string; now: number }>();
-defineEmits<{ decide: [ticket: ProposedTicketRead, approve: boolean] }>();
+const props = defineProps<{ message: CopilotMessageRead; busy: boolean; deciding: string; now: number; current?: boolean }>();
+defineEmits<{ decide: [ticket: ProposedTicketRead, approve: boolean]; answer: [text: string] }>();
 const expanded = ref(false);
 const ticket = computed(() => props.message.proposed_ticket);
 const expired = computed(() => ticket.value && Date.parse(ticket.value.expires_at) <= props.now);
@@ -19,7 +19,16 @@ const failed = computed(() => props.message.tool_runs.filter((run) => !run.succe
       <div class="muted flex flex-wrap items-center gap-2 text-xs">
         <strong>运维助手</strong><time>{{ localTime(message.created_at) }}</time><span>{{ formatDuration(message.duration_ms) }}</span>
       </div>
-      <AssistantReply v-if="message.content" :content="message.content" />
+      <p v-if="message.clarification" class="font-medium">{{ message.content }}</p>
+      <AssistantReply v-else-if="message.content" :content="message.content" />
+      <div v-if="message.clarification && current" class="space-y-2">
+        <p class="muted text-sm">请在下方补充信息，也可以直接选择。无需提供凭据。</p>
+        <div class="flex flex-wrap gap-2">
+          <el-button v-for="option in message.clarification.options" :key="option" type="primary" plain
+            :disabled="busy" @click="$emit('answer', option)">{{ option }}</el-button>
+          <el-button :disabled="busy" @click="$emit('answer', '取消')">取消本次</el-button>
+        </div>
+      </div>
       <p v-if="!message.query_results?.length && message.tool_runs.some(run => run.succeeded && run.tool_name === 'database_query_rows')"
         class="muted text-sm">历史对话只保存查询摘要，行明细仅在查询时显示。如需查看当前数据，请选中原数据库后重新查询。</p>
       <section v-for="(result, index) in message.query_results" :key="index" class="min-w-0 space-y-1 text-sm">

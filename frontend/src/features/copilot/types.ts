@@ -51,6 +51,7 @@ export interface CopilotMessageRead {
   role: 'user' | 'assistant';
   content: string;
   query_results?: CopilotQueryResult[];
+  clarification?: { question: string; options: string[] } | null;
   tool_runs: ToolRunItem[];
   proposed_ticket: ProposedTicketRead | null;
   duration_ms: number;

@@ -21,6 +21,9 @@ from app.approvals.service import ApprovalService, StructuredActionPayload
 from app.assets.models import AssetHost, EnvironmentType
 from app.assets.service import AssetService
 from app.config import Settings
+from app.copilot.clarification import (
+    ASK_RULE, ASK_TOOL, Clarification, ask_user, interruption, missing_detail, resume_question, saved_question,
+)
 from app.copilot.database import DATABASE_GUIDE, DatabaseTurn, QueryResult, ambiguous_user_followup, needs_database
 from app.copilot.models import CopilotMessage, CopilotSession
 from app.db import required, utcnow
@@ -106,6 +109,7 @@ class CopilotMessageRead(BaseModel):
     role: str
     content: str
     tool_runs: list[ToolRunItem] = Field(default_factory=list)
+    clarification: Clarification | None = None
     query_results: list[QueryResult] = Field(default_factory=list)
     proposed_ticket: ProposedTicketRead | None = None
     duration_ms: int = 0
@@ -242,7 +246,8 @@ class CopilotService:
             session_id=msg.session_id,
             role=msg.role,
             content=msg.content,
-            tool_runs=[ToolRunItem.model_validate(r) for r in (msg.tool_runs or [])] if msg.role == 'assistant' else [],
+            clarification=saved_question(msg),
+            tool_runs=[ToolRunItem.model_validate(r) for r in (msg.tool_runs or []) if 'tool_name' in r] if msg.role == 'assistant' else [],
             proposed_ticket=proposed,
             duration_ms=msg.duration_ms,
             created_at=msg.created_at,
@@ -348,6 +353,7 @@ class CopilotService:
         app_id: UUID | None = None,
         database_id: UUID | None = None,
         database_name: str | None = None,
+        clarification_id: UUID | None = None,
     ) -> CopilotMessageRead:
         chat_session = await required(session, CopilotSession, session_id)
         if database_name is not None and database_id is None:
@@ -372,6 +378,9 @@ class CopilotService:
         scope = database.history_context() if database else {
             'target': f'ops:{chat_session.host_id}:{chat_session.app_id}:{chat_session.cluster_id}',
         }
+        goal = clean_text
+        if clarification_id:
+            goal = await resume_question(session, session_id, clarification_id, scope, clean_text)
         context = [{**scope, 'reply_id': str(reply_id)}]
         user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=context)
         session.add(user_msg)
@@ -384,9 +393,13 @@ class CopilotService:
         container_tools: set[str] = set()
         created_ticket_ids: list[UUID] = []
 
-        guide = not database and needs_database(clean_text)
-        if database:
-            tools = database.tools(clean_text)
+        cancelled = clarification_id and clean_text in ('取消', '取消本次', '不用了', '算了')
+        question = missing_detail(goal, bool(database), bool(chat_session.host_id or chat_session.app_id))
+        guide = not database and needs_database(goal)
+        if cancelled or question:
+            pass
+        elif database:
+            tools = database.tools(goal)
         elif not guide and chat_session.host_id is not None:
             host_obj = await session.get(AssetHost, chat_session.host_id)
             if host_obj is not None:
@@ -400,7 +413,7 @@ class CopilotService:
                     host_context_desc += ('\n容器诊断可查看进程、应用目录、非敏感配置、应用日志和文件系统用量。'
                                           '文件相关工具需要容器内的 Python 3，失败时说明限制，不要尝试任意命令。')
 
-        if not database and not guide and self.mcp_registry is not None:
+        if not (database or guide or question or cancelled) and self.mcp_registry is not None:
             ds_row = await resolve_incident_datasource(
                 session,
                 app_id=chat_session.app_id,
@@ -415,15 +428,20 @@ class CopilotService:
 
         tool_runs: list[ToolRunItem] = []
         reply_text = ''
-        llm = None if guide else self.build_llm()
+        llm = None if guide or question or cancelled else self.build_llm()
 
-        if guide:
+        if cancelled:
+            reply_text = '已取消本次追问，未继续执行。'
+        elif question:
+            reply_text = question.question
+        elif guide:
             reply_text = DATABASE_GUIDE
         elif database and llm is None:
             reply_text = '未配置模型，本轮未查询数据库。可在「数据库管理」中手动进行只读查询。'
         elif llm is not None:
             prompt = database.prompt() if database else f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'
-            messages: list[Any] = [SystemMessage(content=prompt)]
+            tools.append(ASK_TOOL)
+            messages: list[Any] = [SystemMessage(content=f'{prompt}\n{ASK_RULE}')]
             history = await session.scalars(
                 select(CopilotMessage)
                 .where(CopilotMessage.session_id == session_id, CopilotMessage.created_at < user_msg.created_at)
@@ -436,8 +454,8 @@ class CopilotService:
                     messages.append(HumanMessage(content=h.content))
                 else:
                     extra = ''
-                    if h.tool_runs:
-                        summary_runs = '; '.join(f"{r.get('tool_name')}={str(r.get('output', ''))[:160]}" for r in h.tool_runs[:3])
+                    if runs := [r for r in h.tool_runs or [] if 'tool_name' in r]:
+                        summary_runs = '; '.join(f"{r.get('tool_name')}={str(r.get('output', ''))[:160]}" for r in runs[:3])
                         extra = f'\n[历史工具结果摘要：{summary_runs}]'
                     messages.append(AIMessage(content=f'{h.content}{extra}'))
 
@@ -447,7 +465,8 @@ class CopilotService:
             seen_ids: set[str] = set()
             last_text = ''
             if database and len(scoped_history) > 1 and ambiguous_user_followup(clean_text, scoped_history[1].tool_runs or []):
-                last_text = '你想查看用户资料，还是这些用户的订单记录？'
+                question = ask_user('你想查看用户资料，还是这些用户的订单记录？', ['用户资料', '订单记录'])
+                last_text = question.question
 
             while not last_text and calls_used < self.max_tool_calls:
                 try:
@@ -462,6 +481,15 @@ class CopilotService:
                 invalid_calls = getattr(ai_msg, 'invalid_tool_calls', None) or []
                 if not raw_calls and not invalid_calls:
                     last_text = ai_msg.text.strip()
+                    break
+
+                # Clarification is a control signal. Discard sibling calls, including proposed changes.
+                if pending := interruption([*raw_calls, *invalid_calls]):
+                    if not created_ticket_ids:
+                        question = pending
+                        last_text = question.question
+                    else:
+                        last_text = '本轮已有待审批工单，尚未执行变更。请先核对工单。'
                     break
 
                 # Validate the entire batch before any side effects, including ticket creation.
@@ -551,8 +579,11 @@ class CopilotService:
                 if _PROGRESS_ONLY.fullmatch(last_text):
                     last_text = ''
 
-            if database and database.clarification and not database.results:
-                reply_text = database.clarification
+            if question:
+                reply_text = question.question
+            elif database and database.clarification and not database.results:
+                question = ask_user(database.clarification)
+                reply_text = question.question
             elif last_text:
                 reply_text = last_text
             elif created_ticket_ids:
@@ -589,12 +620,15 @@ class CopilotService:
                 reply_text = '请先在顶部选择一台已连通的 SSH 主机，再发起巡检或运维对话。'
 
         total_ms = max(1, int((time.perf_counter() - started) * 1000))
+        records = [r.model_dump(mode='json') for r in tool_runs]
+        if question:
+            records.append({'clarification': question.model_dump()})
         assistant_msg = CopilotMessage(
             id=reply_id,
             session_id=session_id,
             role='assistant',
             content=reply_text,
-            tool_runs=[r.model_dump(mode='json') for r in tool_runs],
+            tool_runs=records,
             proposed_ticket_id=created_ticket_ids[-1] if created_ticket_ids else None,
             duration_ms=total_ms,
         )

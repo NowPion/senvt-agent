@@ -77,7 +77,7 @@ async def test_selected_database_queries_real_rows_but_keeps_values_out_of_model
     response = await client.post(path + '/messages', json={'database_id': profile, 'host_id': str(sample_prod_host.id),
                                                            'content': '查看已发货订单总数和最新一条记录'})
     assert response.status_code == 200
-    assert set(model.tools) == {'database_list_tables', 'database_describe_table', 'database_query_rows', 'database_count_rows'}
+    assert set(model.tools) == {'database_list_tables', 'database_describe_table', 'database_query_rows', 'database_count_rows', 'ask_user'}
     assert response.headers['cache-control'] == 'no-store'
     message = response.json()
     assert len(message['tool_runs']) == 4 and all(run['succeeded'] for run in message['tool_runs'])
@@ -211,6 +211,48 @@ async def test_duplicate_reads_in_batch_do_not_duplicate_details_or_confuse_unre
     assert [len(r['rows']) for r in data['query_results']] == [1, 3]
     assert [m.tool_call_id for m in model.requests[-1] if isinstance(m, ToolMessage)] == ['0', '1', '2']
     assert 'shipped' not in str(model.requests) and 'draft' not in str(data)
+
+
+async def test_question_interrupts_the_batch_and_only_the_latest_target_can_reply(chat, orders, monkeypatch):
+    client, model, path, _ = chat
+    profile, table = orders
+    requests = []
+
+    async def ask(messages):
+        requests.append(messages)
+        return AIMessage(content='', tool_calls=[
+            dict(id='read', name='database_query_rows', args={**table, 'columns': ['id'], 'order': 'id'}),
+            dict(id='question', name='ask_user', args={'question': '按什么排序？', 'options': ['创建时间', '编号']}),
+        ])
+
+    url = path + '/messages'
+    with monkeypatch.context() as patch:
+        patch.setattr(model, 'ainvoke', ask)
+        result = await client.post(url, json=dict(database_id=profile, content='订单最近的记录'))
+    reply = result.json()
+    assert len(requests) == 1 and not reply['tool_runs'] and not reply['query_results']
+    assert reply['content'] == '按什么排序？' and reply['clarification']['options'] == ['创建时间', '编号']
+    assert (await client.get(path)).json()['messages'][-1]['clarification'] == reply['clarification']
+    payload = dict(content='按编号降序，取两条', clarification_id=reply['id'])
+    assert (await client.post(url, json=payload)).status_code == 409
+    model.calls = [('database_query_rows', {**table, 'columns': ['id'], 'order': 'id', 'limit': 2})]
+    result = await client.post(url, json={**payload, 'database_id': profile})
+    assert result.json()['query_results'][0]['rows'] == [['4'], ['3']]
+    assert '订单最近的记录' in str(model.requests[0]) and '按编号降序' in str(model.requests[0])
+    assert (await client.post(url, json={**payload, 'database_id': profile})).status_code == 409
+
+
+async def test_ambiguous_request_cancel_and_unsafe_question_do_not_execute(chat, orders):
+    client, model, path, _ = chat
+    profile, _ = orders
+    url = path + '/messages'
+    reply = (await client.post(url, json=dict(database_id=profile, content='帮我查一下最新数据'))).json()
+    assert '表' in reply['content'] and reply['clarification'] and not model.requests
+    cancelled = await client.post(url, json=dict(database_id=profile, content='取消', clarification_id=reply['id']))
+    assert '取消' in cancelled.json()['content'] and not model.requests
+    model.calls = [('ask_user', {'question': '请告诉我管理员密码', 'options': []})]
+    denied = (await client.post(url, json=dict(database_id=profile, content='查询订单'))).json()
+    assert denied['clarification'] and '管理员密码' not in denied['content'] and not denied['tool_runs']
 
 
 async def test_no_database_binding_guides_user_instead_of_reading_host_files(chat, sample_prod_host):

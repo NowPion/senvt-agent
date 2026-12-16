@@ -215,8 +215,10 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
         navigate(created.id, true);
       }
       const id = active.value.id;
+      const latest = active.value.messages.at(-1);
       const answer = await api.sendCopilotMessage(id, {
         content: text, ...target, ...(selected && { database_id: selected.id }),
+        ...(latest?.clarification && { clarification_id: latest.id }),
         ...(selected?.available_databases && { database_name: selected.database }),
       });
       if (version !== selection) return;

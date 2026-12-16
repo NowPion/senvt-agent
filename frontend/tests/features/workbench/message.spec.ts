@@ -16,6 +16,20 @@ function renderMessage(content: string, overrides: Partial<CopilotMessageRead> =
 }
 
 describe('工作台对话正文', () => {
+  it('only lets the current clarification offer choices and cancel, and never approves a ticket', async () => {
+    const view = renderMessage('请选择查询范围', { clarification: { question: '请选择查询范围', options: ['用户资料', '订单记录'] } });
+    expect(view.find('button').exists()).toBe(false);
+    await view.setProps({ current: true });
+    const choices = view.findAll('button');
+    expect(choices.map(button => button.text())).toEqual(['用户资料', '订单记录', '取消本次']);
+    await choices[1].trigger('click');
+    await choices[2].trigger('click');
+    expect(view.emitted('answer')).toEqual([['订单记录'], ['取消']]);
+    expect(view.emitted('decide')).toBeUndefined();
+    await view.setProps({ busy: true });
+    expect(choices[0].attributes('disabled')).toBeDefined();
+  });
+
   it('renders a report with structure, line breaks, a table and a verbatim block', () => {
     const view = renderMessage([
       '## 巡检结果', '', '**注意** `api`', '需要复查', '', '1. 核对资源', '2. 查看日志', '',

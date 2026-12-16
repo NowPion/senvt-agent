@@ -92,6 +92,12 @@ const unavailable = computed(() => (!active.value || requiresNewSession.value) &
   (!!appId.value && !apps.value.some((item) => item.id === appId.value))
 ));
 
+function answerQuestion(text: string) {
+  if (busy.value || targetChanged.value) return;
+  draft.value = text;
+  submit();
+}
+
 function submit(event?: KeyboardEvent) {
   if (!event?.isComposing && !unavailable.value) void send();
 }
@@ -189,7 +195,9 @@ function submit(event?: KeyboardEvent) {
             </button>
           </div>
         </div>
-        <CopilotMessage v-for="message in active?.messages" :key="message.id" :message="message" :now="now" :busy="busy || !!failedId || !!targetChanged" :deciding="deciding" @decide="decide" />
+        <CopilotMessage v-for="message in active?.messages" :key="message.id" :message="message" :now="now"
+          :current="message.id === active?.messages.at(-1)?.id" :busy="busy || !!failedId || !!targetChanged"
+          :deciding="deciding" @decide="decide" @answer="answerQuestion" />
         <p v-if="sending" class="user-message">{{ draft }}</p>
         <p v-if="sending || deciding || (loading && active)" class="muted text-sm" role="status">
           {{ sending ? '正在等待回复…' : deciding ? '正在提交决定，请勿重复操作…' : '正在同步消息…' }}

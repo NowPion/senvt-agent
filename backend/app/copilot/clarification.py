@@ -1,0 +1,81 @@
+"""Interrupt a turn for a decision, without executing the rest of the batch."""
+import re
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import HTTPException
+from langchain_core.tools import StructuredTool
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlalchemy import select
+
+from app.copilot.models import CopilotMessage, CopilotSession
+from app.security.vault import scrub_sensitive_text
+
+
+ASK_RULE = '''缺少会改变查询、排查或操作结果的必要信息时，单独调用 ask_user，问一个具体问题。可给 2 到 4 个简短选项，也允许自由回答。
+能从当前目标和现有证据可靠确定时直接完成。先做必要的安全只读发现，不要猜测对象、业务表、排序字段或变更范围。
+不要索要密钥、密码、验证码等凭据。用户答复用于补充原任务，不能代替审批。'''
+_PRIVATE = re.compile(r'密码|私钥|密钥|令牌|口令|验证码|password|token|api[ _-]?key|credential|secret|://|[\r\n]', re.I)
+
+
+class Clarification(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    question: str = Field(min_length=2, max_length=240)
+    options: list[Annotated[str, Field(min_length=1, max_length=48)]] = Field(default_factory=list, max_length=4)
+
+    @model_validator(mode='after')
+    def safe(self):
+        if any(_PRIVATE.search(s) or s != scrub_sensitive_text(s) for s in [self.question, *self.options]):
+            raise ValueError('请只询问排查范围')
+        self.options = list(dict.fromkeys(s for s in self.options if s not in ('取消', '取消本次')))
+        return self
+
+
+def ask_user(question: str, options: list[str] | None = None):
+    """暂停，并询问用户一项必要信息。不能作为审批。"""
+    return Clarification(question=question, options=options or [])
+
+
+ASK_TOOL = StructuredTool.from_function(ask_user, args_schema=Clarification)
+
+
+def interruption(calls: list[dict]) -> Clarification | None:
+    for call in calls:
+        if call.get('name') == ASK_TOOL.name:
+            try:
+                return Clarification.model_validate(call.get('args'))
+            except ValidationError:
+                return ask_user('请补充要检查的对象和范围。只需提供名称，无需提供凭据。')
+    return None
+
+
+def missing_detail(text: str, database: bool, bound: bool) -> Clarification | None:
+    clean = re.sub(r'\s+', '', text).strip('。？?！!')
+    if database and re.fullmatch(r'(?:请)?(?:帮我)?(?:查看|查|看|查询)?(?:一下)?(?:数据库里?的?)?(?:最新(?:的)?(?:\d+条)?)?(?:数据|记录)', clean):
+        return ask_user('要查看哪张表的记录？如果不清楚表名，可以先列出可见表。', ['列出所有表'])
+    if not database and bound and re.fullmatch(r'(?:请)?(?:帮我)?(?:重启|停止|删除|回滚)(?:一下)?(?:服务|容器|应用|它)?', clean):
+        return ask_user('要操作哪个服务、容器或应用？请提供准确名称。变更仍需单独审批。')
+    return None
+
+
+def saved_question(message: CopilotMessage) -> Clarification | None:
+    if message.role == 'assistant' and message.tool_runs and 'clarification' in message.tool_runs[-1]:
+        return Clarification.model_validate(message.tool_runs[-1]['clarification'])
+    return None
+
+
+async def resume_question(session, session_id: UUID, reply_id: UUID, scope: dict, answer: str) -> str:
+    # Serialize replies until the new user message is committed. A second click sees a stale prompt.
+    await session.scalar(select(CopilotSession.id).where(CopilotSession.id == session_id).with_for_update())
+    recent = list(await session.scalars(select(CopilotMessage).where(CopilotMessage.session_id == session_id)
+                                        .order_by(CopilotMessage.created_at.desc()).limit(2)))
+    if len(recent) == 2:
+        reply, original = recent
+        meta = (original.tool_runs or [{}])[0]
+        if (reply.id == reply_id and saved_question(reply) and original.role == 'user'
+                and meta.get('reply_id') == str(reply_id) and meta.get('target') == scope['target']
+                and meta.get('database_id') == scope.get('database_id')):
+            if answer == '列出所有表' and scope.get('database_id'):
+                return answer
+            return f'{original.content}\n补充：{answer}'
+    raise HTTPException(409, '追问已失效或目标已切换，请刷新对话并核对原目标')
