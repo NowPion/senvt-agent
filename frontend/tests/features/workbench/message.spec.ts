@@ -16,6 +16,26 @@ function renderMessage(content: string, overrides: Partial<CopilotMessageRead> =
 }
 
 describe('工作台对话正文', () => {
+  it('only offers manual memory entry for eligible assistant replies and keeps references plain text', async () => {
+    const memory_target = { label: '订单库', database: true, can_save_case: false };
+    const memory_refs = [{ id: 'ref', kind: 'term' as const, topic: '<img src=x>**金额**' }];
+    const save = 'button[aria-label="纠正 / 记住"]';
+    expect(renderMessage('旧回复').find(save).exists()).toBe(false);
+    expect(renderMessage('无目标', { memory_target: null }).find(save).exists()).toBe(false);
+    const user = renderMessage('提问', { role: 'user', memory_target, memory_refs });
+    expect(user.text()).toBe('提问');
+    expect(user.find('button').exists()).toBe(false);
+
+    const view = renderMessage('仅显示摘要', { memory_target, memory_refs });
+    expect(view.text()).toContain('纠正 / 记住');
+    expect(view.text()).toMatch(/本轮.*历史参考.*非实时证据/);
+    const reference = view.get('[aria-label="本轮历史参考"]');
+    expect(reference.text()).toContain('业务术语');
+    expect(reference.text()).toContain(memory_refs[0].topic);
+    expect(reference.find('img, strong, a').exists()).toBe(false);
+    await view.setProps({ busy: true });
+    expect(view.get(save).attributes('disabled')).toBeDefined();
+  });
   it('only lets the current clarification offer choices and cancel, and never approves a ticket', async () => {
     const view = renderMessage('请选择查询范围', { clarification: { question: '请选择查询范围', options: ['用户资料', '订单记录'] } });
     expect(view.find('button').exists()).toBe(false);

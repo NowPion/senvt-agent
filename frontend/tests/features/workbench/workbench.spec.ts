@@ -539,6 +539,221 @@ describe('copilot read-only database scope', () => {
   });
 });
 
+describe('工作台长期记忆', () => {
+  const target = { label: '网关主机', database: false, can_save_case: false };
+  const note = {
+    id: 'm1', kind: 'note', topic: '支付网关', detail: '先检查入口延迟', target_label: target.label,
+    source_id: 'ans-1', session_id: session.id, updated_at: timestamp, schema_name: null, table: null, column: null,
+  };
+  const term = {
+    ...note, id: 'm2', kind: 'term', topic: '订单金额', detail: '金额以分为单位', target_label: '订单库',
+    schema_name: 'public', table: 'orders', column: 'amount', source_id: 'ans-2', session_id: 's2',
+  };
+  const request = vi.fn<typeof fetch>();
+  const remember = 'input[aria-label="参考历史工具"]';
+  const kind = 'select[aria-label="记忆类型"]';
+  const topic = 'input[aria-label="记忆主题"]';
+  const detail = 'textarea[aria-label="记忆内容"]';
+  const createPath = '/api/v1/copilot/sessions/s1/messages/ans-1/memories';
+  const listPath = '/api/v1/copilot/memories';
+  let wrapper: VueWrapper;
+  beforeEach(() => {
+    vi.stubGlobal('fetch', request.mockReset().mockRejectedValue(new Error('意外的网络请求')));
+  });
+  afterEach(() => {
+    wrapper?.unmount();
+    localStorage.removeItem('senvt.copilot.remember');
+  });
+
+  async function visit(messages: CopilotMessageRead[] = []) {
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages });
+    ({ wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1'));
+    expect(request).not.toHaveBeenCalled();
+  }
+  async function click(label: string) {
+    const button = wrapper.find(`button[aria-label="${label}"]`);
+    expect(button.exists(), label).toBe(true);
+    await button.trigger('click');
+    await flushPromises();
+  }
+  async function start(source = target) {
+    await visit([{ ...reply('ans-1'), content: '不应复制的回复', memory_target: source,
+      tool_runs: [{ tool_name: 'check', output: '不应复制的原文', args: {}, succeeded: true, duration_ms: 10 }] }]);
+    await click('纠正 / 记住');
+  }
+  async function fill(subject: string, text: string) {
+    await wrapper.get(topic).setValue(subject);
+    await wrapper.get(detail).setValue(text);
+  }
+  async function submit() {
+    await wrapper.get('form').trigger('submit');
+    await flushPromises();
+  }
+  function expectWrite(index: number, path: string, method: string, body: object) {
+    const [url, init] = request.mock.calls[index];
+    expect([url, init?.method, JSON.parse(String(init?.body))]).toEqual([path, method, body]);
+  }
+
+  it('only requests recall when enabled and retains live references through a lagging sync', async () => {
+    await visit();
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValueOnce(reply('first')).mockResolvedValue({ ...reply('live'), memory_target: target,
+      memory_refs: [{ id: 'm2', kind: 'term', topic: term.topic }] });
+    expect(wrapper.get<HTMLInputElement>(remember).element.checked).toBe(false);
+    await ask(wrapper, '检查网关');
+    expect(send.mock.calls[0][1]).not.toHaveProperty('remember');
+    expect(wrapper.get('.composer').text()).toMatch(/模型.*长期记忆.*近 30 天.*成功.*工具名/);
+    await wrapper.get(remember).setValue(true);
+    await ask(wrapper, '核对金额');
+    expect(send.mock.calls[1][1]).toEqual({ content: '核对金额', host_id: 'h1', app_id: null, remember: true });
+    expect(localStorage.getItem('senvt.copilot.remember')).toBe('true');
+    expect(request).not.toHaveBeenCalled();
+    request.mockResolvedValueOnce(Response.json([note, term]));
+    await wrapper.get('[aria-label="本轮历史参考"] button').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[role="dialog"]').text()).toContain(term.detail);
+    expect(wrapper.get('[role="dialog"]').text()).not.toContain(note.detail);
+    await click('查看全部记忆');
+    expect(wrapper.get('[role="dialog"]').text()).toContain(note.detail);
+  });
+
+  it('starts blank, validates trimmed input, handles a conflict and posts only the manual correction once', async () => {
+    await start();
+    const dialog = wrapper.get('[role="dialog"]');
+    expect(dialog.text()).toContain(target.label);
+    expect(dialog.text()).toMatch(/非敏感.*不会自动保存.*原文/);
+    expect(dialog.text()).toMatch(/删除来源会话.*记忆/);
+    expect(dialog.text()).toContain('通用偏好');
+    expect(dialog.text()).not.toContain('不应复制');
+    expect(wrapper.get<HTMLInputElement>(topic).element.value).toBe('');
+    expect(wrapper.get<HTMLTextAreaElement>(detail).element.value).toBe('');
+    expect(wrapper.get(kind).findAll('option').map(o => o.attributes('value'))).toEqual(['note', 'correction']);
+    for (const [subject, text] of [[' 甲 ', '说明'], ['主题', ' 一 '], ['a'.repeat(49), '说明'], ['主题', 'x'.repeat(241)]]) {
+      await fill(subject, text);
+      await submit();
+    }
+    expect(request).not.toHaveBeenCalled();
+    await fill(' 支付网关 ', ' 先核对时区 ');
+    request.mockResolvedValueOnce(Response.json({ detail: '已存在' }, { status: 409 }));
+    await submit();
+    expectWrite(0, createPath, 'POST', { kind: 'note', topic: note.topic, detail: '先核对时区' });
+    expect(dialog.get('[role="alert"]').text()).toContain('同主题');
+    await wrapper.get(kind).setValue('correction');
+    expect(dialog.text()).toMatch(/替换.*同一目标.*同主题.*备注.*纠正/);
+    let finish!: (response: Response) => void;
+    request.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await submit();
+    await submit();
+    expect(request).toHaveBeenCalledTimes(2);
+    expectWrite(1, createPath, 'POST', { kind: 'correction', topic: note.topic, detail: '先核对时区' });
+    finish(Response.json({ ...note, kind: 'correction' }, { status: 201 }));
+    await flushPromises();
+    expect(wrapper.find('form').exists()).toBe(false);
+    expect(wrapper.get<HTMLInputElement>(remember).element.checked).toBe(false);
+  });
+
+  it('requires a database schema and table for terms, omits an empty column and excludes unsupported cases', async () => {
+    await start({ ...target, database: true });
+    expect(wrapper.get(kind).find('option[value="case"]').exists()).toBe(false);
+    await wrapper.get(kind).setValue('term');
+    expect(wrapper.get('form').text()).toMatch(/MySQL.*PostgreSQL/);
+    await fill(term.topic, term.detail);
+    await wrapper.get('input[aria-label="表名"]').setValue(' orders ');
+    await submit();
+    expect(request).not.toHaveBeenCalled();
+    await wrapper.get('input[aria-label="模式名"]').setValue(' public ');
+    request.mockResolvedValueOnce(Response.json({ ...term, column: null }, { status: 201 }));
+    await submit();
+    expectWrite(0, createPath, 'POST', { kind: 'term', topic: term.topic, detail: term.detail, schema_name: 'public', table: 'orders' });
+  });
+
+  it('requires manual case confirmation and never carries physical fields across types', async () => {
+    await start({ ...target, database: true, can_save_case: true });
+    await wrapper.get(kind).setValue('term');
+    await wrapper.get('input[aria-label="模式名"]').setValue('public');
+    await wrapper.get('input[aria-label="表名"]').setValue('orders');
+    await wrapper.get('input[aria-label="列名"]').setValue('amount');
+    await wrapper.get(kind).setValue('case');
+    await fill('入口超时', '已核实为下游限流');
+    await submit();
+    expect(request).not.toHaveBeenCalled();
+    await wrapper.get('input[aria-label="已人工确认故障经验"]').setValue(true);
+    request.mockResolvedValueOnce(Response.json({ ...note, kind: 'case' }, { status: 201 }));
+    await submit();
+    expectWrite(0, createPath, 'POST', { kind: 'case', topic: '入口超时', detail: '已核实为下游限流' });
+  });
+
+  it('loads all targets on demand, retries, searches locally and edits a fixed type with only writable fields', async () => {
+    await visit();
+    request.mockRejectedValueOnce(new Error('网络中断')).mockResolvedValueOnce(Response.json([note, term]));
+    await click('管理记忆');
+    const dialog = wrapper.get('[role="dialog"]');
+    expect(request.mock.calls[0][0]).toBe(listPath);
+    expect(dialog.get('[role="alert"]').text()).toContain('网络中断');
+    await click('重试加载记忆');
+    for (const text of [note.target_label, session.title, note.source_id, term.target_label, term.session_id, term.source_id, 'public.orders.amount']) {
+      expect(dialog.text()).toContain(text);
+    }
+    const search = dialog.get('input[aria-label="搜索记忆"]');
+    for (const filter of ['订单金额', '以分', '订单库', 'ans-2', 'AMOUNT']) {
+      await search.setValue(filter);
+      expect(dialog.text()).toContain(term.detail);
+      expect(dialog.text()).not.toContain(note.detail);
+    }
+    expect(request).toHaveBeenCalledTimes(2);
+    await click('编辑记忆 订单金额');
+    expect(wrapper.find(`${kind}:enabled`).exists()).toBe(false);
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="列名"]').element.value).toBe('amount');
+    await wrapper.get(detail).setValue('单位是元');
+    request.mockResolvedValueOnce(Response.json({ ...term, detail: '单位是元' }));
+    await submit();
+    expectWrite(2, `${listPath}/m2`, 'PUT', {
+      kind: 'term', topic: term.topic, detail: '单位是元', schema_name: 'public', table: 'orders', column: 'amount',
+    });
+    expect(dialog.text()).toContain('单位是元');
+    expect(dialog.text()).not.toContain(term.detail);
+  });
+
+  it('does not present an edited entry as the original reference or mislabel a route change', async () => {
+    await visit([{ ...reply('ans-1'), memory_target: target, memory_refs: [{ id: term.id, kind: 'term', topic: term.topic }] }]);
+    request.mockResolvedValueOnce(Response.json([term]));
+    await click('管理记忆 业务术语 订单金额');
+    await click('编辑记忆 订单金额');
+    await wrapper.get(detail).setValue('调整单位为元');
+    request.mockResolvedValueOnce(Response.json({ detail: '数据库目标已改变，请重新选库并提问' }, { status: 409 }));
+    await submit();
+    expect(wrapper.get('[role="alert"]').text()).toContain('数据库目标已改变');
+    expect(wrapper.find('[aria-label="本轮历史参考"]').exists()).toBe(true);
+    request.mockResolvedValueOnce(Response.json({ ...term, detail: '调整单位为元' }));
+    await submit();
+    expect(wrapper.find('[aria-label="本轮历史参考"]').exists()).toBe(false);
+    expect(wrapper.get('[role="dialog"]').text()).not.toContain('本轮引用的记忆');
+  });
+
+  it('confirms deletion, preserves failed rows and blocks duplicate requests until the 204', async () => {
+    await visit();
+    request.mockResolvedValueOnce(Response.json([note])).mockRejectedValueOnce(new Error('删除失败'));
+    await click('管理记忆');
+    await click('删除记忆 支付网关');
+    await click('取消删除');
+    expect(request).toHaveBeenCalledTimes(1);
+    await click('删除记忆 支付网关');
+    await click('确认删除记忆');
+    const dialog = wrapper.get('[role="dialog"]');
+    expect(dialog.get('[role="alert"]').text()).toContain('删除失败');
+    expect(dialog.text()).toContain(note.detail);
+    let finish!: (response: Response) => void;
+    request.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await click('确认删除记忆');
+    await click('确认删除记忆');
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(request).toHaveBeenLastCalledWith(`${listPath}/m1`, expect.objectContaining({ method: 'DELETE' }));
+    finish(new Response(null, { status: 204 }));
+    await flushPromises();
+    expect(dialog.text()).toContain('暂无记忆');
+    expect(dialog.text()).not.toContain(note.detail);
+  });
+});
+
 describe('workbench selection and resumption', () => {
   it('keeps a host link editable even when a previous session arrives late', async () => {
     let sessionReady = false;

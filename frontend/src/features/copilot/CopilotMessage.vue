@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { formatDuration, localTime, ticketNames, toolLabel } from '../incidents/labels';
-import type { CopilotMessageRead, ProposedTicketRead } from './types';
+import { memoryLabels, type CopilotMessageRead, type MemorySource, type ProposedTicketRead } from './types';
 import AssistantReply from './AssistantReply.vue';
 
 const props = defineProps<{ message: CopilotMessageRead; busy: boolean; deciding: string; now: number; current?: boolean }>();
-defineEmits<{ decide: [ticket: ProposedTicketRead, approve: boolean]; answer: [text: string] }>();
+defineEmits<{
+  decide: [ticket: ProposedTicketRead, approve: boolean];
+  answer: [text: string];
+  remember: [source: MemorySource];
+  reference: [id: string];
+}>();
 const expanded = ref(false);
 const ticket = computed(() => props.message.proposed_ticket);
 const expired = computed(() => ticket.value && Date.parse(ticket.value.expires_at) <= props.now);
@@ -106,11 +111,26 @@ function stepStatus(role: string) {
         </p>
         <pre v-if="ticket.execution_output" class="code-panel">{{ ticket.execution_output }}</pre>
       </section>
+      <div v-if="message.memory_target || message.memory_refs?.length" class="memory-actions flex flex-wrap items-center gap-x-4 text-xs">
+        <button v-if="message.memory_target" type="button" aria-label="纠正 / 记住" aria-haspopup="dialog" :disabled="busy"
+          @click="$emit('remember', { sessionId: message.session_id, messageId: message.id, target: message.memory_target })">纠正 / 记住</button>
+        <div v-if="message.memory_refs?.length" role="group" aria-label="本轮历史参考" class="muted flex min-w-0 flex-wrap items-center gap-x-3">
+          <span>本轮历史参考（非实时证据）</span>
+          <button v-for="item in message.memory_refs" :key="item.id" type="button" aria-haspopup="dialog"
+            :aria-label="`管理记忆 ${memoryLabels[item.kind]} ${item.topic}`" @click="$emit('reference', item.id)">
+            {{ memoryLabels[item.kind] }} · {{ item.topic }}
+          </button>
+        </div>
+      </div>
     </template>
   </article>
 </template>
 
 <style scoped>
+.memory-actions button { min-height:28px; color:var(--accent); text-align:left; overflow-wrap:anywhere }
+.memory-actions button:hover { text-decoration:underline }
+.memory-actions button:disabled { color:var(--muted) }
+@media (max-width:767px), (pointer:coarse) { .memory-actions button { min-height:44px } }
 .query-scroll { max-width:100%; overflow-x:auto; overscroll-behavior-x:contain; border:1px solid var(--line); border-radius:var(--control-radius) }
 .query-scroll:focus-visible { outline-offset:-3px }
 table { min-width:100%; border-collapse:collapse; text-align:left }

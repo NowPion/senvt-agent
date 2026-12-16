@@ -45,11 +45,47 @@ export interface CopilotQueryResult {
   truncated: boolean;
 }
 
+export const memoryLabels = { note: '长期备注', correction: '纠正', case: '故障经验', term: '业务术语' } as const;
+export type MemoryKind = keyof typeof memoryLabels;
+
+export interface MemoryTarget {
+  label: string;
+  database: boolean;
+  can_save_case: boolean;
+}
+
+export interface MemorySource {
+  sessionId: string;
+  messageId: string;
+  target: MemoryTarget;
+}
+
+export interface MemoryItem {
+  id: string;
+  kind: MemoryKind;
+  topic: string;
+  detail: string;
+  source_id: string;
+  session_id: string;
+  target_label: string;
+  updated_at: string;
+  schema_name?: string | null;
+  table?: string | null;
+  column?: string | null;
+}
+
+export type MemoryInput = { topic: string; detail: string } & (
+  | { kind: 'term'; schema_name: string; table: string; column?: string }
+  | { kind: Exclude<MemoryKind, 'term'> }
+);
+
 export interface CopilotMessageRead {
   id: string;
   session_id: string;
   role: 'user' | 'assistant';
   content: string;
+  memory_target?: MemoryTarget | null;
+  memory_refs?: Pick<MemoryItem, 'id' | 'kind' | 'topic'>[];
   query_results?: CopilotQueryResult[];
   clarification?: { question: string; options: string[] } | null;
   task?: {

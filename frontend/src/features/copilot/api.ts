@@ -1,7 +1,15 @@
 import { request, requestVoid } from '../../shared/api/http';
-import type { ProposedTicketRead, CopilotSessionRead, CopilotMessageRead, CopilotSessionDetailRead } from './types';
+import type { ProposedTicketRead, CopilotSessionRead, CopilotMessageRead, CopilotSessionDetailRead, MemoryInput, MemoryItem } from './types';
 
 export const copilotApi = {
+  listCopilotMemories: () => request<MemoryItem[]>('/api/v1/copilot/memories'),
+  createCopilotMemory: (sessionId: string, messageId: string, payload: MemoryInput) =>
+    request<MemoryItem>(`/api/v1/copilot/sessions/${sessionId}/messages/${messageId}/memories`, {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
+  updateCopilotMemory: (id: string, payload: MemoryInput) =>
+    request<MemoryItem>(`/api/v1/copilot/memories/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteCopilotMemory: (id: string) => requestVoid(`/api/v1/copilot/memories/${id}`, { method: 'DELETE' }),
   listCopilotSessions: () => request<CopilotSessionRead[]>('/api/v1/copilot/sessions'),
   createCopilotSession: (payload: {
     title?: string;

@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch, type DirectiveBinding } from 'vue';
+import { computed, nextTick, ref, shallowRef, watch, type DirectiveBinding } from 'vue';
 import { connectionLabel, engines } from '../databases/api';
 import { localTime } from '../incidents/labels';
 import { useTargets } from '../incidents/useTargets';
 import { useConversation, type ChatLink } from './useConversation';
+import type { MemorySource } from './types';
 import CopilotMessage from './CopilotMessage.vue';
+import MemoryDialog from './MemoryDialog.vue';
 import AppIcon from '../../shared/AppIcon.vue';
 
 const props = defineProps<ChatLink>();
@@ -51,6 +53,13 @@ const prompts = [
 ] as const;
 const databasePrompts = [latest, { icon: 'chart', label: '统计 orders 表中 status 为 pending 的记录数' }] as const;
 const historyOpen = ref(true);
+const memory = shallowRef<{ source?: MemorySource; referenceId?: string }>();
+watch(() => active.value?.id, () => { memory.value = undefined; });
+function invalidateReference(id: string) {
+  for (const message of active.value?.messages ?? []) {
+    if (message.memory_refs?.length) message.memory_refs = message.memory_refs.filter(ref => ref.id !== id);
+  }
+}
 const historyAction = computed(() => historyOpen.value ? '收起历史对话' : '展开历史对话');
 const scrollArea = ref<HTMLElement>();
 const now = ref(Date.now());
@@ -155,7 +164,7 @@ function submit(event?: KeyboardEvent) {
               <span class="block truncate font-medium" :title="session.title">{{ session.title }}</span>
               <time class="muted mt-1 block text-xs">{{ localTime(session.updated_at) }}</time>
             </button>
-            <el-popconfirm title="删除这段对话及其消息？" confirm-button-text="删除" cancel-button-text="保留" @confirm="remove(session.id)">
+            <el-popconfirm title="删除这段对话及其消息？以这段对话为来源的长期记忆也会一并删除。" width="248" confirm-button-text="删除" cancel-button-text="保留" @confirm="remove(session.id)">
               <template #reference>
                 <el-button text size="small" :aria-label="`删除对话 ${session.title}`" :loading="deleting === session.id" :disabled="!!deleting || busy">删除</el-button>
               </template>
@@ -236,8 +245,9 @@ function submit(event?: KeyboardEvent) {
           </div>
         </div>
         <CopilotMessage v-for="message in active?.messages" :key="message.id" :message="message" :now="now"
-          :current="message.id === active?.messages.at(-1)?.id" :busy="busy || !!failedId || !!targetChanged"
-          :deciding="deciding" @decide="decide" @answer="answerQuestion" />
+          :current="message.id === active?.messages.at(-1)?.id" :busy="busy || !!failedId || !!targetChanged || !!deleting"
+          :deciding="deciding" @decide="decide" @answer="answerQuestion"
+          @remember="memory = { source: $event }" @reference="memory = { referenceId: $event }" />
         <p v-if="sending" class="user-message">{{ draft }}</p>
         <div v-if="sending && progress" class="flex flex-wrap items-center gap-2 text-sm" role="status">
           <span>已核实 {{ progress.verified }} / {{ progress.total }}</span>
@@ -268,9 +278,14 @@ function submit(event?: KeyboardEvent) {
               <select v-model="style" aria-label="回答偏好" class="mode" :disabled="busy">
                 <option value="default">默认</option><option value="brief">简短</option><option value="detailed">详细</option>
               </select>
-              <label class="flex items-center gap-1"><input v-model="remember" type="checkbox" aria-label="参考历史工具" :disabled="busy" />参考同一目标近 30 天成功用过的工具名</label>
+              <label class="flex items-center gap-2">
+                <input v-model="remember" type="checkbox" aria-label="参考历史工具" aria-describedby="copilot-recall" :disabled="busy" />
+                <span id="copilot-recall">启用后，向模型提供同一目标的相关长期记忆和近 30 天成功用过的工具名</span>
+              </label>
             </div>
           </details>
+          <button type="button" class="mode" aria-label="管理记忆" aria-haspopup="dialog" :disabled="busy || !!deleting"
+            @click="memory = {}">管理记忆</button>
         </div>
         <div class="flex items-center gap-2">
           <el-input v-model="draft" data-testid="copilot-input" placeholder="输入问题或指令" aria-label="消息内容" :disabled="busy || !!failedId" @keydown.enter="submit" />
@@ -278,6 +293,7 @@ function submit(event?: KeyboardEvent) {
         </div>
       </div>
     </section>
+    <MemoryDialog v-if="memory" v-bind="memory" :sessions="sessions" @changed="invalidateReference" @close="memory = undefined" />
   </div>
 </template>
 

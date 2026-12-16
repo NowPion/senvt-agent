@@ -24,13 +24,15 @@ function sameDatabase(before?: DatabaseProfile, after?: DatabaseProfile) {
 
 // Never take rows from history. Only an automatic sync can carry this page's POST results forward.
 function sessionMessages(detail: CopilotSessionDetailRead, live: CopilotMessageRead[] = []) {
-  const pending = new Map(live.filter(message => message.session_id === detail.id && message.query_results?.length)
+  const pending = new Map(live.filter(message => message.session_id === detail.id && message.role === 'assistant' &&
+    (message.query_results?.length || message.memory_target || message.memory_refs?.length))
     .map(message => [message.id, message]));
   const messages = detail.messages.map(({ query_results, ...message }) => {
     const posted = pending.get(message.id);
     pending.delete(message.id);
-    return posted && message.role === 'assistant' && message.session_id === detail.id
-      ? { ...message, query_results: posted.query_results } : message;
+    if (!posted || message.role !== 'assistant' || message.session_id !== detail.id) return message;
+    // Keep live metadata if an older snapshot omits it. Explicit null/empty values take precedence.
+    return { memory_target: posted.memory_target, memory_refs: posted.memory_refs, ...message, query_results: posted.query_results };
   });
   // The GET snapshot can still lag behind the last reply.
   return [...messages, ...pending.values()];
