@@ -4,7 +4,7 @@ import time
 from typing import Any
 from uuid import UUID
 
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -96,6 +96,83 @@ async def invoke_structured(
     return fallback_factory(raw_text)
 
 
+def _error(call_id, reason):
+    return ToolMessage(tool_call_id=call_id, status='error', content=sanitize_and_wrap_tool_output(reason))
+
+
+async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blocked=None, finished=None,
+                    replay_args=None, error_text=str, rejected=None, reuse_reads=False) -> str:
+    """One protocol for chat and specialists. Policies own the scope, audit and stop conditions."""
+    registry = {t.name: t for t in tools}
+    bound = llm.bind_tools(list(registry.values())) if registry else llm
+    seen = set()
+    cached: dict[tuple[str, str], str] = {}
+    while budget > 0:
+        response = await bound.ainvoke(messages)
+        calls = getattr(response, 'tool_calls', None) or []
+        invalid = getattr(response, 'invalid_tool_calls', None) or []
+        if not calls and not invalid:
+            return response.text.strip()
+        if interrupt and (answer := interrupt([*calls, *invalid])):
+            return answer
+        ids = [call.get('id') for call in (*calls, *invalid)]
+        if any(not isinstance(i, str) or not i.strip() for i in ids) or len(set(ids)) != len(ids) or seen.intersection(ids):
+            if rejected:
+                rejected('invalid_batch')
+            return '工具调用 ID 缺失或重复，本批次未执行。请重新发起请求。'
+        seen.update(ids)
+        # Pair every call even when malformed or over budget. Never replay raw parser errors.
+        replay = []
+        for call in calls:
+            tool = registry.get(call['name'])
+            args = call.get('args') or {}
+            safe = replay_args(tool, args) if replay_args else args
+            replay.append({**call, 'args': safe if tool else {}})
+        messages.append(AIMessage(content='', tool_calls=replay, invalid_tool_calls=[
+            {'id': c['id'], 'name': c.get('name') or 'invalid_tool', 'args': '{}', 'error': None} for c in invalid
+        ]))
+        for call in calls:
+            name, args, cid = call['name'], call.get('args') or {}, call['id']
+            if not budget:
+                messages.append(_error(cid, '已达到单轮最大工具调用次数上限，本次未执行。'))
+                if rejected:
+                    rejected('budget')
+                continue
+            budget -= 1
+            if blocked and (reason := blocked(name)):
+                messages.append(_error(cid, reason))
+                continue
+            tool = registry.get(name)
+            if reuse_reads:
+                key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+                if key in cached:
+                    messages.append(ToolMessage(tool_call_id=cid, content=cached[key]))
+                    continue
+            before = time.perf_counter()
+            if tool is None:
+                result = _error(cid, f'未知工具：{name}')
+            else:
+                try:
+                    output = _ensure_wrapped_tool_output(str(await tool.ainvoke(args)))
+                    result = ToolMessage(tool_call_id=cid, content=output)
+                    if reuse_reads and _unwrap_tool_output(output):
+                        cached[key] = output
+                except Exception as exc:
+                    result = _error(cid, f'工具执行失败：{error_text(exc)}')
+            duration = max(1, int((time.perf_counter() - before) * 1000))
+            record(name, tool, args, result.status == 'success', _unwrap_tool_output(result.content), duration)
+            messages.append(result)
+        for call in invalid:
+            messages.append(_error(call['id'], '工具参数不是有效的 JSON，本次未执行。'))
+            if rejected:
+                rejected('invalid_tool')
+        if not calls:
+            break
+        if not invalid and finished and (answer := finished()):
+            return answer
+    return ''
+
+
 async def execute_bounded_tool_loop(
     *,
     llm: Any,
@@ -111,52 +188,25 @@ async def execute_bounded_tool_loop(
         SystemMessage(content=system_prompt),
         HumanMessage(content=json.dumps(user_payload, ensure_ascii=False)),
     ]
-    tool_map = {t.name: t for t in tools}
-    calls_used = 0
     used_tools: list[str] = []
     collected_outputs: list[str] = []
 
-    if tool_map:
-        bound = llm.bind_tools(list(tool_map.values()))
-        while calls_used < max_tool_calls:
-            ai_msg = await bound.ainvoke(messages)
-            messages.append(ai_msg)
-            raw_calls = getattr(ai_msg, 'tool_calls', None) or []
-            if not raw_calls:
-                break
-            for call in raw_calls:
-                if calls_used >= max_tool_calls:
-                    messages.append(
-                        ToolMessage(
-                            tool_call_id=call['id'],
-                            content=sanitize_and_wrap_tool_output('[已达到单专家最大只读工具调用次数上限]'),
-                        )
-                    )
-                    continue
-                calls_used += 1
-                tool_name = call['name']
-                tool_obj = tool_map.get(tool_name)
-                before = time.perf_counter()
-                ok = False
-                if tool_obj is None:
-                    out = sanitize_and_wrap_tool_output(f'Unknown tool: {tool_name}')
-                else:
-                    try:
-                        out = _ensure_wrapped_tool_output(str(await tool_obj.ainvoke(call.get('args') or {})))
-                        ok = True
-                    except Exception as exc:
-                        out = sanitize_and_wrap_tool_output(f'Tool error: {exc}')
-                unwrapped = _unwrap_tool_output(out)
-                if observe:
-                    success = ok and bool(unwrapped)
-                    observe(tool_name if tool_obj else 'unknown', success,
-                            unwrapped[:1000] if success else '未取得有效结果',
-                            max(1, int((time.perf_counter() - before) * 1000)))
-                if ok and unwrapped:
-                    if tool_name not in used_tools:
-                        used_tools.append(tool_name)
-                    collected_outputs.append(f'[{tool_name}] {unwrapped[:400]}')
-                messages.append(ToolMessage(tool_call_id=call['id'], content=out, status='success' if ok else 'error'))
+    def record(name, tool, args, ok, output, duration):
+        if observe:
+            success = ok and bool(output)
+            observe(name if tool else 'unknown', success, output[:1000] if success else '未取得有效结果', duration)
+        if ok and output:
+            if name not in used_tools:
+                used_tools.append(name)
+            collected_outputs.append(f'[{name}] {output[:400]}')
+
+    def rejected(name):
+        if observe:
+            observe(name, False, '工具请求未执行', 0)
+
+    if tools:
+        await run_tools(llm=llm, messages=messages, tools=tools, budget=max_tool_calls,
+                        record=record, rejected=rejected)
 
     if not collected_outputs:
         return SpecialistEvidence(agent_role=role_label, tool_name=', '.join(used_tools) or 'readonly_inspect',

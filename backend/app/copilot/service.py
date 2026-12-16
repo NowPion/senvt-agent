@@ -5,7 +5,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_openai import ChatOpenAI
 from openai import OpenAIError
@@ -14,7 +14,7 @@ from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.backends import recovery_verifier
-from app.agents.tools import _ensure_wrapped_tool_output, _unwrap_tool_output, resolve_incident_datasource
+from app.agents.tools import _unwrap_tool_output, resolve_incident_datasource, run_tools
 from app.agents.prompts import UNTRUSTED_DATA_RULE
 from app.approvals.models import ApprovalTicket, AuditLog, TicketStatus
 from app.approvals.service import ApprovalService, StructuredActionPayload
@@ -36,7 +36,7 @@ from app.deployments.service import DeploymentService
 from app.gateway.executor import ControlledExecutor
 from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
-from app.gateway.policy import RemediationActionType, sanitize_and_wrap_tool_output
+from app.gateway.policy import RemediationActionType
 from app.security.vault import scrub_sensitive_text
 
 COPILOT_SYSTEM_PROMPT = f"""你是 senvt-agent 极速智能运维助手（Ops Copilot）。
@@ -69,10 +69,6 @@ async def _summarize(llm: Any, messages: list[Any], prompt: str) -> str:
         # Preserve collected results and any pending approval even if summarization fails.
         return ''
     return reply.text.strip()
-
-
-def _tool_error(call_id: str, reason: str) -> ToolMessage:
-    return ToolMessage(tool_call_id=call_id, status='error', content=sanitize_and_wrap_tool_output(reason))
 
 
 class ToolRunItem(BaseModel):
@@ -310,7 +306,7 @@ class CopilotService:
             try:
                 enum_type = RemediationActionType(action_type.strip())
             except ValueError as exc:
-                return f'Invalid action_type "{action_type}": {exc}'
+                raise ValueError('不支持该审批操作类型') from exc
 
             params: dict[str, Any] = {}
             if enum_type == RemediationActionType.DOCKER_RESTART_CONTAINER:
@@ -536,7 +532,7 @@ class CopilotService:
             scoped_history = _history_for_target([user_msg, *history])
             for h in reversed(scoped_history):
                 if h.role == 'user':
-                    messages.append(HumanMessage(content=h.content))
+                    messages.append(HumanMessage(content=goal if h is user_msg else h.content))
                 else:
                     extra = ''
                     if runs := [r for r in h.tool_runs or [] if 'tool_name' in r]:
@@ -544,115 +540,53 @@ class CopilotService:
                         extra = f'\n[历史工具结果摘要：{summary_runs}]'
                     messages.append(AIMessage(content=f'{h.content}{extra}'))
 
-            tool_map = {t.name: t for t in tools}
-            bound = llm.bind_tools(tools) if tools else llm
-            calls_used = 0
-            seen_ids: set[str] = set()
-            last_text = ''
+            def interrupt(calls):
+                nonlocal question
+                if pending := interruption(calls):
+                    if created_ticket_ids:
+                        return '本轮已有待审批工单，尚未执行变更。请先核对工单。'
+                    question = pending
+                    return question.question
+
+            def blocked(name):
+                if name == 'propose_remediation_action' and created_ticket_ids:
+                    return '本轮已生成审批工单，本次未执行。'
+
+            def replay(tool, args):
+                if database:
+                    return database.audit(tool, args, for_model=True)
+                return args if tool and tool.name not in container_tools else {}
+
+            def error_text(exc):
+                if not database:
+                    return str(exc)
+                return exc.detail if isinstance(exc, HTTPException) else '请核对表名、字段、筛选条件或查询范围'
+
+            def record(name, tool, args, ok, output, duration):
+                if database:
+                    args = database.audit(tool, args)
+                elif not tool or (name in container_tools and not ok):
+                    args = {}
+                tool_runs.append(ToolRunItem(tool_name=name, args=args, succeeded=ok, duration_ms=duration,
+                    target_host_id=chat_session.host_id if name in host_tools else None,
+                    output=scrub_sensitive_text(output)[:4000]))
+
+            def finished():
+                if database and database.answer and all(run.succeeded for run in tool_runs):
+                    return database.answer
+
             if database and len(scoped_history) > 1 and ambiguous_user_followup(clean_text, scoped_history[1].tool_runs or []):
                 question = ask_user('你想查看用户资料，还是这些用户的订单记录？', ['用户资料', '订单记录'])
                 last_text = question.question
-
-            while not last_text and calls_used < self.max_tool_calls:
+            else:
                 try:
-                    ai_msg = await bound.ainvoke(messages)
+                    last_text = await run_tools(llm=llm, tools=tools, messages=messages, budget=self.max_tool_calls,
+                        interrupt=interrupt, blocked=blocked, record=record, replay_args=replay,
+                        error_text=error_text, finished=finished)
                 except (OpenAIError, TimeoutError):
                     if not database or not tool_runs:
                         raise
-                    # A completed read must survive a model outage during the next step.
                     last_text = database.fallback() if database.results else '模型未能完成总结，请展开工具记录查看查询情况。'
-                    break
-                raw_calls = getattr(ai_msg, 'tool_calls', None) or []
-                invalid_calls = getattr(ai_msg, 'invalid_tool_calls', None) or []
-                if not raw_calls and not invalid_calls:
-                    last_text = ai_msg.text.strip()
-                    break
-
-                # Clarification is a control signal. Discard sibling calls, including proposed changes.
-                if pending := interruption([*raw_calls, *invalid_calls]):
-                    if not created_ticket_ids:
-                        question = pending
-                        last_text = question.question
-                    else:
-                        last_text = '本轮已有待审批工单，尚未执行变更。请先核对工单。'
-                    break
-
-                # Validate the entire batch before any side effects, including ticket creation.
-                ids = [call.get('id') for call in (*raw_calls, *invalid_calls)]
-                if any(not cid or not cid.strip() for cid in ids) or len(set(ids)) != len(ids) or seen_ids.intersection(ids):
-                    last_text = '工具调用 ID 缺失或重复，本批次未执行。请重新发起请求。'
-                    break
-                seen_ids.update(ids)
-
-                if invalid_calls or database or any(c['name'] in container_tools or c['name'] not in tool_map for c in raw_calls):
-                    # Keep IDs paired without replaying raw filters, unverified paths or parser errors.
-                    replay = []
-                    for call in raw_calls:
-                        tool = tool_map.get(call['name'])
-                        if database:
-                            args = database.audit(tool, call['args'], for_model=True)
-                        else:
-                            args = call['args'] if tool and tool.name not in container_tools else {}
-                        replay.append({**call, 'args': args})
-                    ai_msg = AIMessage(content='', tool_calls=replay, invalid_tool_calls=[
-                        {'id': call['id'], 'name': call.get('name') or 'invalid_tool', 'args': '{}', 'error': None}
-                        for call in invalid_calls
-                    ])
-                messages.append(ai_msg)
-                for call in raw_calls:
-                    if calls_used >= self.max_tool_calls:
-                        messages.append(_tool_error(call['id'], '已达到单轮最大工具调用次数上限，本次未执行。'))
-                        continue
-                    calls_used += 1
-                    tname = call['name']
-                    if tname == 'propose_remediation_action' and created_ticket_ids:
-                        messages.append(_tool_error(call['id'], '本轮已生成审批工单，本次未执行。'))
-                        continue
-                    targs = call.get('args') or {}
-                    tobj = tool_map.get(tname)
-                    t_start = time.perf_counter()
-                    if tobj is None:
-                        out = sanitize_and_wrap_tool_output(f'未知工具：{tname}')
-                        ok = False
-                    else:
-                        try:
-                            res = str(await tobj.ainvoke(targs))
-                            out = res if tname == 'propose_remediation_action' else _ensure_wrapped_tool_output(res)
-                            ok = True
-                        except Exception as exc:
-                            if database:
-                                reason = exc.detail if isinstance(exc, HTTPException) else '请核对表名、字段、筛选条件或查询范围'
-                            else:
-                                reason = str(exc)
-                            out = sanitize_and_wrap_tool_output(f'工具执行失败：{reason}')
-                            ok = False
-                    t_ms = max(1, int((time.perf_counter() - t_start) * 1000))
-                    if database:
-                        audit_args = database.audit(tobj, targs)
-                    elif tobj is None or (tname in container_tools and not ok):
-                        audit_args = {}
-                    else:
-                        audit_args = targs
-                    tool_runs.append(
-                        ToolRunItem(
-                            tool_name=tname,
-                            target_host_id=chat_session.host_id if tname in host_tools else None,
-                            args=audit_args,
-                            output=scrub_sensitive_text(_unwrap_tool_output(out))[:4000],
-                            duration_ms=t_ms,
-                            succeeded=ok,
-                        )
-                    )
-                    messages.append(ToolMessage(tool_call_id=call['id'], content=out))
-
-                if database and database.answer and not invalid_calls and all(run.succeeded for run in tool_runs):
-                    last_text = database.answer
-                    break
-                for call in invalid_calls:
-                    messages.append(_tool_error(call['id'], '工具参数不是有效的 JSON，本次未执行。'))
-                if not raw_calls:
-                    # No budget was consumed. Only request a final answer, without tools.
-                    break
 
             if not last_text:
                 last_text = await _summarize(llm, messages, _FINAL_ANSWER)

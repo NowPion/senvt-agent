@@ -323,6 +323,16 @@ async def test_copilot_preserves_evidence_when_final_summary_times_out(run_copil
         assert len(commands) == 1 and '未能生成' in reply.content
 
 
+async def test_invalid_proposal_and_unknown_tool_are_errors_in_audit_and_model_history(run_copilot_turn):
+    call = _proposal('wrong')
+    call['args']['action_type'] = 'unsupported'
+    batch = AIMessage(content='', tool_calls=[call, dict(id='missing', name='not_available', args={})])
+    reply, requests, commands, tickets = await run_copilot_turn(batch)
+    assert not tickets and not commands
+    assert [r.succeeded for r in reply.tool_runs] == [False, False]
+    assert [m.status for m in requests[1] if m.type == 'tool'] == ['error', 'error']
+
+
 async def test_copilot_mixed_batch_does_not_duplicate_approval(run_copilot_turn):
     from langchain_core.messages import ToolMessage
 

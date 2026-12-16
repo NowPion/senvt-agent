@@ -42,6 +42,7 @@ class Planner:
         self.reviews = iter(reviews)
         self.steps = steps
         self.payloads = []
+        self.unused_summaries = 0
 
     def with_structured_output(self, schema, **options):
         async def invoke(messages):
@@ -49,6 +50,7 @@ class Planner:
                 return dict(steps=self.steps)
             if schema.__name__ == 'Review':
                 return next(self.reviews)
+            self.unused_summaries += 1
             return dict(agent_role='ignored', tool_name='ignored', summary='ignored')
         return SimpleNamespace(ainvoke=invoke)
 
@@ -68,6 +70,28 @@ async def execute(reviews, steps=None):
     model, catalog = Planner(reviews, steps or [step('host')]), Probes()
     task, answer = await investigate(None, model, catalog, checkpoint)
     return task, answer, catalog.calls, model.payloads, saved
+
+
+async def test_supervisor_does_not_spend_a_model_call_on_discarded_expert_summaries():
+    async def checkpoint(task):
+        pass
+    model = Planner([review([1])], [step('host')])
+    task, _ = await investigate(None, model, Probes(), checkpoint)
+    assert task.status == 'completed' and model.unused_summaries == 0
+
+
+async def test_expert_uses_one_measurement_per_identical_request_within_an_attempt():
+    async def checkpoint(task):
+        pass
+    model, catalog = Planner([review([1])], [step('host')]), Probes()
+    async def twice(messages):
+        if messages[-1].type == 'tool':
+            assert [m.tool_call_id for m in messages if m.type == 'tool'] == ['a', 'b']
+            return AIMessage(content='done')
+        return AIMessage(content='', tool_calls=[dict(name='host_read', args={}, id=i) for i in ['a', 'b']])
+    model.bind_tools = lambda _: SimpleNamespace(ainvoke=twice)
+    task, _ = await investigate(None, model, catalog, checkpoint)
+    assert catalog.calls == ['host'] and len(task.observations) == 1 and task.status == 'completed'
 
 
 async def test_two_replans_add_dependent_experts_and_forward_their_evidence():

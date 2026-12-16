@@ -87,6 +87,56 @@ async def test_successful_docker_logs_include_stderr(monkeypatch, db_session, as
     assert 'ready' in out and 'connection failed' in out
 
 
+@pytest.mark.parametrize('bad_id', ['read', None, '  '])
+async def test_expert_refuses_unpairable_batch_before_any_probe(bad_id):
+    seen = []
+    async def probe():
+        seen.append(True)
+        return 'ok'
+
+    class Broken:
+        def bind_tools(self, tools):
+            return self
+        async def ainvoke(self, messages):
+            return AIMessage(content='', tool_calls=[dict(name='probe', args={}, id='read')],
+                invalid_tool_calls=[dict(name='probe', args='{', id=bad_id, error='private-marker')])
+        def with_structured_output(self, schema, **options):
+            return self
+
+    evidence = await execute_bounded_tool_loop(llm=Broken(), system_prompt='', user_payload={}, max_tool_calls=1,
+        tools=[StructuredTool.from_function(name='probe', description='test', coroutine=probe)])
+    assert not seen and not evidence.findings
+
+
+async def test_expert_pairs_malformed_calls_without_echoing_arguments_or_replaying_ids():
+    calls, messages_seen, statuses = [], [], []
+    async def probe():
+        calls.append(True)
+        return 'measured'
+
+    class Mixed:
+        def bind_tools(self, tools):
+            return self
+        async def ainvoke(self, messages):
+            batch = [dict(name='probe', args={}, id='one')]
+            if not calls:
+                return AIMessage(content='private-marker', tool_calls=batch,
+                    invalid_tool_calls=[dict(name='probe', args='private-marker', id='bad', error='private-marker')])
+            messages_seen.extend(messages)
+            return AIMessage(content='', tool_calls=batch)
+        def with_structured_output(self, schema, **options):
+            async def answer(messages):
+                return dict(agent_role='host', tool_name='probe', summary='检查')
+            return SimpleNamespace(ainvoke=answer)
+
+    await execute_bounded_tool_loop(llm=Mixed(), system_prompt='', user_payload={}, max_tool_calls=3,
+        tools=[StructuredTool.from_function(name='probe', description='test', coroutine=probe)],
+        observe=lambda name, ok, output, duration: statuses.append(ok))
+    assert len(calls) == 1 and statuses == [True, False, False]
+    assert [(m.tool_call_id, m.status) for m in messages_seen if m.type == 'tool'] == [('one', 'success'), ('bad', 'error')]
+    assert 'private-marker' not in str(messages_seen)
+
+
 async def test_failed_calls_not_credited_when_sibling_succeeds():
     async def probe():
         return 'disk=40%'
