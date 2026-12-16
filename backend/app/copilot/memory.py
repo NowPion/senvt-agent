@@ -50,9 +50,11 @@ async def resume(session, session_id, message_id, scope):
         raise conflict
     task = Task.model_validate(record)
     if latest.role == 'user' and task.status == 'running':
+        if latest.tool_runs[0].get('control') == 'cancel':
+            raise conflict
         if utcnow() - latest.created_at < timedelta(minutes=3):
             raise HTTPException(409, '排查可能仍在进行，请稍后刷新对话')
-    elif latest.role != 'assistant' or task.status != 'partial':
+    elif latest.role != 'assistant' or task.status not in ('partial', 'paused'):
         raise conflict
     meta = original.tool_runs[0]
     if original.role != 'user' or any(meta.get(k) != v for k, v in scope.items()):

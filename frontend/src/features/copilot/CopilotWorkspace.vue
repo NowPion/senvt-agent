@@ -13,7 +13,7 @@ const { apps, hosts, errors, load, loading: loadingTargets } = useTargets(false)
 const {
   sessions, active, draft, hostId, appId, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
   listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession, investigate,
-  loadList, open, newChat, remove, send, decide, style, remember,
+  loadList, open, newChat, remove, send, decide, style, remember, progress, stopping, stopInvestigation,
 } = useConversation(props, (id, replace) => emit('select', id, replace));
 const containerName = computed(() => {
   const app = apps.value.find(item => item.id === appId.value);
@@ -239,7 +239,15 @@ function submit(event?: KeyboardEvent) {
           :current="message.id === active?.messages.at(-1)?.id" :busy="busy || !!failedId || !!targetChanged"
           :deciding="deciding" @decide="decide" @answer="answerQuestion" />
         <p v-if="sending" class="user-message">{{ draft }}</p>
-        <p v-if="sending || deciding || (loading && active)" class="muted text-sm" role="status">
+        <div v-if="sending && progress" class="flex flex-wrap items-center gap-2 text-sm" role="status">
+          <span>已核实 {{ progress.verified }} / {{ progress.total }}</span>
+          <span v-if="stopping" class="muted">本批结束后{{ stopping === 'pause' ? '暂停' : '取消' }}</span>
+          <template v-else>
+            <button type="button" class="mode" aria-label="暂停排查" @click="stopInvestigation('pause')">暂停排查</button>
+            <button type="button" class="mode" aria-label="取消排查" @click="stopInvestigation('cancel')">取消排查</button>
+          </template>
+        </div>
+        <p v-else-if="sending || deciding || (loading && active)" class="muted text-sm" role="status">
           {{ sending ? '正在等待回复…' : deciding ? '正在提交决定，请勿重复操作…' : '正在同步消息…' }}
         </p>
       </div>
@@ -250,7 +258,7 @@ function submit(event?: KeyboardEvent) {
         <div class="flex flex-wrap items-center gap-2">
           <button type="button" class="mode" aria-label="综合排查" :aria-pressed="investigate" :disabled="busy"
             @click="investigate = !investigate">综合排查</button>
-          <button v-if="latestTask?.task && latestTask.task.status !== 'completed'" type="button" class="mode" aria-label="继续排查"
+          <button v-if="latestTask?.task && ['partial', 'paused', 'running'].includes(latestTask.task.status)" type="button" class="mode" aria-label="继续排查"
             :disabled="busy || !!targetChanged || (!investigate && !!databaseKey)" @click="resumeTask">继续排查</button>
           <button type="button" class="mode" aria-label="本机项目分析" title="离线扫描当前 senvt-agent 源码，不访问远程主机"
             :disabled="busy || !!databaseKey || !!draft || !!targetChanged || !!latestTask?.clarification" @click="inspectProject">本机项目分析</button>

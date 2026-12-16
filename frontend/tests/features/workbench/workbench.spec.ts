@@ -130,6 +130,45 @@ describe('copilot read-only database scope', () => {
     } finally { wrapper.unmount(); }
   });
 
+  it('shows live progress, requests a stop once and ignores a late poll after the reply', async () => {
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
+    let finish!: (value: CopilotMessageRead) => void;
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const progress = vi.spyOn(api, 'investigationProgress').mockResolvedValue({ message_id: 'm1', total: 3, verified: 1 });
+    const control = vi.spyOn(api, 'controlInvestigation').mockResolvedValue(undefined);
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      vi.useFakeTimers();
+      await wrapper.get('button[aria-label="综合排查"]').trigger('click');
+      await ask(wrapper, '检查磁盘和容器');
+      await vi.advanceTimersByTimeAsync(2500);
+      await flushPromises();
+      expect(send.mock.calls[0][1].request_id).toBeTruthy();
+      expect(progress).toHaveBeenCalledWith('s1', send.mock.calls[0][1].request_id);
+      expect(wrapper.text()).toContain('已核实 1 / 3');
+      await wrapper.get('button[aria-label="暂停排查"]').trigger('click');
+      await flushPromises();
+      expect(control).toHaveBeenCalledWith('s1', 'm1', 'pause');
+      expect(wrapper.text()).toContain('本批结束后暂停');
+      expect(wrapper.find('button[aria-label="取消排查"]').exists()).toBe(false);
+      finish(reply('done'));
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(progress).toHaveBeenCalledTimes(1);
+      expect(wrapper.text()).not.toContain('本批结束后暂停');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('does not offer to resume a cancelled investigation', async () => {
+    const cancelled = { ...reply('stop'), task: { status: 'cancelled' as const, steps: [], observations: [], evidence_ids: [] } };
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages: [cancelled] });
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      expect(wrapper.text()).toContain('已取消');
+      expect(wrapper.find('button[aria-label="继续排查"]').exists()).toBe(false);
+    } finally { wrapper.unmount(); }
+  });
+
   it('resumes only a partial investigation and persists explicit response preferences', async () => {
     const pending = { ...reply('retry'), task: { status: 'partial' as const, steps: [], observations: [], evidence_ids: [] } };
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages: [pending] });
@@ -162,7 +201,7 @@ describe('copilot read-only database scope', () => {
       await databaseSelect(wrapper).setValue('cache');
       expect(wrapper.text()).toContain('不读取业务行');
       await ask(wrapper, '检查缓存');
-      expect(send).toHaveBeenCalledWith('s1', { mode: 'investigate', database_id: 'cache', content: '检查缓存', host_id: 'h1', app_id: null });
+      expect(send).toHaveBeenCalledWith('s1', { mode: 'investigate', database_id: 'cache', content: '检查缓存', host_id: 'h1', app_id: null, request_id: expect.any(String) });
       await toggle.trigger('click');
       expect(databaseSelect(wrapper).props('modelValue')).toBe('');
       expect(databaseOptions(wrapper).map(o => o.value)).not.toContain('cache');

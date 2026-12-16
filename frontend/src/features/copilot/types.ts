@@ -53,7 +53,7 @@ export interface CopilotMessageRead {
   query_results?: CopilotQueryResult[];
   clarification?: { question: string; options: string[] } | null;
   task?: {
-    status: 'running' | 'completed' | 'partial';
+    status: 'running' | 'completed' | 'partial' | 'paused' | 'cancelled';
     pending?: string[];
     revisions?: string[][];
     verified_roles?: string[];

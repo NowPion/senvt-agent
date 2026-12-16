@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_container, get_session
 from app.runtime.container import AppContainer
 from app.approvals.service import DriftDetectedError, TicketConflictError
+from app.copilot.control import Control, Progress, progress, request_stop
 from app.copilot.service import (
     CopilotMessageRead,
     CopilotSessionDetailRead,
@@ -32,6 +33,7 @@ class SendCopilotMessageRequest(BaseModel):
     database_id: UUID | None = None
     database_name: str | None = None
     clarification_id: UUID | None = None
+    request_id: UUID | None = None
     mode: Literal['chat', 'investigate', 'project'] = 'chat'
     resume_id: UUID | None = None
     style: Literal['default', 'brief', 'detailed'] = 'default'
@@ -90,6 +92,19 @@ async def delete_copilot_session(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.get('/sessions/{session_id}/investigation/{request_id}', response_model=Progress | None)
+async def investigation_progress(session_id: UUID, request_id: UUID, response: Response,
+                                 session: AsyncSession = Depends(get_session)):
+    response.headers['Cache-Control'] = 'no-store'
+    return await progress(session, session_id, request_id)
+
+
+@router.post('/sessions/{session_id}/messages/{message_id}/control', status_code=status.HTTP_204_NO_CONTENT)
+async def control_investigation(session_id: UUID, message_id: UUID, body: Control,
+                                session: AsyncSession = Depends(get_session)):
+    await request_stop(session, session_id, message_id, body)
+
+
 @router.post('/sessions/{session_id}/messages', response_model=CopilotMessageRead)
 async def send_copilot_message(
     session_id: UUID,
@@ -108,7 +123,7 @@ async def send_copilot_message(
             app_id=body.app_id,
             database_id=body.database_id,
             database_name=body.database_name,
-            clarification_id=body.clarification_id,
+            clarification_id=body.clarification_id, request_id=body.request_id,
             mode=body.mode, resume_id=body.resume_id, style=body.style, remember=body.remember,
         )
     except LookupError as exc:

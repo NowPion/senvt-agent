@@ -157,6 +157,54 @@ async def test_redis_agent_inspection_never_requests_clients_or_log_arguments(wo
     assert calls == ['ping', 'info'] and '500' in reply.text
 
 
+@pytest.mark.parametrize(('action', 'state'), [('pause', 'paused'), ('cancel', 'cancelled')])
+async def test_progress_and_control_apply_to_the_exact_running_task_at_a_batch_boundary(workspace, action, state):
+    client, path, service, model = workspace
+    model.plans = [dict(steps=[step('host'), step('docker', 'host')])]
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def disk():
+        calls.append('host')
+        started.set()
+        await release.wait()
+        return 'first-private-measurement'
+
+    async def docker():
+        calls.append('docker')
+        return 'api running'
+
+    service.host_toolset.build_tools = lambda *_: [StructuredTool.from_function(name=n, description=n, coroutine=f)
+        for n, f in [('host_disk_inode', disk), ('docker_ps_inspect', docker)]]
+    request_id = str(uuid4())
+    url = path + '/messages'
+    posting = asyncio.create_task(client.post(url, json=dict(content='综合排查主机和容器', request_id=request_id)))
+    try:
+        await asyncio.wait_for(started.wait(), 4)
+        progress = await client.get(path + '/investigation/' + request_id)
+        assert progress.status_code == 200 and progress.json()['total'] == 2
+        assert progress.json()['verified'] == 0 and 'observations' not in progress.text
+        assert (await client.get(path + '/investigation/' + str(uuid4()))).json() is None
+        command = f"{url}/{progress.json()['message_id']}/control"
+        assert (await client.post(f'{url}/{uuid4()}/control', json={'action': action})).status_code == 409
+        assert (await client.post(command, json={'action': action})).status_code == 204
+        assert (await client.post(command, json={'action': 'cancel'})).status_code == 409
+    finally:
+        release.set()
+        response = await posting
+    reply = response.json()
+    assert calls == ['host'] and reply['task']['status'] == state
+    assert (await client.post(command, json={'action': action})).status_code == 409
+    assert (await client.get(path + '/investigation/' + request_id)).json() is None
+    model.reviews = [dict(summary='补查完成', evidence_ids=[1, 2])]
+    retry = await client.post(url, json=dict(content='继续排查', mode='investigate', resume_id=reply['id']))
+    if action == 'pause':
+        assert retry.status_code == 200 and retry.json()['task']['status'] == 'completed'
+        assert calls == ['host', 'docker']
+    else:
+        assert retry.status_code == 409 and calls == ['host']
+
+
 async def test_planner_cannot_request_unbound_assets_or_circular_work(workspace):
     client, path, _, model = workspace
     model.plans = [dict(steps=[step('database')]), dict(steps=[step('docker', 'host'), step('host', 'docker')])]

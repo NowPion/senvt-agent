@@ -55,7 +55,7 @@ class Observation(BaseModel):
 class Task(BaseModel):
     started_at: datetime = Field(default_factory=utcnow)
     steps: list[Step]
-    status: Literal['running', 'partial', 'completed'] = 'running'
+    status: Literal['running', 'partial', 'completed', 'paused', 'cancelled'] = 'running'
     observations: list[Observation] = Field(default_factory=list)
     evidence_ids: list[int] = Field(default_factory=list)
 

@@ -26,7 +26,7 @@ function stepStatus(role: string) {
 <template>
   <article data-testid="copilot-message" class="min-w-0 space-y-2 [overflow-wrap:anywhere]">
     <details v-if="message.task" class="panel p-3 text-sm" :open="message.task.status !== 'completed'">
-      <summary class="cursor-pointer font-medium">排查计划 · {{ { running: '进行中', partial: '部分完成', completed: '已完成' }[message.task.status] }}
+      <summary class="cursor-pointer font-medium">排查计划 · {{ { running: '进行中', partial: '部分完成', completed: '已完成', paused: '已暂停', cancelled: '已取消' }[message.task.status] }}
         <span v-if="message.task.revisions?.length" class="muted"> · 已调整 {{ message.task.revisions.length }} 轮</span>
       </summary>
       <ol class="mt-2 space-y-1">

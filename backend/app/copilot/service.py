@@ -22,6 +22,7 @@ from app.assets.models import AssetHost, EnvironmentType
 from app.assets.service import AssetService
 from app.config import Settings
 from app.copilot.project import analyze_project
+from app.copilot.control import Stopped, check_stop
 from app.copilot.memory import recall, resume
 from app.copilot.catalog import Catalog, host_catalog
 from app.copilot.supervisor import Task, investigate
@@ -364,6 +365,7 @@ class CopilotService:
         database_id: UUID | None = None,
         database_name: str | None = None,
         clarification_id: UUID | None = None,
+        request_id: UUID | None = None,
         mode: str = 'chat',
         resume_id: UUID | None = None,
         style: str = 'default',
@@ -430,17 +432,24 @@ class CopilotService:
             reply_text = await analyze_project()
         elif multi:
             async def checkpoint(current: Task):
-                user_msg.tool_runs = [{**context[0], 'task': current.model_dump(mode='json')}]
+                await check_stop(session, user_msg.id, current)
+                user_msg.tool_runs = [{**context[0], 'task': current.model_dump(mode='json'),
+                                       'request_id': str(request_id) if request_id else None}]
                 await session.commit()
 
             catalog = Catalog(self, chat_session, database, goal)
-            result = await investigate(session, self.build_llm(), catalog, checkpoint, previous, preferences)
+            try:
+                result = await investigate(session, self.build_llm(), catalog, checkpoint, previous, preferences)
+                if isinstance(result, Clarification):
+                    question = result
+                    reply_text = question.question
+                else:
+                    task, reply_text = result
+                    await check_stop(session, user_msg.id, task)
+            except Stopped as stopped:
+                task = stopped.task
+                reply_text = ('排查已暂停，已保存进度。' if task.status == 'paused' else '排查已取消，不再派发新步骤。')
             user_msg.tool_runs = context
-            if isinstance(result, Clarification):
-                question = result
-                reply_text = question.question
-            else:
-                task, reply_text = result
         else:
             reply_text, question, tool_runs = await self._chat(
                 session, chat_session, user_msg, goal, database, created_ticket_ids, preferences)

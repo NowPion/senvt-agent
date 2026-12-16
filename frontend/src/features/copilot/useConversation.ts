@@ -140,6 +140,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   }
 
   function reset() {
+    if (sending.value) stopTracking();
     ++selection;
     active.value = null;
     loading.value = sending.value = false;
@@ -176,6 +177,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   }, { immediate: true });
 
   onBeforeUnmount(() => {
+    stopTracking();
     disposed = true;
     ++selection;
     ++listVersion;
@@ -203,6 +205,46 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       listError.value = `删除失败：${err instanceof Error ? err.message : String(err)}`;
     } finally {
       deleting.value = '';
+    }
+  }
+
+  const progress = ref<{ message_id: string; total: number; verified: number } | null>(null);
+  const stopping = ref<'pause' | 'cancel' | ''>('');
+  let tracked = '';
+  let progressTimer = 0;
+
+  function stopTracking() {
+    tracked = '';
+    window.clearTimeout(progressTimer);
+    progress.value = null;
+    stopping.value = '';
+  }
+
+  function track(id: string, requestId: string) {
+    tracked = requestId;
+    const poll = async () => {
+      if (tracked !== requestId || stopping.value) return;
+      const current = await api.investigationProgress(id, requestId).catch(() => null);
+      if (tracked !== requestId || stopping.value) return;
+      if (current) progress.value = current;
+      progressTimer = window.setTimeout(poll, 2000);
+    };
+    progressTimer = window.setTimeout(poll, 2000);
+  }
+
+  async function stopInvestigation(action: 'pause' | 'cancel') {
+    const id = active.value?.id;
+    const requestId = tracked;
+    if (!id || !progress.value || !tracked || stopping.value) return;
+    stopping.value = action;
+    window.clearTimeout(progressTimer);
+    try {
+      await api.controlInvestigation(id, progress.value.message_id, action);
+    } catch {
+      if (tracked !== requestId) return;
+      stopping.value = '';
+      error.value = '停止请求未确认，请核对排查结果。';
+      track(id, requestId);
     }
   }
 
@@ -234,7 +276,11 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       }
       const id = active.value.id;
       const latest = active.value.messages.at(-1);
+      const tracking = !localScan && (investigate.value || /综合排查|联合诊断|多维排查|全面排查/.test(text));
+      const requestId = tracking ? globalThis.crypto?.randomUUID?.() : undefined;
+      if (requestId) track(id, requestId);
       const answer = await api.sendCopilotMessage(id, {
+        ...(requestId && { request_id: requestId }),
         content: text, ...target, ...(selected && { database_id: selected.id }),
         ...(localScan ? { mode: 'project' as const } : investigate.value && { mode: 'investigate' as const }),
         ...(resumeId && { resume_id: resumeId }),
@@ -244,6 +290,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
         ...(selected?.available_databases && { database_name: selected.database }),
       });
       if (version !== selection) return;
+      stopTracking();
       if (answer.session_id !== id) throw new Error('回复与当前对话不匹配。');
       draft.value = '';
       active.value.messages.push(answer);
@@ -255,7 +302,10 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       error.value = `未确认发送结果，请先刷新对话再决定是否重试。${err instanceof Error ? err.message : String(err)}`;
       void loadList();
     } finally {
-      if (version === selection) sending.value = false;
+      if (version === selection) {
+        stopTracking();
+        sending.value = false;
+      }
     }
   }
 
@@ -298,6 +348,6 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   return {
     sessions, active, draft, hostId, appId, investigate, style, remember, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
     listError, error, listing, loading, failedId, deleting, sending, deciding,
-    busy, requiresNewSession, loadList, open, newChat, remove, send, decide,
+    busy, requiresNewSession, loadList, open, newChat, remove, send, decide, progress, stopping, stopInvestigation,
   };
 }
