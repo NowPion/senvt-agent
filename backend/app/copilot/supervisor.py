@@ -252,6 +252,15 @@ async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task
             for number in range(completed_rounds, _MAX_REVISIONS + 1):
                 final = number == _MAX_REVISIONS
                 review = await _review(llm, catalog, task, available, preferences, final)
+                if (len(task.successful()) == len(task.steps) and
+                        (not review or (not review.retry and not review.follow_up
+                                        and not task.covers_plan(set(review.evidence_ids))))):
+                    # Repair the citation set once. Do not retry probes, invent citations or accept a partial review.
+                    ids = task.current()
+                    review = await _review(llm, catalog, task, available,
+                        preferences + '\n上次复核未能完整引用证据。请根据原问题重新核实，每个角色至少引用一个有效编号。'
+                        + json.dumps(ids, ensure_ascii=False), True)
+                    break
                 if final or not review:
                     break
                 steps = _revise(task, review, available)

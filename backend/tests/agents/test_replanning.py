@@ -143,6 +143,13 @@ async def test_two_replans_add_dependent_experts_and_forward_their_evidence():
     assert any(len(s['steps']) == 3 and len(s['observations']) == 2 for s in saved)
 
 
+async def test_correct_incomplete_review_once_without_collecting_again():
+    task, _, calls, *_ = await execute([review([1]), review([1, 2])], [step('host'), step('docker')])
+    assert calls == ['host', 'docker'] and task.status == 'completed' and task.evidence_ids == [1, 2]
+    task, _, calls, *_ = await execute([review([999]), review([999]), review([1])])
+    assert calls == ['host'] and task.status == 'partial' and not task.evidence_ids
+
+
 async def test_review_cannot_cite_superseded_evidence_after_retry():
     task, answer, calls, *_ = await execute([review([1], retry=['host']), review([1])])
     assert calls == ['host', 'host']
