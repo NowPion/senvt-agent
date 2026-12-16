@@ -12,7 +12,30 @@ from app.copilot.supervisor import Task
 from app.db import utcnow
 
 
-async def recall(session, scope, session_id, *, remember: bool, style: str) -> str:
+# Match local intent to a tool family, without retrieving another session's question or arguments.
+_TOPICS = (
+    (r'磁盘|空间|inode|存储', ('disk', 'storage')),
+    (r'日志|报错|异常栈|logs?', ('log', 'journal')),
+    (r'端口|网络|http|接口|连通', ('network', 'http')),
+    (r'负载|内存|进程|cpu', ('stats', 'process', 'overview')),
+    (r'表结构|字段|有哪些表|什么表', ('describe_table', 'list_tables')),
+    (r'查询|记录|行数|订单|统计', ('query_rows', 'count_rows', 'describe_table')),
+)
+
+
+def _successful_names(records):
+    for record in records:
+        if data := record.get('task'):
+            if data.get('status') != 'completed':
+                continue
+            task = Task.model_validate(data)
+            for i in sorted(task.valid_ids()):
+                yield task.observations[i - 1].tool_name
+        elif record.get('succeeded'):
+            yield record['tool_name']
+
+
+async def recall(session, scope, session_id, *, remember: bool, style: str, goal: str = '') -> str:
     preference = {'brief': '用简短的要点先说结论，保留关键证据与未核实项。',
                   'detailed': '分项说明排查过程、证据、未核实项与建议。'}.get(style, '')
     if not remember:
@@ -28,17 +51,18 @@ async def recall(session, scope, session_id, *, remember: bool, style: str) -> s
     if not ids:
         return preference
     summaries = select(CopilotMessage.tool_runs).where(CopilotMessage.id.in_(ids), CopilotMessage.role == 'assistant')
-    names = set()
+    topics = [key for pattern, keys in _TOPICS if re.search(pattern, goal, re.I) for key in keys]
+    frequency = {}
     for records in await session.scalars(summaries):
-        for record in records:
-            task = record.get('task')
-            observations = task['observations'] if task and task['status'] == 'completed' else [record]
-            for run in observations:
-                if run.get('succeeded'):
-                    names.update(t for t in run['tool_name'].split(', ') if re.fullmatch('[a-z0-9_]{2,64}', t)
-                                 and t != 'propose_remediation_action')
-    if names:
-        preference += '\n同目标近 30 天其他会话成功使用过的工具，仅作选型参考，当前状态必须重新核实：' + '、'.join(sorted(names)[:10])
+        # One vote per successful turn, even if a model requested the same probe repeatedly.
+        for name in set(_successful_names(records)):
+            if not re.fullmatch('[a-z0-9_]{2,64}', name) or name == 'propose_remediation_action':
+                continue
+            if not topics or any(key in name for key in topics):
+                frequency[name] = frequency.get(name, 0) + 1
+    if frequency:
+        names = sorted(frequency, key=lambda name: (-frequency[name], name))
+        preference += '\n同目标近 30 天成功用过的相关工具，按频次排序，仅作选型参考，当前状态必须重新核实：' + '、'.join(names[:10])
     return preference
 
 

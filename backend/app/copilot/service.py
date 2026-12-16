@@ -414,7 +414,7 @@ class CopilotService:
         previous = None
         if resume_id:
             goal, previous = await resume(session, session_id, resume_id, scope)
-        preferences = await recall(session, scope, session_id, remember=remember, style=style)
+        preferences = await recall(session, scope, session_id, remember=remember, style=style, goal=goal)
         context = [{**scope, 'reply_id': str(reply_id)}]
         if goal != clean_text:
             context[0]['goal'] = goal
