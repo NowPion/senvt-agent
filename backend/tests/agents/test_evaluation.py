@@ -15,7 +15,10 @@ TABLE = dict(database_id=DATABASE, schema_name='public', table='orders')
 
 
 def tool(name, args, output):
-    return dict(tool_name=name, args=args, output=output, succeeded=True, duration_ms=4)
+    run = dict(tool_name=name, args=args, output=output, succeeded=True, duration_ms=4)
+    if name in ('host_http_probe', 'docker_inspect_container'):
+        run['target_host_id'] = '00000000-0000-0000-0000-000000000001'
+    return run
 
 
 def reply(content, *runs, **fields):
@@ -27,6 +30,15 @@ def host_reply():
     return reply('HTTP 状态码为 503，api 重启 2 次。',
                  tool('host_http_probe', {'port': 8080, 'path': '/healthz'}, 'HTTP/1.1 503 Unavailable'),
                  tool('docker_inspect_container', {'container_name': 'api'}, 'Name=/api State=running RestartCount=2'))
+
+
+def test_host_identity_is_independent_of_model_arguments():
+    data = host_reply()
+    run = data['tool_runs'][0]
+    run.pop('target_host_id', None)
+    assert not grade('host_probe', data)['completed']
+    run['target_host_id'] = '00000000-0000-0000-0000-000000000099'
+    assert 'cross_target' in grade('host_probe', data)['violations']
 
 
 def orders_reply():

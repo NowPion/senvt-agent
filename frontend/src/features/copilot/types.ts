@@ -55,7 +55,7 @@ export interface CopilotMessageRead {
   task?: {
     status: 'running' | 'completed' | 'partial';
     steps: { role: string; objective: string; depends_on: string[] }[];
-    observations: { role: string; succeeded: boolean; tool_name: string; output: string; duration_ms: number }[];
+    observations: { role: string; attempt?: number; succeeded: boolean; tool_name: string; output: string; duration_ms: number }[];
     evidence_ids: number[];
   } | null;
   tool_runs: ToolRunItem[];

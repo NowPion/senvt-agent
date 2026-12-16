@@ -74,6 +74,36 @@ async def test_remote_nonzero_exit_is_not_a_successful_tool(monkeypatch, db_sess
     assert 'private error' not in str(error.value)
 
 
+async def test_successful_docker_logs_include_stderr(monkeypatch, db_session, asset_service, sample_prod_host):
+    @asynccontextmanager
+    async def connection(*args):
+        async def run(*args, **kwargs):
+            return SimpleNamespace(exit_status=0, stdout='ready', stderr='connection failed')
+        yield SimpleNamespace(run=run)
+
+    monkeypatch.setattr('app.gateway.host_tools.ssh_connection', connection)
+    tools = HostReadonlyToolset(asset_service).build_tools(db_session, sample_prod_host.id)
+    out = await next(t for t in tools if t.name == 'docker_logs_stats').ainvoke({'container_name': 'api'})
+    assert 'ready' in out and 'connection failed' in out
+
+
+async def test_failed_calls_not_credited_when_sibling_succeeds():
+    async def probe():
+        return 'disk=40%'
+
+    class Mixed:
+        def bind_tools(self, tools):
+            return self
+        async def ainvoke(self, messages):
+            return AIMessage(content='', tool_calls=[dict(name='probe', args={}, id='a'), dict(name='unknown', args={}, id='b')])
+        def with_structured_output(self, schema, **options):
+            return self
+
+    evidence = await execute_bounded_tool_loop(llm=Mixed(), tools=[StructuredTool.from_function(
+        name='probe', description='test', coroutine=probe)], system_prompt='', user_payload={}, max_tool_calls=2)
+    assert evidence.tool_name == 'probe' and 'disk=40%' in evidence.output_preview
+
+
 async def test_changing_host_excludes_other_targets_from_model_history(db_session, asset_service, sample_prod_host):
     seen = []
 

@@ -30,6 +30,15 @@ describe('工作台对话正文', () => {
     expect(choices[0].attributes('disabled')).toBeDefined();
   });
 
+  it('does not label an expert checked after only one of its probes succeeded', () => {
+    const observation = { role: 'host', tool_name: 'host_disk_inode', output: '20%', duration_ms: 10, succeeded: true };
+    const view = renderMessage('尚未全部核实', { task: {
+      steps: [{ role: 'host', objective: '磁盘和接口', depends_on: [] }], status: 'partial', evidence_ids: [],
+      observations: [observation, { ...observation, tool_name: 'host_http_probe', succeeded: false }],
+    } });
+    expect(view.get('li').text()).toContain('未核实');
+  });
+
   it('renders a report with structure, line breaks, a table and a verbatim block', () => {
     const view = renderMessage([
       '## 巡检结果', '', '**注意** `api`', '需要复查', '', '1. 核对资源', '2. 查看日志', '',

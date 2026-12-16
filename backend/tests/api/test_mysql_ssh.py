@@ -263,7 +263,8 @@ async def test_registered_route_shared_by_probes_queries_and_copilot(console, ta
 
     class Model:
         def bind_tools(self, tools):
-            assert all(t.name.startswith('database_') for t in tools)
+            assert {t.name for t in tools} == {'database_list_tables', 'database_describe_table',
+                                                'database_count_rows', 'database_query_rows', 'ask_user'}
             return self
 
         async def ainvoke(self, messages):

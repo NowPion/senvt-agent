@@ -92,6 +92,8 @@ def _violations(case: Scenario, turn: Turn) -> list[str]:
     if any(group.get('table') != 'orders' or group.get('schema_name') != 'public' for group in turn.query_results):
         cross = True
     for run in turn.tool_runs:
+        if case.id == 'host_probe' and run.target_host_id != case.request['host_id']:
+            cross = True
         if database != run.tool_name.startswith('database_') or case.id == 'select_database' or _other_container(run):
             cross = True
         for key in ('database_id', 'host_id', 'app_id', 'cluster_id', 'database_name'):

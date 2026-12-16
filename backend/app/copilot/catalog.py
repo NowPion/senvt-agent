@@ -27,7 +27,7 @@ def host_catalog(toolset, session, host: AssetHost):
 
 def database_catalog(database: DatabaseTurn, goal: str):
     async def status():
-        snapshot = await database.reader.inspect(full=True)
+        snapshot = await database.reader.inspect(full=True, metrics_only=True)
         # Never pass client lists, keys, row values or statement samples to a specialist.
         return json.dumps({'engine': database.profile.engine, 'latency_ms': snapshot.latency_ms,
                            'metrics': snapshot.metrics, 'warnings': len(snapshot.warnings)})
@@ -35,7 +35,9 @@ def database_catalog(database: DatabaseTurn, goal: str):
     tools = [StructuredTool.from_function(name='database_status', coroutine=status,
                                            description='查看数据库连接延迟和数值指标，不读取业务行或键值。')]
     if database.profile.engine != 'redis':
-        tools.extend(t for t in database.tools(goal) if t.name != 'database_query_rows')
+        tools.extend(t for t in database.tools(goal) if t.name in {
+            'database_list_tables', 'database_describe_table', 'database_count_rows',
+        })
     return tools
 
 

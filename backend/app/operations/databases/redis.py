@@ -100,7 +100,8 @@ async def connect(profile: DatabaseConnection, password: str, ssh: DatabaseSSHRo
             raise
 
 
-async def inspect(profile: DatabaseConnection, password: str, *, full: bool, ssh: DatabaseSSHRoute | None = None) -> Probe:
+async def inspect(profile: DatabaseConnection, password: str, *, full: bool, ssh: DatabaseSSHRoute | None = None,
+                  metrics_only: bool = False) -> Probe:
     async with connect(profile, password, ssh) as client:
         start = monotonic()
         await client.ping()
@@ -112,6 +113,8 @@ async def inspect(profile: DatabaseConnection, password: str, *, full: bool, ssh
             populate_info(report, await client.info())
         except ResponseError:
             report.warnings.append('无法读取版本、运行状态和键空间，请检查 INFO 权限。')
+        if metrics_only:
+            return report
         # CLIENT LIST has no LIMIT option. Do not request unbounded lists on busy instances.
         if report.metrics.get('connections', 2001) > 2000:
             report.warnings.append('连接超过 2,000 或数量未知，已跳过 CLIENT LIST。')

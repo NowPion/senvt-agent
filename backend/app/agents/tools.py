@@ -104,6 +104,7 @@ async def execute_bounded_tool_loop(
     tools: list[BaseTool],
     max_tool_calls: int = 8,
     role_label: str = 'Specialist',
+    observe: Callable[[str, bool, str, int], None] | None = None,
 ) -> SpecialistEvidence:
     started = time.perf_counter()
     messages: list[Any] = [
@@ -134,9 +135,8 @@ async def execute_bounded_tool_loop(
                     continue
                 calls_used += 1
                 tool_name = call['name']
-                if tool_name not in used_tools:
-                    used_tools.append(tool_name)
                 tool_obj = tool_map.get(tool_name)
+                before = time.perf_counter()
                 ok = False
                 if tool_obj is None:
                     out = sanitize_and_wrap_tool_output(f'Unknown tool: {tool_name}')
@@ -147,7 +147,14 @@ async def execute_bounded_tool_loop(
                     except Exception as exc:
                         out = sanitize_and_wrap_tool_output(f'Tool error: {exc}')
                 unwrapped = _unwrap_tool_output(out)
+                if observe:
+                    success = ok and bool(unwrapped)
+                    observe(tool_name if tool_obj else 'unknown', success,
+                            unwrapped[:1000] if success else '未取得有效结果',
+                            max(1, int((time.perf_counter() - before) * 1000)))
                 if ok and unwrapped:
+                    if tool_name not in used_tools:
+                        used_tools.append(tool_name)
                     collected_outputs.append(f'[{tool_name}] {unwrapped[:400]}')
                 messages.append(ToolMessage(tool_call_id=call['id'], content=out, status='success' if ok else 'error'))
 

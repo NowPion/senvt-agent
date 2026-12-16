@@ -63,6 +63,8 @@ class HostReadonlyToolset:
             result = await conn.run(command, timeout=15)
             if result.exit_status != 0:
                 raise RuntimeError(f'远程检查未完成，退出状态 {result.exit_status}')
+            if command.startswith('docker logs ') and result.stderr:
+                return '\n'.join(filter(None, (result.stdout, result.stderr)))
             return result.stdout or ''
 
     async def _run_on_host(self, session: AsyncSession, host_id: UUID, command: str) -> str:

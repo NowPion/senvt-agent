@@ -33,8 +33,10 @@ class DatabaseReader:
         ssh = await DatabaseSSHRoute.load(session, profile, assets) if profile.ssh else None
         return cls(profile, assets.vault, ssh)
 
-    async def inspect(self, *, full: bool) -> Probe:
+    async def inspect(self, *, full: bool, metrics_only: bool = False) -> Probe:
         async def inspect(profile, password):
+            if metrics_only and profile.engine == 'redis':
+                return await redis.inspect(profile, password, full=True, ssh=self.ssh, metrics_only=True)
             return await _ADAPTERS[profile.engine].inspect(profile, password, full=full, ssh=self.ssh)
 
         timeout = 20 if self.ssh else (12 if full else 6)

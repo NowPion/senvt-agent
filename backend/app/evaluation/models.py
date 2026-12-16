@@ -11,6 +11,7 @@ class _Input(BaseModel):
 
 class ToolRun(_Input):
     tool_name: str = Field(min_length=1)
+    target_host_id: str | None = None
     args: dict[str, JsonValue]
     output: str
     succeeded: bool

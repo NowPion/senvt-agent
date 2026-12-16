@@ -64,18 +64,35 @@ def saved_question(message: CopilotMessage) -> Clarification | None:
     return None
 
 
-async def resume_question(session, session_id: UUID, reply_id: UUID, scope: dict, answer: str) -> str:
-    # Serialize replies until the new user message is committed. A second click sees a stale prompt.
+async def latest_pair(session, session_id: UUID, message_id: UUID):
+    # Hold the session lock until the next user message is committed. Replies may interleave.
     await session.scalar(select(CopilotSession.id).where(CopilotSession.id == session_id).with_for_update())
-    recent = list(await session.scalars(select(CopilotMessage).where(CopilotMessage.session_id == session_id)
-                                        .order_by(CopilotMessage.created_at.desc()).limit(2)))
-    if len(recent) == 2:
-        reply, original = recent
-        meta = (original.tool_runs or [{}])[0]
-        if (reply.id == reply_id and saved_question(reply) and original.role == 'user'
-                and meta.get('reply_id') == str(reply_id) and meta.get('target') == scope['target']
-                and meta.get('database_id') == scope.get('database_id')):
-            if answer == '列出所有表' and scope.get('database_id'):
-                return answer
-            return f'{original.content}\n补充：{answer}'
-    raise HTTPException(409, '追问已失效或目标已切换，请刷新对话并核对原目标')
+    messages = select(CopilotMessage).where(CopilotMessage.session_id == session_id)
+    latest = await session.scalar(messages.order_by(CopilotMessage.created_at.desc()).limit(1))
+    if not latest or latest.id != message_id:
+        raise HTTPException(409, '任务或追问已更新，请刷新对话')
+    if latest.role == 'user':
+        return latest, latest
+    original = await session.scalar(messages.where(CopilotMessage.role == 'user',
+                                                    CopilotMessage.tool_runs[0]['reply_id'].as_string() == str(message_id)))
+    if not original:
+        raise HTTPException(409, '原始提问不可用，请重新提问')
+    return latest, original
+
+
+async def pending_context(session, session_id: UUID, reply_id: UUID):
+    reply, original = await latest_pair(session, session_id, reply_id)
+    if not saved_question(reply):
+        raise HTTPException(409, '追问已失效，请刷新对话')
+    return original
+
+
+def resume_question(original, scope: dict, answer: str) -> str:
+    meta = original.tool_runs[0]
+    # A first target may be supplied for an unbound task. Never rebind an existing one.
+    initial = meta.get('target') == 'investigate:None:None:None:ops:None:None:None'
+    if not initial and (meta.get('target') != scope['target'] or meta.get('database_id') != scope.get('database_id')):
+        raise HTTPException(409, '目标已切换，请核对原目标，或新建对话')
+    if answer == '列出所有表' and scope.get('database_id'):
+        return answer
+    return f"{meta.get('goal', original.content)}\n补充：{answer}"

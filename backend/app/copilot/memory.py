@@ -6,7 +6,8 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from app.copilot.models import CopilotMessage, CopilotSession
+from app.copilot.clarification import latest_pair
+from app.copilot.models import CopilotMessage
 from app.copilot.supervisor import Task
 from app.db import utcnow
 
@@ -42,13 +43,8 @@ async def recall(session, scope, session_id, *, remember: bool, style: str) -> s
 
 
 async def resume(session, session_id, message_id, scope):
-    await session.scalar(select(CopilotSession.id).where(CopilotSession.id == session_id).with_for_update())
-    recent = list(await session.scalars(select(CopilotMessage).where(CopilotMessage.session_id == session_id)
-                                        .order_by(CopilotMessage.created_at.desc()).limit(2)))
-    conflict = HTTPException(409, '任务已更新、目标已改变或原记录不可用，请核对后重新排查')
-    if not recent or recent[0].id != message_id:
-        raise conflict
-    latest = recent[0]
+    latest, original = await latest_pair(session, session_id, message_id)
+    conflict = HTTPException(409, '目标已改变或原记录不可用，请核对后重新排查')
     record = (latest.tool_runs or [{}])[-1].get('task')
     if not record:
         raise conflict
@@ -56,12 +52,7 @@ async def resume(session, session_id, message_id, scope):
     if latest.role == 'user' and task.status == 'running':
         if utcnow() - latest.created_at < timedelta(minutes=3):
             raise HTTPException(409, '排查可能仍在进行，请稍后刷新对话')
-        original = latest
-    elif latest.role == 'assistant' and task.status == 'partial' and len(recent) == 2:
-        original = recent[1]
-        if (original.tool_runs or [{}])[0].get('reply_id') != str(latest.id):
-            raise conflict
-    else:
+    elif latest.role != 'assistant' or task.status != 'partial':
         raise conflict
     meta = original.tool_runs[0]
     if original.role != 'user' or any(meta.get(k) != v for k, v in scope.items()):
@@ -71,5 +62,6 @@ async def resume(session, session_id, message_id, scope):
         task.observations = []
         task.started_at = utcnow()
     else:
-        task.observations = list({item.role: item for item in task.observations if item.succeeded}.values())
+        completed = task.successful()
+        task.observations = [item for item in task.observations if item.succeeded and item.role in completed]
     return meta.get('goal', original.content), task

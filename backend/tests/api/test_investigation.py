@@ -115,7 +115,8 @@ async def test_redis_metrics_only_explicit_mode_and_review_cannot_cite_missing_e
     model.plans = [dict(steps=[step('database')])]
     model.reviews = [dict(summary='虚构结论', evidence_ids=[200], retry=[])]
 
-    async def inspect(reader, *, full):
+    async def inspect(reader, *, full, metrics_only):
+        assert metrics_only
         return Snapshot(metrics={'used_memory': 1234}, warnings=['sensitive details'])
 
     monkeypatch.setattr(DatabaseReader, 'inspect', inspect)
@@ -126,6 +127,34 @@ async def test_redis_metrics_only_explicit_mode_and_review_cannot_cite_missing_e
     assert model.roles == [{'database_status'}] and '1234' in result.text
     assert 'sensitive details' not in str(model.seen) + result.text
     assert '虚构结论' not in result.text and result.json()['task']['status'] == 'partial'
+
+
+async def test_redis_agent_inspection_never_requests_clients_or_log_arguments(workspace, monkeypatch):
+    from contextlib import asynccontextmanager
+    from app.operations.databases import redis
+    client, path, _, model = workspace
+    calls = []
+    class Cache:
+        async def ping(self): calls.append('ping')
+        async def info(self):
+            calls.append('info')
+            return {'used_memory': 500, 'connected_clients': 2}
+        async def client_list(self):
+            calls.append('client_list')
+            return []
+        async def slowlog_get(self, n):
+            calls.append('slowlog_get')
+            return []
+    @asynccontextmanager
+    async def connect(*args):
+        yield Cache()
+    monkeypatch.setattr(redis, 'connect', connect)
+    profile = (await client.post('/api/v1/databases', json={'engine': 'redis', 'name': 'cache', 'host': 'db.test',
+        'port': 6379, 'username': 'reader', 'database': '0'})).json()
+    model.plans = [dict(steps=[step('database')])]
+    model.reviews = [dict(summary='已读取', evidence_ids=[1])]
+    reply = await client.post(path + '/messages', json=dict(mode='investigate', content='检查缓存', database_id=profile['id']))
+    assert calls == ['ping', 'info'] and '500' in reply.text
 
 
 async def test_planner_cannot_request_unbound_assets_or_circular_work(workspace):
@@ -186,6 +215,69 @@ async def test_resume_only_missing_steps_on_same_target_and_reuse_opt_in_experie
         assert 'first-private-observation' not in str(model.seen)
         if same:
             assert '简短' in str(model.seen)
+
+
+async def test_mixed_expert_batch_preserves_per_tool_success_and_refuses_incomplete_review(workspace):
+    client, path, service, model = workspace
+    model.plans = [dict(steps=[step('host')])]
+    model.reviews = [dict(summary='主机都正常', evidence_ids=[1], retry=[])] * 2
+    async def disk():
+        return 'disk=20%'
+    async def probe():
+        raise RuntimeError('private request failure')
+    service.host_toolset.build_tools = lambda *_: [StructuredTool.from_function(name=n, description=n, coroutine=f)
+        for n, f in [('host_disk_inode', disk), ('host_http_probe', probe)]]
+    async def request(messages):
+        if messages[-1].type == 'tool':
+            return AIMessage(content='done')
+        return AIMessage(content='', tool_calls=[dict(name=name, args={}, id=name)
+                                                  for name in ('host_disk_inode', 'host_http_probe')])
+    model.bind_tools = lambda _: SimpleNamespace(ainvoke=request)
+    answer = (await client.post(path + '/messages', json=dict(content='综合排查主机磁盘和 HTTP'))).json()
+    assert answer['task']['status'] == 'partial' and '都正常' not in answer['content']
+    assert [(r['tool_name'], r['succeeded']) for r in answer['tool_runs']][:2] == [
+        ('host_disk_inode', True), ('host_http_probe', False)]
+    assert 'private request failure' not in str(answer)
+
+
+async def test_initially_unbound_question_can_resume_after_selecting_a_target(workspace, sample_prod_host):
+    client, _, service, model = workspace
+    url = '/api/v1/copilot/sessions'
+    chat = (await client.post(url, json={})).json()
+    url += '/' + chat['id'] + '/messages'
+    pending = (await client.post(url, json={'content': '综合排查主机'})).json()
+    assert pending['clarification']
+    model.plans = [dict(clarification=dict(question='哪个服务？'))]
+    reply = await client.post(url, json={'content': '检查磁盘', 'host_id': str(sample_prod_host.id),
+                                        'clarification_id': pending['id']})
+    assert reply.status_code == 200 and '综合排查主机' in model.seen[-1].content
+
+
+async def test_auto_investigation_can_ask_twice_without_losing_goal_or_mode(workspace):
+    client, path, _, model = workspace
+    model.plans = [dict(clarification=dict(question=q)) for q in ['哪个服务？', '哪段时间？', '是否需要日志？']]
+    url = path + '/messages'
+    current = (await client.post(url, json=dict(content='综合排查慢请求'))).json()
+    for answer in ['api', '近两小时']:
+        response = await client.post(url, json=dict(content=answer, clarification_id=current['id']))
+        assert response.status_code == 200 and response.json()['clarification']
+        current = response.json()
+    assert all(text in model.seen[-1].content for text in ('综合排查慢请求', 'api', '近两小时'))
+
+
+async def test_interleaved_replies_follow_their_actual_question(workspace):
+    client, path, service, model = workspace
+    from app.copilot.models import CopilotMessage
+    url = path + '/messages'
+    model.plans = [dict(clarification=dict(question='哪个服务？')), dict(clarification=dict(question='还有哪些要求？'))]
+    first = (await client.post(url, json=dict(content='综合排查应用'))).json()
+    async with service.session_factory.begin() as session:
+        reply = await session.get(CopilotMessage, first['id'])
+        from datetime import timedelta
+        session.add(CopilotMessage(session_id=reply.session_id, role='assistant', content='其他并发回复',
+                                   created_at=reply.created_at - timedelta(microseconds=1)))
+    response = await client.post(url, json=dict(content='网关', mode='investigate', clarification_id=first['id']))
+    assert response.status_code == 200 and '综合排查应用' in model.seen[-1].content
 
 
 async def test_local_project_report_is_isolated_from_model_and_operational_tools(workspace, tmp_path, monkeypatch):

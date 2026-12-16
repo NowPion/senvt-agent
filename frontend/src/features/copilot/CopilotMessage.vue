@@ -10,6 +10,12 @@ const expanded = ref(false);
 const ticket = computed(() => props.message.proposed_ticket);
 const expired = computed(() => ticket.value && Date.parse(ticket.value.expires_at) <= props.now);
 const failed = computed(() => props.message.tool_runs.filter((run) => !run.succeeded).length);
+function verified(role: string) {
+  const observations = props.message.task?.observations.filter(item => item.role === role) ?? [];
+  const latest = observations.filter(item => item.attempt === observations.at(-1)?.attempt);
+  return latest.length > 0 && latest.every(item => item.succeeded) &&
+    (role !== 'logs' || latest.some(item => item.tool_name !== 'docker_ps_inspect'));
+}
 </script>
 
 <template>
@@ -19,7 +25,7 @@ const failed = computed(() => props.message.tool_runs.filter((run) => !run.succe
       <ol class="mt-2 space-y-1">
         <li v-for="(step, index) in message.task.steps" :key="step.role">
           {{ index + 1 }}. {{ step.objective }}
-          <span class="muted"> · {{ message.task.observations.some(item => item.role === step.role && item.succeeded) ? '已取证' : '未核实' }}</span>
+          <span class="muted"> · {{ verified(step.role) ? '已取证' : '未核实' }}</span>
         </li>
       </ol>
     </details>

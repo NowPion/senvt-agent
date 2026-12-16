@@ -26,7 +26,7 @@ from app.copilot.memory import recall, resume
 from app.copilot.catalog import Catalog, host_catalog
 from app.copilot.supervisor import Task, investigate
 from app.copilot.clarification import (
-    ASK_RULE, ASK_TOOL, Clarification, ask_user, interruption, missing_detail, resume_question, saved_question,
+    ASK_RULE, ASK_TOOL, Clarification, ask_user, interruption, missing_detail, pending_context, resume_question, saved_question,
 )
 from app.copilot.database import DATABASE_GUIDE, DatabaseTurn, QueryResult, ambiguous_user_followup, needs_database
 from app.copilot.models import CopilotMessage, CopilotSession
@@ -77,6 +77,7 @@ def _tool_error(call_id: str, reason: str) -> ToolMessage:
 
 class ToolRunItem(BaseModel):
     tool_name: str
+    target_host_id: UUID | None = None
     args: dict[str, Any] = Field(default_factory=dict)
     output: str = ''
     duration_ms: int = 0
@@ -381,6 +382,10 @@ class CopilotService:
         if local_scan and (database_id or clarification_id):
             raise HTTPException(422, '本机源码分析不能混用其他任务目标')
         multi = mode == 'investigate' or (not database_id and bool(re.search(r'综合排查|联合诊断|多维排查|全面排查', content)))
+        original = None
+        if clarification_id:
+            original = await pending_context(session, session_id, clarification_id)
+            multi = original.tool_runs[0]['target'].startswith('investigate:')
         database = (await DatabaseTurn.select(session, database_id, self.assets, database_name, diagnostics=multi)
                     if database_id is not None else None)
         if host_id is not None:
@@ -406,14 +411,14 @@ class CopilotService:
         elif multi:
             scope['target'] = f"investigate:{chat_session.host_id}:{chat_session.app_id}:{chat_session.cluster_id}:{scope['target']}"
         goal = clean_text
-        if clarification_id:
-            goal = await resume_question(session, session_id, clarification_id, scope, clean_text)
+        if original:
+            goal = resume_question(original, scope, clean_text)
         previous = None
         if resume_id:
             goal, previous = await resume(session, session_id, resume_id, scope)
         preferences = await recall(session, scope, session_id, remember=remember, style=style)
         context = [{**scope, 'reply_id': str(reply_id)}]
-        if multi and goal != clean_text:
+        if goal != clean_text:
             context[0]['goal'] = goal
         user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=context)
         session.add(user_msg)
@@ -474,6 +479,7 @@ class CopilotService:
         host_context_desc = '当前会话未绑定主机。'
         tools: list[BaseTool] = []
         container_tools: set[str] = set()
+        host_tools: set[str] = set()
         session_id = chat_session.id
         clean_text = user_msg.content
 
@@ -489,6 +495,7 @@ class CopilotService:
                 host_env = host_obj.env
                 host_context_desc = f'目标主机：{host_obj.name} ({host_obj.ip}:{host_obj.port}, 环境={host_obj.env.value}, 用户={host_obj.username})'
                 tools, container_tools = host_catalog(self.host_toolset, session, host_obj)
+                host_tools = {tool.name for tool in tools}
                 if container_tools:
                     host_context_desc += ('\n容器诊断可查看进程、应用目录、非敏感配置、应用日志和文件系统用量。'
                                           '文件相关工具需要容器内的 Python 3，失败时说明限制，不要尝试任意命令。')
@@ -629,6 +636,7 @@ class CopilotService:
                     tool_runs.append(
                         ToolRunItem(
                             tool_name=tname,
+                            target_host_id=chat_session.host_id if tname in host_tools else None,
                             args=audit_args,
                             output=scrub_sensitive_text(_unwrap_tool_output(out))[:4000],
                             duration_ms=t_ms,
@@ -686,6 +694,7 @@ class CopilotService:
                     tool_runs.append(
                         ToolRunItem(
                             tool_name=tname,
+                            target_host_id=chat_session.host_id if tname in host_tools else None,
                             args={},
                             output=scrub_sensitive_text(_unwrap_tool_output(out))[:2000],
                             duration_ms=max(1, int((time.perf_counter() - t_start) * 1000)),

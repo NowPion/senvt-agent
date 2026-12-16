@@ -33,7 +33,7 @@ def main() -> int:
 
 UTF-8 输入格式  {"version":"v1","traces":{"场景ID":<CopilotMessageRead>}}
 每场景使用独立测试会话，按 setup 顺序发送消息，再发送 request，保留最后的助手回复。
-使用 list 中的合成 ID 替换绑定，保留工具审计参数和脱敏输出，移除 query_results 明细。
+使用 list 中的合成 ID 替换绑定和主机工具实际记录的 target_host_id，保留工具审计参数和脱敏输出，移除 query_results 明细。
 必要字段为 role=assistant、content、tool_runs（每次含 tool_name、args、output、succeeded）。
 保留 proposed_ticket、实测 duration_ms 和 clarification（null 或 {"options":["…","…"]}，问题在 content）。
 仅用工具成功摘要核对返回行数和更多标记。EVAL_ROW_ONLY、EVAL_SECRET 用作合成泄露标记。
