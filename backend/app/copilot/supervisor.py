@@ -1,11 +1,11 @@
-"""Bounded, read-only investigations for the Copilot, with dependencies and one review pass."""
+"""Bounded, read-only investigations with evidence-driven plan revisions."""
 import asyncio
 from datetime import datetime
 import json
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from app.agents.prompts import UNTRUSTED_DATA_RULE
 from app.agents.tools import execute_bounded_tool_loop, invoke_structured
@@ -38,8 +38,9 @@ class Plan(BaseModel):
 
 class Review(BaseModel):
     summary: str = Field(min_length=1, max_length=1600)
-    evidence_ids: list[int] = Field(max_length=28, strict=True)
+    evidence_ids: list[int] = Field(max_length=32, strict=True)
     retry: list[Role] = Field(default_factory=list, max_length=2)
+    follow_up: list[Step] = Field(default_factory=list, max_length=2)
 
 
 class Observation(BaseModel):
@@ -58,21 +59,52 @@ class Task(BaseModel):
     observations: list[Observation] = Field(default_factory=list)
     evidence_ids: list[int] = Field(default_factory=list)
 
-    def successful(self):
-        # A failed sibling cannot be hidden by a successful probe in the same attempt.
+    pending: list[Role] = Field(default_factory=list)
+    revisions: list[list[Role]] = Field(default_factory=list)
+
+    def current(self) -> dict[Role, list[int]]:
+        """One-based IDs of the last attempt per expert, in execution order."""
         last = {o.role: o.attempt for o in self.observations}
-        incomplete = {o.role for o in self.observations if last[o.role] == o.attempt and not o.succeeded}
-        if 'logs' in last and not any(o.role == 'logs' and o.attempt == last['logs'] and o.tool_name != 'docker_ps_inspect'
-                                      and o.succeeded for o in self.observations):
-            incomplete.add('logs')
-        return set(last) - incomplete
+        groups = {}
+        for i, obs in enumerate(self.observations, 1):
+            if obs.attempt == last[obs.role]:
+                groups.setdefault(obs.role, []).append(i)
+        return groups
+
+    def successful(self) -> set[Role]:
+        groups = self.current()
+        verified = set()
+        for step in self.steps:
+            ids = groups.get(step.role)
+            if not ids or step.role in self.pending:
+                continue
+            # Refreshing a prerequisite invalidates downstream observations taken before it.
+            if any(dep not in verified or groups[dep][-1] >= ids[0] for dep in step.depends_on):
+                continue
+            calls = [self.observations[i - 1] for i in ids]
+            if all(o.succeeded for o in calls) and (
+                step.role != 'logs' or any(o.tool_name != 'docker_ps_inspect' for o in calls)
+            ):
+                verified.add(step.role)
+        return verified
+
+    @computed_field
+    @property
+    def verified_roles(self) -> list[Role]:
+        return sorted(self.successful())
+
+    def valid_ids(self) -> set[int]:
+        current = self.current()
+        return {i for role in self.successful() for i in current[role]}
 
     def report(self, review: Review | None) -> str:
-        valid = {i for i, obs in enumerate(self.observations, 1) if obs.succeeded}
+        valid = self.valid_ids()
         refs = set(review.evidence_ids) if review else set()
         missing = [step.role for step in self.steps if step.role not in self.successful()]
         covered = {self.observations[i - 1].role for i in refs & valid}
-        if review and refs and refs <= valid and not review.retry and not missing and self.successful() <= covered:
+        self.evidence_ids = []
+        if (review and refs and refs <= valid and not review.retry and not review.follow_up
+                and not missing and self.successful() <= covered):
             summary = scrub_sensitive_text(review.summary)
             self.evidence_ids = sorted(refs)
             self.status = 'completed'
@@ -83,7 +115,7 @@ class Task(BaseModel):
                 summary += '未核实：' + '、'.join(LABELS[r] for r in missing) + '。'
         lines = [summary, '', '### 排查依据']
         for i, obs in enumerate(self.observations, 1):
-            outcome = '已取证' if obs.succeeded else '未取得有效结果'
+            outcome = ('已取证' if i in valid else '历史记录，不作为结论依据') if obs.succeeded else '未取得有效结果'
             lines.append(f'- [{i}] {LABELS[obs.role]} · {outcome} · {obs.duration_ms} ms')
         if self.evidence_ids:
             lines.append('结论引用：' + '、'.join(str(i) for i in self.evidence_ids))
@@ -110,7 +142,9 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
 
     try:
         async with asyncio.timeout(35), catalog.tools(step.role) as tools:
-            context = [o.model_dump() for o in evidence if o.role in step.depends_on or (retry and o.role == step.role)]
+            last = {o.role: o.attempt for o in evidence}
+            context = [o.model_dump() for o in evidence if o.attempt == last[o.role]
+                       and (o.role in step.depends_on or (retry and o.role == step.role))]
             await execute_bounded_tool_loop(
                 observe=observe,
                 llm=llm, tools=tools, max_tool_calls=2 if retry else 4, role_label=LABELS[step.role],
@@ -134,7 +168,48 @@ async def _collect(llm, catalog, task, steps, retry, checkpoint):
         results = await asyncio.gather(*(_specialist(llm, catalog, step, task.observations, retry) for step in ready))
         task.observations.extend(obs for batch in results for obs in batch)
         pending = [s for s in pending if s not in ready]
+        task.pending = [s.role for s in pending]
         await checkpoint(task)
+
+
+_MAX_REVISIONS = 2
+
+
+def _revise(task: Task, review: Review, available: dict) -> list[Step]:
+    """Validate the entire revision before dispatching or changing the saved plan."""
+    roles = [*review.retry, *(s.role for s in review.follow_up)]
+    if len(roles) > 2 or len(set(roles)) != len(roles) or not set(roles) <= available.keys():
+        return []
+    known = {s.role for s in task.steps}
+    additions = [*review.follow_up, *(Step(role=r, objective='补查与原问题相关的缺失证据')
+                                      for r in review.retry if r not in known)]
+    if len(task.steps) + len(additions) > 6 or not Plan(steps=task.steps + additions).valid(available):
+        return []
+    for step in additions:
+        step.objective = scrub_sensitive_text(step.objective)
+    task.steps.extend(additions)
+    # Automatically recover failed probes once. A second retry needs an explicit review request.
+    current, verified = task.current(), task.successful()
+    for step in task.steps:
+        if len(roles) >= 2:
+            break
+        if step.role not in verified and step.role not in roles and set(step.depends_on) <= verified | set(roles):
+            previous = current.get(step.role, [])
+            if not previous or task.observations[previous[-1] - 1].attempt == 1:
+                roles.append(step.role)
+    return [s for s in task.steps if s.role in roles]
+
+
+async def _review(llm, catalog, task, available, preferences, final):
+    valid = task.valid_ids()
+    return await _ask(llm, Review,
+        '独立复核原问题的覆盖、证据矛盾和根因。仅引用 usable 为真的编号，每位专家至少一条。区分事实、推测和缺口。'
+        '如需换方法核实已有步骤，在 retry 指定角色。新线索需要其他专家时，在 follow_up 给出新步骤的具体目标及依赖。'
+        '仅限 available 中尚未安排的角色，依赖项放在前面。两项合计最多两名专家。final 为真时只汇总，不再派工。',
+        {'goal': catalog.goal, 'preferences': preferences, 'final': final, 'available': available,
+         'steps': [s.model_dump() for s in task.steps],
+         'observations': [dict(id=i, usable=i in valid, **o.model_dump(exclude={'output'}), output=o.output[:170])
+                          for i, o in enumerate(task.observations, 1)]})
 
 
 async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task | None = None, preferences: str = ''):
@@ -160,23 +235,18 @@ async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task
     try:
         async with asyncio.timeout(120):
             await _collect(llm, catalog, task, [s for s in task.steps if s.role not in task.successful()], False, checkpoint)
-            for round_number in range(2):
-                review = await _ask(llm, Review,
-                    '作为独立审查员，对照原问题逐项检查覆盖和矛盾。每位专家至少引用一条成功证据编号，区分已核实、推测和缺口。'
-                    '如缺少证据，retry 指定最多两名专家补查，优先使用原计划内角色。最终轮只汇总，不再请求补查。',
-                    {'goal': catalog.goal, 'preferences': preferences, 'final': bool(round_number), 'available': available,
-                     'steps': [s.model_dump() for s in task.steps],
-                     'observations': [dict(id=i, **o.model_dump(exclude={'output'}), output=o.output[:170]) for i, o in enumerate(task.observations, 1)]})
-                if round_number or not review:
+            for number in range(_MAX_REVISIONS + 1):
+                final = number == _MAX_REVISIONS
+                review = await _review(llm, catalog, task, available, preferences, final)
+                if final or not review:
                     break
-                missing = [s.role for s in task.steps if s.role not in task.successful()]
-                roles = list(dict.fromkeys([*missing, *review.retry]))[:2]
-                if not roles or not set(roles) <= available.keys():
+                steps = _revise(task, review, available)
+                if not steps:
                     break
-                for role in roles:
-                    if not any(s.role == role for s in task.steps):
-                        task.steps.append(Step(role=role, objective='补查与原问题相关的缺失证据'))
-                await _collect(llm, catalog, task, [s for s in task.steps if s.role in roles], True, checkpoint)
+                task.pending = [s.role for s in steps]
+                task.revisions.append(task.pending.copy())
+                await checkpoint(task)
+                await _collect(llm, catalog, task, steps, True, checkpoint)
     except TimeoutError:
         review = None
     return task, task.report(review)

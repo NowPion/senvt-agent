@@ -39,6 +39,18 @@ describe('工作台对话正文', () => {
     expect(view.get('li').text()).toContain('未核实');
   });
 
+  it('shows the changed plan and marks dependent evidence stale while its prerequisite is rechecked', () => {
+    const view = renderMessage('正在复核', { task: {
+      steps: [{ role: 'host', objective: '检查主机', depends_on: [] },
+        { role: 'docker', objective: '检查容器', depends_on: ['host'] }],
+      status: 'running', pending: ['host'], revisions: [['host']], evidence_ids: [],
+      observations: ['host', 'docker'].map(role => ({ role, attempt: 1, tool_name: 'read', output: 'ok', duration_ms: 10, succeeded: true })),
+    } });
+    expect(view.text()).toContain('已调整 1 轮');
+    expect(view.findAll('li')[0].text()).toContain('待复核');
+    expect(view.findAll('li')[1].text()).toContain('未核实');
+  });
+
   it('renders a report with structure, line breaks, a table and a verbatim block', () => {
     const view = renderMessage([
       '## 巡检结果', '', '**注意** `api`', '需要复查', '', '1. 核对资源', '2. 查看日志', '',

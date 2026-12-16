@@ -10,22 +10,29 @@ const expanded = ref(false);
 const ticket = computed(() => props.message.proposed_ticket);
 const expired = computed(() => ticket.value && Date.parse(ticket.value.expires_at) <= props.now);
 const failed = computed(() => props.message.tool_runs.filter((run) => !run.succeeded).length);
-function verified(role: string) {
-  const observations = props.message.task?.observations.filter(item => item.role === role) ?? [];
+function stepStatus(role: string) {
+  const task = props.message.task;
+  if (task?.pending?.includes(role)) return '待复核';
+  if (task?.verified_roles) return task.verified_roles.includes(role) ? '已取证' : '未核实';
+  // Earlier servers only returned raw calls. Do not treat pending work as current evidence.
+  if (task?.pending?.length) return '未核实';
+  const observations = task?.observations.filter(item => item.role === role) ?? [];
   const latest = observations.filter(item => item.attempt === observations.at(-1)?.attempt);
   return latest.length > 0 && latest.every(item => item.succeeded) &&
-    (role !== 'logs' || latest.some(item => item.tool_name !== 'docker_ps_inspect'));
+    (role !== 'logs' || latest.some(item => item.tool_name !== 'docker_ps_inspect')) ? '已取证' : '未核实';
 }
 </script>
 
 <template>
   <article data-testid="copilot-message" class="min-w-0 space-y-2 [overflow-wrap:anywhere]">
     <details v-if="message.task" class="panel p-3 text-sm" :open="message.task.status !== 'completed'">
-      <summary class="cursor-pointer font-medium">排查计划 · {{ { running: '进行中', partial: '部分完成', completed: '已完成' }[message.task.status] }}</summary>
+      <summary class="cursor-pointer font-medium">排查计划 · {{ { running: '进行中', partial: '部分完成', completed: '已完成' }[message.task.status] }}
+        <span v-if="message.task.revisions?.length" class="muted"> · 已调整 {{ message.task.revisions.length }} 轮</span>
+      </summary>
       <ol class="mt-2 space-y-1">
         <li v-for="(step, index) in message.task.steps" :key="step.role">
           {{ index + 1 }}. {{ step.objective }}
-          <span class="muted"> · {{ verified(step.role) ? '已取证' : '未核实' }}</span>
+          <span class="muted"> · {{ stepStatus(step.role) }}</span>
         </li>
       </ol>
     </details>

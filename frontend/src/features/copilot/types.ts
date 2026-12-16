@@ -54,6 +54,9 @@ export interface CopilotMessageRead {
   clarification?: { question: string; options: string[] } | null;
   task?: {
     status: 'running' | 'completed' | 'partial';
+    pending?: string[];
+    revisions?: string[][];
+    verified_roles?: string[];
     steps: { role: string; objective: string; depends_on: string[] }[];
     observations: { role: string; attempt?: number; succeeded: boolean; tool_name: string; output: string; duration_ms: number }[];
     evidence_ids: number[];

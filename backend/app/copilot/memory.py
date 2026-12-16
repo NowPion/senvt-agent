@@ -62,6 +62,6 @@ async def resume(session, session_id, message_id, scope):
         task.observations = []
         task.started_at = utcnow()
     else:
-        completed = task.successful()
-        task.observations = [item for item in task.observations if item.succeeded and item.role in completed]
+        valid = task.valid_ids()
+        task.observations = [item for i, item in enumerate(task.observations, 1) if i in valid]
     return meta.get('goal', original.content), task
