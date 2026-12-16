@@ -20,9 +20,8 @@ class Progress(BaseModel):
     verified: int
 
 
-def _latest(session_id):
-    return select(CopilotMessage).where(CopilotMessage.session_id == session_id).order_by(
-        CopilotMessage.created_at.desc()).limit(1)
+def _request(session_id):
+    return select(CopilotMessage).where(CopilotMessage.session_id == session_id, CopilotMessage.role == 'user')
 
 
 def _running(message):
@@ -34,7 +33,9 @@ def _running(message):
 
 
 async def progress(session, session_id, request_id):
-    message = await session.scalar(_latest(session_id))
+    message = await session.scalar(_request(session_id).where(
+        CopilotMessage.tool_runs[0]['request_id'].as_string() == str(request_id)).order_by(
+            CopilotMessage.created_at.desc()).limit(1))
     meta = _running(message)
     if meta and meta.get('request_id') == str(request_id):
         task = Task.model_validate(meta['task'])
@@ -43,7 +44,7 @@ async def progress(session, session_id, request_id):
 
 
 async def request_stop(session, session_id, message_id, command: Control):
-    message = await session.scalar(_latest(session_id).with_for_update())
+    message = await session.scalar(_request(session_id).where(CopilotMessage.id == message_id).with_for_update())
     meta = _running(message)
     if not meta or message.id != message_id:
         raise HTTPException(409, '任务已更新或停止，请刷新确认')

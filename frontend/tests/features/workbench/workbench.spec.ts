@@ -159,6 +159,19 @@ describe('copilot read-only database scope', () => {
     } finally { wrapper.unmount(); }
   });
 
+  it('tracks a short answer to a clarification from an automatic investigation', async () => {
+    const pending = { ...reply('ask'), clarification: { question: '哪个服务？', options: ['api'] } };
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages: [pending] });
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('m1'));
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      await ask(wrapper, 'api');
+      expect(send).toHaveBeenCalledWith('s1', expect.objectContaining({
+        request_id: expect.any(String), content: 'api', clarification_id: 'ask',
+      }));
+    } finally { wrapper.unmount(); }
+  });
+
   it('does not offer to resume a cancelled investigation', async () => {
     const cancelled = { ...reply('stop'), task: { status: 'cancelled' as const, steps: [], observations: [], evidence_ids: [] } };
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages: [cancelled] });

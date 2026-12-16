@@ -276,7 +276,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       }
       const id = active.value.id;
       const latest = active.value.messages.at(-1);
-      const tracking = !localScan && (investigate.value || /综合排查|联合诊断|多维排查|全面排查/.test(text));
+      const tracking = !localScan && (investigate.value || latest?.clarification || /综合排查|联合诊断|多维排查|全面排查/.test(text));
       const requestId = tracking ? globalThis.crypto?.randomUUID?.() : undefined;
       if (requestId) track(id, requestId);
       const answer = await api.sendCopilotMessage(id, {

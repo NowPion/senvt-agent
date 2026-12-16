@@ -203,7 +203,10 @@ def run_copilot_turn(db_session, asset_service, deployment_service, sample_prod_
             async def request_tools(self, messages):
                 requests.append(list(messages))
                 if len(requests) <= len(batches):
-                    return batches[len(requests) - 1]
+                    answer = batches[len(requests) - 1]
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
                 return AIMessage(content='已汇总')
 
             async def ainvoke(self, messages):
@@ -321,6 +324,13 @@ async def test_copilot_preserves_evidence_when_final_summary_times_out(run_copil
         assert not commands and '尚未执行' in reply.content
     else:
         assert len(commands) == 1 and '未能生成' in reply.content
+
+
+async def test_copilot_keeps_pending_ticket_if_next_bound_call_times_out(run_copilot_turn):
+    proposal = AIMessage(content='', tool_calls=[_proposal('queued')])
+    reply, requests, commands, tickets = await run_copilot_turn(proposal, TimeoutError('private'), budget=4)
+    assert not commands and len(tickets) == 1 and tickets[0].id == reply.proposed_ticket.id
+    assert '尚未执行' in reply.content
 
 
 async def test_invalid_proposal_and_unknown_tool_are_errors_in_audit_and_model_history(run_copilot_turn):

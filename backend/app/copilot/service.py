@@ -46,7 +46,7 @@ COPILOT_SYSTEM_PROMPT = f"""你是 senvt-agent 极速智能运维助手（Ops Co
 工作准则：
 1. 全部使用简洁清晰的**简体中文**回复，直接给结论和关键数据，不要写空泛的套话。
 2. 接到检查/查询请求时，立刻调用最直接的 L0 只读工具取证（如 `docker_ps_inspect`、`docker_stats_snapshot`、`docker_logs_stats`、`docker_inspect_container`、`host_http_probe`、`host_read_config_file`、`host_overview_stats`、`host_disk_inode`），尽量少轮次完成，拿到真实数据后立即总结。
-3. 当用户要求验证某个业务是否正常时，不仅看 `docker ps` 和日志，还可以主动调用 `host_http_probe` 探测本机端口（如 80、9090 等），给出确定的业务可用性结论！
+3. 对用户明确指定的指标，只查所问项目。HTTP 状态码使用 `host_http_probe`，容器重启次数使用 `docker_inspect_container` 的 RestartCount。逐项写明指标名和实测数值，标明历史计数。无需重复探测、枚举端口、读取日志或调用通用命令。单个健康检查仅代表该端点当时的响应，不能据此推断整体业务状态。
 4. 当用户要求执行变更操作（例如重启容器、重载 Caddy/Nginx、清理无用镜像、重启 systemd 服务、回滚应用版本或执行任意运维命令）时，调用 `propose_remediation_action` 工具生成一张**人工审批工单卡片**；绝对不要假装已经执行了变更。
 5. 如果没有配置目标主机，提示用户在会话顶部选择一台已连通的服务器。
 6. 本轮就要回答用户提出的每一项问题。采集结束后先给出结论和关键数据，明确哪些尚未核实。不要只回复检查计划或要求用户追问才给结果。
@@ -249,14 +249,17 @@ class CopilotService:
         saved_task = (msg.tool_runs or [{}])[-1].get('task')
         task = Task.model_validate(saved_task) if saved_task else None
         runs = [ToolRunItem.model_validate(r) for r in msg.tool_runs or [] if 'tool_name' in r]
+        content = msg.content
         if task:
             runs = [ToolRunItem.model_validate(item.model_dump()) for item in task.observations]
+            if task.status == 'completed' and not task.covers_plan(set(task.evidence_ids)):
+                content = task.report(None)
         return CopilotMessageRead(
             id=msg.id,
             task=task,
             session_id=msg.session_id,
             role=msg.role,
-            content=msg.content,
+            content=content,
             clarification=saved_question(msg),
             tool_runs=runs if msg.role == 'assistant' else [],
             proposed_ticket=proposed,
@@ -593,9 +596,12 @@ class CopilotService:
                         interrupt=interrupt, blocked=blocked, record=record, replay_args=replay,
                         error_text=error_text, finished=finished)
                 except (OpenAIError, TimeoutError):
-                    if not database or not tool_runs:
+                    if created_ticket_ids:
+                        last_text = '已生成审批工单，等待确认，尚未执行变更。'
+                    elif database and tool_runs:
+                        last_text = database.fallback() if database.results else '模型未能完成总结，请展开工具记录查看查询情况。'
+                    else:
                         raise
-                    last_text = database.fallback() if database.results else '模型未能完成总结，请展开工具记录查看查询情况。'
 
             if not last_text:
                 last_text = await _summarize(llm, messages, _FINAL_ANSWER)

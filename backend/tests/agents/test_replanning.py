@@ -72,6 +72,39 @@ async def execute(reviews, steps=None):
     return task, answer, catalog.calls, model.payloads, saved
 
 
+async def test_database_revision_measures_again_instead_of_replaying_the_first_count():
+    from app.copilot.catalog import Catalog
+    from app.copilot.database import DatabaseTurn
+    counts = iter([3, 4])
+    async def query(body):
+        return {'count': next(counts)}
+    reader = SimpleNamespace(profile=SimpleNamespace(engine='postgresql'), query=query)
+    service = SimpleNamespace(session_factory=None, host_toolset=None, mcp_registry=None)
+    catalog = Catalog(service, None, DatabaseTurn(reader), '检查业务表总数')
+    async def measure():
+        async with catalog.tools('database') as tools:
+            count = next(t for t in tools if t.name == 'database_count_rows')
+            return await count.ainvoke({'schema_name': 'public', 'table': 'orders'})
+    assert '"count": 3' in await measure()
+    assert '"count": 4' in await measure()
+
+
+async def test_resume_of_second_revision_keeps_the_two_call_budget_and_no_extra_revisions():
+    from app.copilot.supervisor import Task, Step
+    task = Task(steps=[Step(**step('host'))], pending=['host'], revisions=[['host'], ['host']])
+    planner = Planner([review([1], retry=['host'])] * 4, [])
+    async def three(messages):
+        if messages[-1].type == 'tool':
+            return AIMessage(content='done')
+        return AIMessage(content='', tool_calls=[dict(name='host_read', args={'nonce': n}, id=str(n)) for n in range(3)])
+    planner.bind_tools = lambda _: SimpleNamespace(ainvoke=three)
+    async def checkpoint(task):
+        pass
+    result, _ = await investigate(None, planner, Probes(), checkpoint, previous=task)
+    assert len(result.revisions) == 2 and result.status == 'partial'
+    assert sum(o.tool_name == 'host_read' for o in result.observations) == 2
+
+
 async def test_supervisor_does_not_spend_a_model_call_on_discarded_expert_summaries():
     async def checkpoint(task):
         pass

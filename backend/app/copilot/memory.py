@@ -29,6 +29,8 @@ def _successful_names(records):
             if data.get('status') != 'completed':
                 continue
             task = Task.model_validate(data)
+            if not task.covers_plan(set(task.evidence_ids)):
+                continue
             for i in sorted(task.valid_ids()):
                 yield task.observations[i - 1].tool_name
         elif record.get('succeeded'):
@@ -78,14 +80,20 @@ async def resume(session, session_id, message_id, scope):
             raise conflict
         if utcnow() - latest.created_at < timedelta(minutes=3):
             raise HTTPException(409, '排查可能仍在进行，请稍后刷新对话')
-    elif latest.role != 'assistant' or task.status not in ('partial', 'paused'):
+    elif latest.role != 'assistant' or (
+        task.status not in ('partial', 'paused')
+        and not (task.status == 'completed' and not task.covers_plan(set(task.evidence_ids)))
+    ):
         raise conflict
+    task.evidence_ids = []
     meta = original.tool_runs[0]
     if original.role != 'user' or any(meta.get(k) != v for k, v in scope.items()):
         raise conflict
     # A previous failure is not a new observation. Old data must be rechecked.
     if utcnow() - task.started_at > timedelta(minutes=15):
         task.observations = []
+        task.pending = []
+        task.revisions = []
         task.started_at = utcnow()
     else:
         valid = task.valid_ids()

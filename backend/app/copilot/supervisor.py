@@ -97,14 +97,18 @@ class Task(BaseModel):
         current = self.current()
         return {i for role in self.successful() for i in current[role]}
 
+    def covers_plan(self, refs: set[int]) -> bool:
+        if not refs or not refs <= self.valid_ids():
+            return False
+        covered = {self.observations[i - 1].role for i in refs}
+        return covered == {step.role for step in self.steps}
+
     def report(self, review: Review | None) -> str:
         valid = self.valid_ids()
         refs = set(review.evidence_ids) if review else set()
         missing = [step.role for step in self.steps if step.role not in self.successful()]
-        covered = {self.observations[i - 1].role for i in refs & valid}
         self.evidence_ids = []
-        if (review and refs and refs <= valid and not review.retry and not review.follow_up
-                and not missing and self.successful() <= covered):
+        if review and not review.retry and not review.follow_up and self.covers_plan(refs):
             summary = scrub_sensitive_text(review.summary)
             self.evidence_ids = sorted(refs)
             self.status = 'completed'
@@ -242,8 +246,10 @@ async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task
     review = None
     try:
         async with asyncio.timeout(120):
-            await _collect(llm, catalog, task, [s for s in task.steps if s.role not in task.successful()], False, checkpoint)
-            for number in range(_MAX_REVISIONS + 1):
+            completed_rounds = min(len(task.revisions), _MAX_REVISIONS)
+            await _collect(llm, catalog, task, [s for s in task.steps if s.role not in task.successful()],
+                           bool(completed_rounds), checkpoint)
+            for number in range(completed_rounds, _MAX_REVISIONS + 1):
                 final = number == _MAX_REVISIONS
                 review = await _review(llm, catalog, task, available, preferences, final)
                 if final or not review:

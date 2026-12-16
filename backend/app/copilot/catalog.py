@@ -70,7 +70,8 @@ class Catalog:
     @asynccontextmanager
     async def tools(self, role: Role):
         if role == 'database':
-            yield database_catalog(self.database, self.goal)
+            # Keep the selected route, but never reuse a prior attempt's query cache.
+            yield database_catalog(DatabaseTurn(self.database.reader), self.goal)
             return
         async with self.factory() as session:
             if role in _GROUPS:

@@ -181,6 +181,10 @@ async def test_progress_and_control_apply_to_the_exact_running_task_at_a_batch_b
     posting = asyncio.create_task(client.post(url, json=dict(content='综合排查主机和容器', request_id=request_id)))
     try:
         await asyncio.wait_for(started.wait(), 4)
+        if action == 'pause':
+            from app.copilot.models import CopilotMessage
+            async with service.session_factory.begin() as concurrent:
+                concurrent.add(CopilotMessage(session_id=path.split('/')[-1], role='assistant', content='上轮回复晚到'))
         progress = await client.get(path + '/investigation/' + request_id)
         assert progress.status_code == 200 and progress.json()['total'] == 2
         assert progress.json()['verified'] == 0 and 'observations' not in progress.text
@@ -203,6 +207,19 @@ async def test_progress_and_control_apply_to_the_exact_running_task_at_a_batch_b
         assert calls == ['host', 'docker']
     else:
         assert retry.status_code == 409 and calls == ['host']
+
+
+async def test_history_does_not_report_completion_or_repeat_stale_findings_after_upstream_retry(workspace):
+    from app.copilot.models import CopilotMessage
+    client, path, service, _ = workspace
+    async with service.session_factory.begin() as session:
+        session.add(CopilotMessage(session_id=path.split('/')[-1], role='assistant', content='stale summary',
+            tool_runs=[dict(task=dict(status='completed', steps=[step('host'), step('docker', 'host')],
+                evidence_ids=[1, 2], observations=[dict(role=r, tool_name='read', output='ok', succeeded=True, attempt=n)
+                    for r, n in [('host', 1), ('docker', 1), ('host', 2)]]))]))
+    last = (await client.get(path)).json()['messages'][-1]
+    assert last['task']['status'] == 'partial' and not last['task']['evidence_ids']
+    assert 'stale summary' not in last['content']
 
 
 async def test_planner_cannot_request_unbound_assets_or_circular_work(workspace):

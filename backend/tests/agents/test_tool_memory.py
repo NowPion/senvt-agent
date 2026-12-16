@@ -45,7 +45,7 @@ async def test_history_ranks_similar_successful_work_and_never_replays_previous_
 async def test_history_only_learns_from_current_verified_attempts_of_finished_tasks(db_session, state):
     def call(name, attempt, success):
         return dict(role='host', tool_name=name, output='private', succeeded=success, attempt=attempt)
-    task = dict(status=state, steps=[dict(role='host', objective='private')], observations=[
+    task = dict(status=state, steps=[dict(role='host', objective='private')], evidence_ids=[3], observations=[
         call('host_network_ports', 1, True), call('host_http_probe', 1, False), call('host_disk_inode', 2, True)])
     await history(db_session, [], task=task)
     result = await recall(db_session, {'target': 'ops:here'}, uuid4(), remember=True, style='default')
