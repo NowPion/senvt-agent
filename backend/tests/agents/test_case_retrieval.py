@@ -47,6 +47,7 @@ async def corpus(db_session):
     ('磁盘还有空间但 inode 用光了', 'inode'), ('容器因为 OOM 被杀了', 'oom'),
     ('Pod 报 OOMKilled', 'oom'), ('docker 一直重启怎么办', 'restart'),
     ('订单接口返回 503', 'api503'), ('HTTP 502 订单服务请求失败', 'api502'),
+    ('订单接口状态码：503', 'api503'), ('订单接口 HTTP: 502', 'api502'),
     ('Postgres 连接数已达上限', 'db'), ('域名解析不出来', 'dns'), ('接口响应超时', 'api'),
 ])
 async def test_rank_the_expected_case_first_without_fuzzy_matching_other_kinds(db_session, corpus, question, expected):

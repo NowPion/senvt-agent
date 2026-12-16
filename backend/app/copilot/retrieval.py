@@ -59,7 +59,7 @@ class Symptoms:
     def parse(cls, text):
         text = normalized(text)
         concepts = {key for key, pattern in _TERMS.items() if pattern.search(text)}
-        status_text = re.sub(r'(?:端口|port|:)\s*\d+|\d+\s*(?:端口|ms|毫秒)', ' ', text)
+        status_text = re.sub(r'(?:端口|port)\s*:?\s*\d+|(?<=[\d.\]]):\d+|\d+\s*(?:端口|ms|毫秒)', ' ', text)
         return cls(text, concepts, set(_STATUS.findall(status_text)), set(_tokens(text)))
 
     def similarity(self, topic):
