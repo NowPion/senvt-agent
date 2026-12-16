@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from app.assets.models import AssetHost
 from app.copilot.database import DatabaseTurn
 from app.copilot.models import CopilotMemory, CopilotMessage
+from app.copilot.retrieval import Symptoms, matches, normalized
 from app.copilot.supervisor import Task
 from app.db import utcnow
 from app.deployments.models import Application
@@ -54,7 +55,7 @@ class MemoryInput(BaseModel):
 
     def slot(self):
         group = 'note' if self.kind == 'correction' else self.kind
-        return group + ':' + _normalize(self.topic)
+        return group + ':' + normalized(self.topic)
 
 
 class MemoryItem(MemoryInput):
@@ -203,27 +204,14 @@ async def forget(session, item_id):
     await session.commit()
 
 
-def _normalize(text):
-    return ' '.join(normalize('NFKC', text).casefold().split())
-
-
-def _matches(topic, goal):
-    left = r'(?<![a-z0-9_])' if topic[0].isascii() else ''
-    right = r'(?![a-z0-9_])' if topic[-1].isascii() else ''
-    return re.search(left + re.escape(topic) + right, goal)
-
-
-def _relevance(item, goal):
-    topic = _normalize(item.topic)
+def _relevance(item, goal: Symptoms):
+    if item.kind == 'case':
+        return goal.similarity(item.topic)
+    topic = normalized(item.topic)
     if item.kind in ('note', 'correction') and topic == '通用偏好':
         return 4
-    if _matches(topic, goal):
+    if matches(topic, goal.text):
         return 3 if item.kind == 'correction' else 2
-    if item.kind == 'case':
-        # Require a specific symptom, not just shared words like “告警”.
-        symptom = re.sub('告警|报警|异常|故障|问题|排查', '', topic).strip()
-        if len(symptom) >= 2 and _matches(symptom, goal):
-            return 1
     return 0
 
 
@@ -235,7 +223,7 @@ async def retrieve(session, meta, goal, database):
     if database and (db_scope := _scope(meta, term=True)) != scope:
         selected |= (CopilotMemory.scope == db_scope) & (CopilotMemory.kind == 'term')
     rows = await session.scalars(select(CopilotMemory).where(selected).order_by(CopilotMemory.updated_at.desc()))
-    question = _normalize(goal)
+    question = Symptoms.parse(goal)
     ranked = [(score, row) for row in rows if (score := _relevance(row, question))]
     ranked.sort(key=lambda hit: -hit[0])
     # Validate only matched terms. A stale mapping or slow catalog must not block a turn.
