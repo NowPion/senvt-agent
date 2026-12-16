@@ -101,6 +101,23 @@ describe('copilot read-only database scope', () => {
     vi.mocked(api.listDatabases).mockResolvedValue([database]);
   });
 
+  it('distinguishes question count, tool failures and incomplete tasks in session quality', async () => {
+    const failed = { tool_name: 'check', args: {}, output: 'failed', succeeded: false, duration_ms: 12 };
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages: [
+      { ...reply('q'), clarification: { question: '请确认目标', options: [] } },
+      { ...reply('t'), task: { status: 'partial', steps: [], observations: [], evidence_ids: [] }, tool_runs: [failed] },
+      { ...reply('ok'), tool_runs: [{ ...failed, succeeded: true }] },
+    ] });
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      const panel = wrapper.get('[aria-label="会话评估"]');
+      expect(panel.text()).toContain('追问 1 次');
+      expect(panel.text()).toContain('工具失败 1 / 2');
+      expect(panel.text()).toContain('排查完成 0 / 1');
+      expect(panel.text()).toContain('平均用时 10 ms');
+    } finally { wrapper.unmount(); }
+  });
+
   it('only submits an explicit local source scan from its dedicated action', async () => {
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
     const send = vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('m1'));

@@ -92,6 +92,17 @@ const unavailable = computed(() => (!active.value || requiresNewSession.value) &
   (!!appId.value && !apps.value.some((item) => item.id === appId.value))
 ));
 
+const quality = computed(() => {
+  const replies = active.value?.messages.filter(m => m.role === 'assistant') ?? [];
+  const runs = replies.flatMap(m => m.tool_runs);
+  const tasks = replies.filter(m => m.task);
+  return {
+    replies: replies.length, questions: replies.filter(m => m.clarification).length,
+    failures: runs.filter(run => !run.succeeded).length, calls: runs.length,
+    completed: tasks.filter(m => m.task?.status === 'completed').length, tasks: tasks.length,
+    average: Math.round(replies.reduce((sum, m) => sum + m.duration_ms, 0) / Math.max(1, replies.length)),
+  };
+});
 const latestTask = computed(() => active.value?.messages.at(-1));
 function inspectProject() {
   if (busy.value || databaseKey.value || draft.value || targetChanged.value) return;
@@ -157,6 +168,16 @@ function submit(event?: KeyboardEvent) {
     <section class="conversation panel">
       <div class="panel-head flex-wrap gap-2">
         <h2 class="min-w-0 [overflow-wrap:anywhere]">{{ active?.title || (loading || failedId ? '运维对话' : '新对话') }}</h2>
+        <details v-if="quality.replies" class="muted text-xs" aria-label="会话评估">
+          <summary class="cursor-pointer">会话评估</summary>
+          <div class="mt-2 grid gap-1" aria-live="polite">
+            <span>追问 {{ quality.questions }} 次</span>
+            <span>工具失败 {{ quality.failures }} / {{ quality.calls }}</span>
+            <span>排查完成 {{ quality.completed }} / {{ quality.tasks }}</span>
+            <span>平均用时 {{ quality.average }} ms</span>
+            <span>当前对话的执行统计，不能推断回答准确率。</span>
+          </div>
+        </details>
         <el-button v-if="active" :disabled="busy" @click="open(active.id)">刷新对话</el-button>
       </div>
       <div class="targets space-y-2 p-4">
