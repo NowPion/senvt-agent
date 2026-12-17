@@ -1,5 +1,17 @@
-import type { InspectionRequest } from '../inspections/types';
+import type { HostGate, InspectionRequest } from '../inspections/types';
 import type { ScheduleRule } from './api';
+
+export const hostGateLabels: Record<HostGate, string> = {
+  all_ok: '全部主机正常才继续',
+  allow_warning: '允许警告',
+};
+
+export function describeInspection(plan: InspectionRequest) {
+  const targets = `${plan.host_ids.length} 台主机、${plan.app_ids.length} 个应用`;
+  return plan.order === 'hosts_first' && plan.host_gate
+    ? `先主机后应用 · ${hostGateLabels[plan.host_gate]} · ${targets}`
+    : `并行巡检 · ${targets}`;
+}
 
 export const weekdays = ['星期一', '星期二', '星期三', '星期四', '星期五', '星期六', '星期日'];
 

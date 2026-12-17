@@ -14,7 +14,9 @@ from app.db import utcnow
 from app.deployments.models import Application
 from app.operations.inspections.checks import Finding, inspect_target
 from app.operations.inspections.models import InspectionItem, InspectionRun
-from app.operations.inspections.schemas import InspectionReport, InspectionRow, RunSummary, StartInspection, Thresholds
+from app.operations.inspections.schemas import (
+    HostGate, InspectionReport, InspectionRow, Result, RunSummary, StartInspection, Thresholds,
+)
 from app.runtime.container import AppContainer
 from app.security.vault import scrub_sensitive_text
 
@@ -135,24 +137,63 @@ async def _check(services: AppContainer, report: InspectionReport, position: int
         return True
 
 
-async def execute_report(services: AppContainer, report: InspectionReport) -> None:
-    remaining = enumerate(report.items)
+async def _check_stage(
+    services: AppContainer, report: InspectionReport, targets: list[tuple[int, InspectionRow]],
+) -> bool:
+    remaining = iter(targets)
 
-    async def worker():
+    async def worker() -> bool:
         for position, item in remaining:
             if not await _check(services, report, position, item):
-                return
+                return False
+        return True
 
+    async with asyncio.TaskGroup() as group:
+        workers = [group.create_task(worker()) for _ in range(min(CONCURRENCY, len(targets)))]
+    # TaskGroup alone treats an individually cancelled worker as a normal exit.
+    return all(task.result() for task in workers)
+
+
+def _gate_reason(gate: HostGate, hosts: dict[Result, int]) -> str | None:
+    labels: dict[Result, str] = {'critical': '严重', 'unknown': '未知', 'skipped': '跳过'}
+    if gate == 'all_ok':
+        labels['warning'] = '警告'
+    blocked = [f'{label} {hosts[key]} 台' for key, label in labels.items() if hosts[key]]
+    if blocked:
+        return f"主机未通过门槛（{'、'.join(blocked)}），已跳过全部应用"
+    return None
+
+
+async def execute_report(
+    services: AppContainer, report: InspectionReport, *, host_gate: HostGate | None = None,
+) -> str | None:
     status = 'interrupted'
+    skip_reason = None
     try:
-        async with asyncio.TaskGroup() as group:
-            for _ in range(min(CONCURRENCY, report.total)):
-                group.create_task(worker())
+        targets = list(enumerate(report.items))
+        if host_gate is not None:
+            hosts = [target for target in targets if target[1].kind == 'host']
+            targets = [target for target in targets if target[1].kind == 'app']
+            if not hosts or not targets or not await _check_stage(services, report, hosts):
+                return None
+            # Only committed results from this active run can unlock the application stage.
+            async with services.session_factory() as session:
+                current = await get_report(session, report.id)
+            if not current or current.status != 'running' or current.completed != len(hosts):
+                return None
+            skip_reason = _gate_reason(host_gate, current.counts)
+        if not skip_reason and not await _check_stage(services, report, targets):
+            return None
         status = 'completed'
+        return skip_reason
     finally:
-        async with services.session_factory() as session:
-            await session.execute(update(InspectionRun).where(
+        async with services.session_factory.begin() as session:
+            active = await session.scalar(update(InspectionRun).where(
                 InspectionRun.id == report.id, InspectionRun.status == 'running',
                 InspectionRun.touched_at >= utcnow() - STALE_AFTER,
-            ).values(status=status, finished_at=utcnow()))
-            await session.commit()
+            ).values(status=status, finished_at=utcnow()).returning(InspectionRun.id))
+            if active is not None and skip_reason:
+                # No probe took place. Keep checked_at null so this cannot replace the last observation.
+                await session.execute(update(InspectionItem).where(
+                    InspectionItem.run_id == report.id, InspectionItem.kind == 'app', InspectionItem.status == 'pending',
+                ).values(status='skipped', summary=skip_reason))

@@ -22,6 +22,11 @@ const paused: Schedule = {
   rule: { frequency: 'daily', timezone: 'Asia/Shanghai', at: '21:30' }, retention: null,
   inspection: { host_ids: ['host-1'], app_ids: ['app-1'], thresholds: report.thresholds }, backup: null,
 };
+const stagedPaused: Schedule = {
+  ...paused,
+  name: '晨检',
+  inspection: { ...paused.inspection!, order: 'hosts_first', host_gate: 'all_ok' },
+};
 const run: ScheduleRun = {
   id: 'e1', schedule_id: 's1', name: paused.name, kind: 'inspection', timezone: 'Asia/Shanghai',
   created_at: timestamp, started_at: timestamp, finished_at: null, trigger: 'manual', status: 'running',
@@ -52,6 +57,8 @@ beforeEach(() => {
   vi.spyOn(api, 'listApps').mockResolvedValue([]);
   vi.spyOn(api, 'listDatabases').mockResolvedValue([]);
   vi.spyOn(api, 'createSchedule').mockResolvedValue(paused);
+  vi.spyOn(api, 'updateSchedule').mockResolvedValue(paused);
+  vi.spyOn(api, 'startInspection').mockRejectedValue(new Error('不应绕过任务调度'));
   vi.spyOn(api, 'runSchedule').mockResolvedValue(run);
   vi.spyOn(api, 'setScheduleEnabled').mockResolvedValue(paused);
 });
@@ -63,6 +70,88 @@ afterEach(() => {
 });
 
 describe('定时任务中心', () => {
+  it('keeps parallel as the default and requires both stages before saving a gate', async () => {
+    await openPage('/schedules?runId=r1');
+    const order = wrapper.get<HTMLSelectElement>('select[aria-label="巡检顺序"]');
+    expect(order.element.value).toBe('parallel');
+    expect(wrapper.find('[aria-label="主机门槛"]').exists()).toBe(false);
+    await order.setValue('hosts_first');
+    const gate = wrapper.get<HTMLSelectElement>('select[aria-label="主机门槛"]');
+    expect(gate.element.value).toBe('all_ok');
+    await gate.setValue('allow_warning');
+    expect(wrapper.text()).toMatch(/严重.*未知.*跳过.*应用/);
+    await wrapper.get('input[value="app-1"]').setValue(false);
+    expect(wrapper.text()).toContain('至少选择一台主机和一个应用');
+    expect(button('保存任务').element.disabled).toBe(true);
+    await wrapper.get('form').trigger('submit');
+    expect(api.createSchedule).not.toHaveBeenCalled();
+    await order.setValue('parallel');
+    expect(button('保存任务').element.disabled).toBe(false);
+    await button('保存任务').trigger('click');
+    expect(api.createSchedule).toHaveBeenCalledWith(expect.objectContaining({
+      inspection: { ...paused.inspection, app_ids: [] },
+    }));
+    expect(api.runSchedule).not.toHaveBeenCalled();
+  });
+
+  it('shows the saved gate, edits it and dispatches a manual run only on request', async () => {
+    vi.mocked(api.listSchedules).mockResolvedValue({ schedules: [stagedPaused], runs: [] });
+    await openPage();
+    expect(wrapper.get('article').text()).toMatch(/先主机后应用.*全部主机正常/);
+    await button('编辑').trigger('click');
+    await flushPromises();
+    expect(wrapper.get<HTMLSelectElement>('[aria-label="巡检顺序"]').element.value).toBe('hosts_first');
+    await wrapper.get('[aria-label="主机门槛"]').setValue('allow_warning');
+    const plan = { ...stagedPaused.inspection!, host_gate: 'allow_warning' as const };
+    vi.mocked(api.listSchedules).mockResolvedValue({ schedules: [{ ...stagedPaused, inspection: plan }], runs: [] });
+    await button('保存任务').trigger('click');
+    await flushPromises();
+    expect(api.updateSchedule).toHaveBeenCalledWith('s1', expect.objectContaining({ enabled: false, inspection: plan }));
+    expect(wrapper.get('article').text()).toMatch(/先主机后应用.*允许警告/);
+    expect(api.runSchedule).not.toHaveBeenCalled();
+    await button('立即运行').trigger('click');
+    expect(api.runSchedule).toHaveBeenCalledWith('s1');
+    expect(api.startInspection).not.toHaveBeenCalled();
+  });
+
+  it('copies a running rule into an independent paused draft without submitting on copy', async () => {
+    const original = { ...stagedPaused, enabled: true, next_run_at: timestamp };
+    vi.mocked(api.listSchedules).mockResolvedValue({ schedules: [original], runs: [] });
+    await openPage();
+    await button('复制为暂停草稿').trigger('click');
+    await flushPromises();
+    expect(api.createSchedule).not.toHaveBeenCalled();
+    expect(wrapper.get<HTMLInputElement>('[aria-label="任务名称"]').element.value).not.toBe(original.name);
+    expect(wrapper.get<HTMLSelectElement>('[aria-label="主机门槛"]').element.value).toBe('all_ok');
+    await wrapper.get('input[type="number"]').setValue(88);
+    await button('保存任务').trigger('click');
+    await flushPromises();
+    expect(api.createSchedule).toHaveBeenCalledWith(expect.objectContaining({
+      enabled: false, rule: original.rule,
+      inspection: { ...original.inspection, thresholds: { ...report.thresholds, disk_pct: 88 } },
+    }));
+    expect(original.inspection?.thresholds.disk_pct).toBe(76);
+    expect(api.updateSchedule).not.toHaveBeenCalled();
+    expect(api.runSchedule).not.toHaveBeenCalled();
+    expect(api.setScheduleEnabled).not.toHaveBeenCalled();
+  });
+
+  it('labels legacy inspections as parallel and never offers inspection controls for backups', async () => {
+    vi.mocked(api.listSchedules).mockResolvedValue({ schedules: [paused,
+      { ...paused, id: 'b1', kind: 'backup', inspection: null, retention: 3 }], runs: [] });
+    await openPage();
+    const [regular, backup] = wrapper.findAll('article');
+    expect(regular.text()).toContain('并行');
+    expect(backup.text()).not.toMatch(/并行|主机门槛|复制为暂停草稿/);
+    await button('新建任务').trigger('click');
+    await wrapper.get('[aria-label="巡检顺序"]').setValue('hosts_first');
+    await button('数据库备份').trigger('click');
+    expect(wrapper.find('[aria-label="主机门槛"]').exists()).toBe(false);
+    await wrapper.get('input[aria-label="任务名称"]').setValue('数据库');
+    await button('保存任务').trigger('click');
+    expect(api.createSchedule).toHaveBeenCalledWith(expect.objectContaining({ kind: 'backup', inspection: null }));
+  });
+
   it('keeps explicit missing targets and thresholds when drafting from a report, with no implicit submission', async () => {
     await openPage('/schedules?runId=r1');
     expect(api.createSchedule).not.toHaveBeenCalled();

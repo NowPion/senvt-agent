@@ -29,7 +29,7 @@ class ScheduleRoute(APIRoute):
                 message = {
                     'name': '请填写 1–80 个字符的任务名称，不要包含敏感信息',
                     'rule': '请检查执行时间、星期、间隔和时区是否有效',
-                    'inspection': '请选择 1–100 个不重复的巡检目标，并检查告警阈值',
+                    'inspection': '请选择 1–100 个不重复的目标并检查阈值。先主机后应用需同时选择主机、应用和主机门槛',
                     'retention': '请设置保留 1–90 份备份',
                 }.get(field, '任务参数无效，请检查任务类型和设置')
                 raise HTTPException(422, message) from None

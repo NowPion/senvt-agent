@@ -6,10 +6,14 @@ export interface InspectionThresholds {
   load_per_core: number;
 }
 
+export type HostGate = 'all_ok' | 'allow_warning';
+
 export interface InspectionRequest {
   host_ids: string[];
   app_ids: string[];
   thresholds: InspectionThresholds;
+  order?: 'parallel' | 'hosts_first';
+  host_gate?: HostGate | null;
 }
 
 export type InspectionResult = 'ok' | 'warning' | 'critical' | 'unknown' | 'skipped';

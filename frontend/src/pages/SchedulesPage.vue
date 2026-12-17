@@ -7,7 +7,7 @@ import { ApiError } from '../shared/api/http';
 import AppIcon from '../shared/AppIcon.vue';
 import ScheduleEditor from '../features/schedules/ScheduleEditor.vue';
 import type { Schedule, ScheduleInput, SchedulePage, ScheduleRun } from '../features/schedules/api';
-import { consumeDraft, describeRule, inZone } from '../features/schedules/rules';
+import { consumeDraft, describeInspection, describeRule, inZone } from '../features/schedules/rules';
 import type { InspectionRequest } from '../features/inspections/types';
 
 const route = useRoute();
@@ -22,7 +22,8 @@ const notice = ref('');
 const saving = ref(false);
 const loading = ref(false);
 const importing = ref(false);
-const editing = shallowRef<{ initial?: Schedule; draft?: InspectionRequest; key: symbol }>();
+interface EditorSource { initial?: Schedule; copyOf?: Schedule; draft?: InspectionRequest }
+const editing = shallowRef<EditorSource & { key: symbol }>();
 const filter = ref('');
 const runs = computed(() => (page.value?.runs ?? []).filter((run) => !filter.value || run.schedule_id === filter.value));
 const active = computed(() => new Map(page.value?.runs.filter((run) => ['running', 'queued'].includes(run.status))
@@ -64,11 +65,11 @@ async function refresh() {
   }
 }
 
-function edit(initial?: Schedule, draft?: InspectionRequest) {
+function edit(source: EditorSource = {}) {
   draftRequest?.abort();
   importing.value = false;
   actionError.value = notice.value = editorError.value = '';
-  editing.value = { initial, draft, key: Symbol() };
+  editing.value = { ...source, key: Symbol() };
 }
 
 function closeEditor() {
@@ -84,7 +85,7 @@ watch([() => route.query.runId, () => route.query.draft], async ([runId, draft])
   editing.value = undefined;
   if (draft === 'ai') {
     const plan = consumeDraft();
-    if (plan) edit(undefined, plan);
+    if (plan) edit({ draft: plan });
     else actionError.value = '巡检草稿无效或已被读取，请从 AI 自动化运维重新生成。';
   } else if (typeof runId === 'string' && runId) {
     const ctrl = new AbortController();
@@ -94,11 +95,11 @@ watch([() => route.query.runId, () => route.query.draft], async ([runId, draft])
     try {
       const report = await api.getInspection(runId, ctrl.signal);
       if (ctrl.signal.aborted) return;
-      edit(undefined, {
+      edit({ draft: {
         host_ids: report.items.filter((item) => item.kind === 'host').map((item) => item.target_id),
         app_ids: report.items.filter((item) => item.kind === 'app').map((item) => item.target_id),
         thresholds: report.thresholds,
-      });
+      } });
     } catch {
       if (!ctrl.signal.aborted) actionError.value = '未能读取巡检报告，请确认报告仍在保留范围内。';
     } finally {
@@ -182,7 +183,8 @@ onUnmounted(() => {
     <p v-if="notice || importing" class="text-sm text-[var(--accent)]" role="status">{{ importing ? '正在读取巡检报告…' : notice }}</p>
     <div class="schedule-layout">
       <ScheduleEditor v-if="editing" :key="editing.key"
-                      :initial="editing.initial" :draft="editing.draft" :busy="saving" :error="editorError"
+                      :initial="editing.initial" :copy-of="editing.copyOf" :draft="editing.draft"
+                      :busy="saving" :error="editorError"
                       @cancel="closeEditor" @save="save" />
       <section v-else class="panel" aria-label="任务列表">
         <div class="panel-head">
@@ -199,7 +201,8 @@ onUnmounted(() => {
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div>
               <h3 class="font-semibold text-base">{{ task.name }}</h3>
-              <p class="muted mt-1">{{ task.inspection ? `巡检 ${task.inspection.host_ids.length} 台主机、${task.inspection.app_ids.length} 个应用` : `${task.backup?.database_name ? `${task.backup.database_name} · ${task.backup.database}` : '控制台数据库'}备份，保留 ${task.retention} 份${task.backup?.replica_directory ? '，配置了异地副本' : ''}` }}</p>
+              <p v-if="task.inspection" class="muted mt-1">{{ describeInspection(task.inspection) }}</p>
+              <p v-else class="muted mt-1">{{ task.backup?.database_name ? `${task.backup.database_name} · ${task.backup.database}` : '控制台数据库' }}备份，保留 {{ task.retention }} 份{{ task.backup?.replica_directory ? '，配置了异地副本' : '' }}</p>
             </div>
             <el-tag :type="active.has(task.id) ? 'primary' : task.enabled ? 'success' : 'info'">
               {{ active.has(task.id) ? statuses[active.get(task.id)!] : task.enabled ? '已启用' : '已暂停' }}
@@ -215,7 +218,8 @@ onUnmounted(() => {
           <div class="flex flex-wrap items-center gap-2">
             <el-button :disabled="saving || active.has(task.id)" @click="change(task, 'run')">立即运行</el-button>
             <el-button :disabled="saving || active.has(task.id)" @click="change(task, 'toggle')">{{ task.enabled ? '暂停' : '启用' }}</el-button>
-            <el-button text :disabled="saving || active.has(task.id)" @click="edit(task)">编辑</el-button>
+            <el-button text :disabled="saving || active.has(task.id)" @click="edit({ initial: task })">编辑</el-button>
+            <el-button v-if="task.inspection" text :disabled="saving" @click="edit({ copyOf: task })">复制为暂停草稿</el-button>
             <el-button text type="danger" :disabled="saving || active.has(task.id)" @click="change(task, 'delete')">删除</el-button>
           </div>
         </article>

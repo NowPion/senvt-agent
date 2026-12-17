@@ -1,25 +1,26 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from 'vue';
 import { api } from '../../app/api';
-import type { InspectionRequest } from '../inspections/types';
+import type { HostGate, InspectionRequest } from '../inspections/types';
 import type { DatabaseProfile } from '../databases/api';
 import type { Schedule, ScheduleInput, ScheduleRule } from './api';
-import { weekdays } from './rules';
+import { hostGateLabels, weekdays } from './rules';
 
 const props = defineProps<{
   initial?: Schedule;
+  copyOf?: Schedule;
   draft?: InspectionRequest;
   busy: boolean;
   error: string;
 }>();
 const emit = defineEmits<{ save: [body: ScheduleInput]; cancel: [] }>();
-const original = props.initial;
+const original = props.initial ?? props.copyOf;
 const source = original?.inspection ?? props.draft;
 const rule = original?.rule;
 const title = ref<HTMLHeadingElement>();
-const name = ref(original?.name ?? (props.draft ? '定期巡检' : ''));
+const name = ref(props.copyOf ? `${props.copyOf.name.slice(0, 76)}（副本）` : original?.name ?? (props.draft ? '定期巡检' : ''));
 const kind = ref<ScheduleInput['kind']>(original?.kind ?? 'inspection');
-const enabled = ref(original?.enabled ?? true);
+const enabled = ref(props.copyOf ? false : original?.enabled ?? true);
 const frequency = ref<ScheduleRule['frequency']>(rule?.frequency ?? 'daily');
 const frequencies = [
   { value: 'daily', label: '每天' }, { value: 'weekly', label: '每周' }, { value: 'interval', label: '固定间隔' },
@@ -38,8 +39,12 @@ const thresholds = ref(source ? { ...source.thresholds } : { disk_pct: 85, memor
 const hostIds = ref([...(source?.host_ids ?? [])]);
 const appIds = ref([...(source?.app_ids ?? [])]);
 const targetCount = computed(() => hostIds.value.length + appIds.value.length);
+const order = ref(source?.order ?? 'parallel');
+const hostGate = ref<HostGate>(source?.host_gate ?? 'all_ok');
+const incompleteStages = computed(() => order.value === 'hosts_first' && (!hostIds.value.length || !appIds.value.length));
 const missingDatabase = computed(() => !!backupDatabaseId.value && !databases.value.some(item => item.id === backupDatabaseId.value));
-const targetsValid = computed(() => kind.value === 'backup' ? !missingDatabase.value : targetCount.value > 0 && targetCount.value <= 100);
+const targetsValid = computed(() => kind.value === 'backup' ? !missingDatabase.value
+  : targetCount.value > 0 && targetCount.value <= 100 && !incompleteStages.value);
 const loading = ref(false);
 const loadError = ref('');
 const query = ref('');
@@ -103,6 +108,7 @@ function save() {
     name: name.value.trim(), enabled: enabled.value, kind: kind.value, rule: scheduleRule,
     inspection: kind.value === 'inspection' ? {
       host_ids: hostIds.value, app_ids: appIds.value, thresholds: thresholds.value,
+      ...(order.value === 'hosts_first' ? { order: order.value, host_gate: hostGate.value } : {}),
     } : null,
     retention: kind.value === 'backup' ? retention.value : null,
     backup: kind.value === 'backup' ? {
@@ -132,8 +138,9 @@ onMounted(() => {
     </div>
     <form class="space-y-4 p-4 sm:p-5" @submit.prevent="save">
       <fieldset :disabled="busy" class="space-y-4 min-w-0">
-        <p v-if="draft" class="hint">已带入巡检目标和阈值，请核对后选择执行时间。保存前不会安排任务。</p>
-        <div v-if="!initial" class="segmented" role="group" aria-label="任务类型">
+        <p v-if="copyOf" class="hint">已复制「{{ copyOf.name }}」的时间、目标、顺序和阈值。副本默认暂停，原任务不变。</p>
+        <p v-else-if="draft" class="hint">已带入巡检目标和阈值，请核对后选择执行时间。保存前不会安排任务。</p>
+        <div v-if="!original" class="segmented" role="group" aria-label="任务类型">
           <button type="button" class="segmented-btn" :class="{ 'is-active': kind === 'inspection' }"
                   :aria-pressed="kind === 'inspection'" @click="kind = 'inspection'">定期巡检</button>
           <button type="button" class="segmented-btn" :class="{ 'is-active': kind === 'backup' }"
@@ -184,6 +191,23 @@ onMounted(() => {
               </div>
             </div>
           </div>
+          <div class="fields">
+            <label class="field">巡检顺序
+              <select v-model="order" aria-label="巡检顺序">
+                <option value="parallel">并行巡检</option>
+                <option value="hosts_first">先主机后应用</option>
+              </select>
+            </label>
+            <label v-if="order === 'hosts_first'" class="field">主机门槛
+              <select v-model="hostGate" aria-label="主机门槛" aria-describedby="gate-hint">
+                <option v-for="(label, value) in hostGateLabels" :key="value" :value="value">{{ label }}</option>
+              </select>
+            </label>
+          </div>
+          <p v-if="order === 'hosts_first'" id="gate-hint" class="muted" role="status">
+            <span v-if="incompleteStages" class="text-[var(--warning)]">请至少选择一台主机和一个应用。</span>
+            先检查所有主机。任一主机{{ hostGate === 'all_ok' ? '警告、' : '' }}严重、未知或跳过，全部应用都会跳过。
+          </p>
           <h3 class="font-semibold">告警阈值</h3>
           <div class="fields">
             <label class="field">磁盘使用率（%）<input v-model.number="thresholds.disk_pct" type="number" step="any" min="1" max="100" required /></label>
@@ -217,6 +241,7 @@ onMounted(() => {
           </div>
         </template>
         <label class="choice"><input v-model="enabled" type="checkbox" />保存后启用定时执行</label>
+        <p v-if="kind === 'inspection'" class="muted">保存不会立即巡检。需要单次执行时，请在任务列表选择“立即运行”。</p>
       </fieldset>
       <p v-if="error" role="alert" class="text-[var(--danger)]">{{ error }}</p>
       <div class="flex flex-wrap justify-end gap-2">
@@ -241,4 +266,7 @@ input:not([type=checkbox]), select { width:100%; min-width:0; padding:8px 12px; 
 .choice input { width:18px; height:18px; accent-color:var(--primary-fill); flex:none }
 .choice small { font-size:.8125rem }
 .hint { padding:12px 14px; border-radius:var(--control-radius) }
+@media (max-width:767px), (pointer:coarse) {
+  .field select, .field input { min-height:44px }
+}
 </style>

@@ -20,7 +20,7 @@ async def start_inspection(
         report = await start_report(session, body)
     except InspectionBusy as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    background.add_task(execute_report, services, report)
+    background.add_task(execute_report, services, report, host_gate=body.host_gate)
     return report
 
 

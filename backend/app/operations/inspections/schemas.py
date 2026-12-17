@@ -14,11 +14,16 @@ class Thresholds(BaseModel):
     load_per_core: float = Field(default=1.5, ge=0.1, le=100)
 
 
+HostGate = Literal['all_ok', 'allow_warning']
+
+
 class StartInspection(BaseModel):
     model_config = ConfigDict(extra='forbid')
     host_ids: list[UUID] = Field(default_factory=list, max_length=100)
     app_ids: list[UUID] = Field(default_factory=list, max_length=100)
     thresholds: Thresholds = Field(default_factory=Thresholds)
+    order: Literal['parallel', 'hosts_first'] = Field(default='parallel', exclude_if=lambda value: value == 'parallel')
+    host_gate: HostGate | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode='after')
     def validate_targets(self) -> Self:
@@ -26,6 +31,11 @@ class StartInspection(BaseModel):
             raise ValueError('每次请选择 1 至 100 个巡检目标')
         if any(len(set(ids)) != len(ids) for ids in (self.host_ids, self.app_ids)):
             raise ValueError('不能重复选择同一目标')
+        if self.order == 'hosts_first':
+            if not self.host_ids or not self.app_ids or self.host_gate is None:
+                raise ValueError('先主机后应用需要同时选择主机、应用和主机门槛')
+        elif self.host_gate is not None:
+            raise ValueError('并行巡检不能设置主机门槛')
         return self
 
 

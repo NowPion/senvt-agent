@@ -24,7 +24,7 @@ from app.runtime.health import beat
 logger = logging.getLogger(__name__)
 _LOCK = {'inspection': 18402, 'backup': 18403}
 ACTIVE = ('queued', 'running')
-# A 100-target inspection has at most 25 waves of 30 s. Reclaim after the hard deadline plus cleanup.
+# Splitting 100 targets into two stages takes at most 26 waves of 30 s, under one shared deadline.
 DEADLINE = 15 * 60
 STALE_AFTER = timedelta(seconds=DEADLINE + 120)
 HISTORY_PER_KIND = 50
@@ -91,14 +91,17 @@ async def _inspect(services: AppContainer, task: ScheduleRead, run_id: UUID) -> 
         report = await start_report(session, task.inspection)
         await session.execute(update(ScheduleRun).where(ScheduleRun.id == run_id).values(report_id=report.id))
         await session.commit()
-    await execute_report(services, report)
+    skipped = await execute_report(services, report, host_gate=task.inspection.host_gate)
     async with services.session_factory() as session:
         result = await get_report(session, report.id)
-    if not result or result.status != 'completed':
+    if not result or result.status != 'completed' or result.completed != result.total:
         return 'interrupted', '巡检中断或报告已过期，请查看巡检中心', {}
     counts = result.counts
-    return 'completed', (f"共 {result.total} 项，正常 {counts['ok']}，警告 {counts['warning']}，"
-                         f"严重 {counts['critical']}，未知 {counts['unknown']}，跳过 {counts['skipped']}"), counts
+    message = (f"共 {result.total} 项，正常 {counts['ok']}，警告 {counts['warning']}，"
+               f"严重 {counts['critical']}，未知 {counts['unknown']}，跳过 {counts['skipped']}")
+    if task.inspection.host_gate:
+        message = f"先主机后应用，{skipped or '主机已通过门槛'}。{message}"
+    return 'completed', message, counts
 
 
 async def _finish(services: AppContainer, task: ScheduleRead, key: UUID, status: str, message: str,

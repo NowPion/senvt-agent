@@ -171,6 +171,38 @@ async def test_history_rollover_keeps_comparison_and_connection_timeout_separate
     assert (await client.get(f"{BASE}/{first['id']}")).status_code == 404
 
 
+async def test_hosts_first_direct_request_respects_gate_and_does_not_replace_last_real_app_observation(
+    client, plane, db_session, sample_prod_host, deployed_v1_v2_app, monkeypatch,
+):
+    from app.operations.hosts.vitals import Vitals
+
+    host = await db_session.get(AssetHost, sample_prod_host.id)
+    host.host_key_fingerprint = 'verified-for-test'
+    await db_session.commit()
+    observed = []
+
+    async def collect(_session, _host):
+        return Vitals(values={'disk_pct': 80, 'memory_pct': 52, 'load_per_core': 1})
+
+    async def probe(_url):
+        observed.append('app')
+        return True, 'HTTP 200'
+
+    monkeypatch.setattr(plane.state.container.host_ops_service, 'collect_vitals', collect)
+    plane.state.container.prober_service.probe_fn = probe
+    payload = {'host_ids': [str(host.id)], 'app_ids': [str(deployed_v1_v2_app.id)], 'thresholds': {'disk_pct': 80}}
+    previous = await inspect(client, **payload)
+    assert previous['counts']['ok'] == 1 and previous['counts']['warning'] == 1
+    stopped = await inspect(client, **payload, order='hosts_first', host_gate='all_ok')
+    assert observed == ['app']
+    assert stopped['items'][0]['metrics']['disk_pct'] == 80
+    assert stopped['items'][1]['status'] == 'skipped' and '警告' in stopped['items'][1]['summary']
+    continued = await inspect(client, **payload, order='hosts_first', host_gate='allow_warning')
+    assert observed == ['app', 'app']
+    assert continued['items'][1]['previous_at'] == previous['items'][1]['checked_at']
+    assert continued['items'][1]['status'] == continued['items'][1]['previous_status'] == 'ok'
+
+
 async def test_invalid_batch_is_rejected_before_scheduling_any_work(client, sample_prod_host):
     key = str(sample_prod_host.id)
     for body in [{}, {'host_ids': [key, key]}, {'app_ids': [str(uuid4()) for _ in range(101)]},

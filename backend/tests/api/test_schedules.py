@@ -11,6 +11,7 @@ from sqlalchemy.engine import URL
 
 from app.db import utcnow
 from app.main import create_app
+from app.operations.inspections.checks import Finding
 from app.operations.inspections.schemas import StartInspection
 from app.operations.inspections.service import start_report
 from app.operations.schedules import backup
@@ -66,6 +67,164 @@ async def test_rejects_invalid_dates_targets_and_untyped_actions(client, sample_
     response = await client.post(BASE, json={**body, 'name': 'token=private-content'})
     assert response.status_code == 422 and 'private-content' not in response.text
     assert (await client.get(BASE)).json()['schedules'] == []
+
+
+def staged(host, app, gate='all_ok'):
+    body = inspection(host, app)
+    body['inspection'].update(order='hosts_first', host_gate=gate)
+    return body
+
+
+async def test_staged_configuration_needs_both_stages_and_an_explicit_supported_gate(
+    client, sample_prod_host, deployed_v1_v2_app,
+):
+    body = staged(sample_prod_host, deployed_v1_v2_app)
+    plan = body['inspection']
+    saved = await client.post(BASE, json=body)
+    assert saved.status_code == 201, saved.text
+    url = f"{BASE}/{saved.json()['id']}"
+    for invalid in [
+        {'host_ids': []}, {'app_ids': []}, {'host_ids': plan['host_ids'] * 2},
+        {'app_ids': [str(uuid4()) for _ in range(100)]}, {'thresholds': {'disk_pct': 101}},
+        {'order': 'apps_first'}, {'order': 'parallel'}, {'host_gate': None},
+        {'host_gate': 'token=private-content'}, {'steps': [{'command': 'bad'}]},
+    ]:
+        response = await client.put(url, json={**body, 'inspection': {**plan, **invalid}})
+        assert response.status_code == 422 and 'private-content' not in response.text
+    missing_gate = {key: value for key, value in plan.items() if key != 'host_gate'}
+    assert (await client.post(BASE, json={**body, 'inspection': missing_gate})).status_code == 422
+    assert (await client.post(BASE, json={**body, 'kind': 'backup', 'retention': 2})).status_code == 422
+    page = (await client.get(BASE)).json()
+    assert page['runs'] == [] and page['schedules'] == [saved.json()]
+    assert page['schedules'][0]['inspection'] == plan
+    assert (await client.get('/api/v1/inspections')).json() == []
+
+
+@pytest.mark.parametrize('gate,host_status,blocked,label', [
+    ('all_ok', 'ok', False, ''), ('all_ok', 'warning', True, '警告'),
+    ('allow_warning', 'warning', False, ''), ('allow_warning', 'critical', True, '严重'),
+    ('allow_warning', 'unknown', True, '未知'), ('allow_warning', 'skipped', True, '跳过'),
+])
+async def test_staged_manual_waits_for_every_host_and_blocks_all_apps_on_inconclusive_results(
+    client, plane, sample_prod_host, deployed_v1_v2_app, monkeypatch, gate, host_status, blocked, label,
+):
+    body = staged(sample_prod_host, deployed_v1_v2_app, gate)
+    body['inspection']['host_ids'].append(str(uuid4()))
+    body['inspection']['app_ids'].append(str(uuid4()))
+    finished, probes = set(), []
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def check(_services, _session, kind, key, limits):
+        if kind == 'app':
+            probes.append((key, len(finished)))
+            return Finding('ok', '正常', {'version': 2})
+        if key == sample_prod_host.id:
+            started.set()
+            await release.wait()
+            finished.add(key)
+            if host_status == 'unknown':
+                raise OSError('private details')
+            return Finding(host_status, '主机结果', {'disk_pct': 78})
+        finished.add(key)
+        return Finding('ok', '正常')
+
+    monkeypatch.setattr('app.operations.inspections.service.inspect_target', check)
+    task = await client.post(BASE, json=body)
+    assert task.status_code == 201, task.text
+    url = f"{BASE}/{task.json()['id']}/run"
+    assert (await client.post(url)).status_code == 202
+    worker = asyncio.create_task(run_once(plane.state.container, 'inspection'))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        run, = (await client.get(BASE)).json()['runs']
+        assert run['status'] == 'running' and run['trigger'] == 'manual'
+        report_url = f"/api/v1/inspections/{run['report_id']}"
+        running = (await client.get(report_url)).json()
+        assert [row['status'] for row in running['items'][2:]] == ['pending', 'pending']
+        assert probes == []
+    finally:
+        release.set()
+        await asyncio.wait_for(worker, 3)
+    page = (await client.get(BASE)).json()
+    run, = page['runs']
+    assert run['status'] == 'completed' and page['schedules'][0]['next_run_at'] is None
+    result = (await client.get(report_url)).json()
+    assert result['status'] == 'completed' and result['completed'] == result['total'] == 4
+    assert result['thresholds'] == body['inspection']['thresholds']
+    assert 'private details' not in str(result) + str(run)
+    host, healthy, *apps = result['items']
+    assert host['status'] == host_status and healthy['status'] == 'ok'
+    if blocked:
+        assert not probes and '主机' in run['message'] and '跳过' in run['message'] and label in run['message']
+        assert result['counts']['skipped'] == (3 if host_status == 'skipped' else 2)
+        for app in apps:
+            assert app['status'] == 'skipped' and '主机' in app['summary'] and label in app['summary']
+            assert app['metrics'] == {} and app['checked_at'] is None and app['duration_ms'] is None
+    else:
+        assert sorted(probes) == sorted((UUID(key), 2) for key in body['inspection']['app_ids'])
+        assert all(app['status'] == 'ok' and app['metrics'] == {'version': 2} for app in apps)
+
+
+async def test_staged_timer_uses_edited_gate_and_never_observes_app_when_host_unverified(
+    client, plane, db_session, sample_prod_host, deployed_v1_v2_app,
+):
+    from app.deployments.models import ApplicationHealth
+
+    body = {**inspection(sample_prod_host, deployed_v1_v2_app), 'enabled': True}
+    task = (await client.post(BASE, json=body)).json()
+    edited = await client.put(f"{BASE}/{task['id']}", json={**staged(sample_prod_host, deployed_v1_v2_app), 'enabled': True})
+    assert edited.status_code == 200 and edited.json()['next_run_at'] == task['next_run_at']
+    scheduled = await db_session.get(Schedule, UUID(task['id']))
+    scheduled.next_run_at = utcnow() - timedelta(seconds=1)
+    await db_session.commit()
+    assert await run_once(plane.state.container, 'inspection')
+    run, = (await client.get(BASE)).json()['runs']
+    assert run['trigger'] == 'timer' and run['status'] == 'completed' and '跳过' in run['message']
+    report = (await client.get(f"/api/v1/inspections/{run['report_id']}")).json()
+    host, app = report['items']
+    assert host['status'] == app['status'] == 'skipped'
+    assert '验证' in host['summary'] and '主机' in app['summary']
+    assert await db_session.get(ApplicationHealth, deployed_v1_v2_app.id) is None
+
+
+@pytest.mark.parametrize('stop,expected', [('cancel', 'interrupted'), ('deadline', 'failed'), ('error', 'failed')])
+async def test_staged_stop_does_not_start_apps_or_complete_unfinished_work(
+    client, plane, sample_prod_host, deployed_v1_v2_app, monkeypatch, stop, expected,
+):
+    started = asyncio.Event()
+    checked = []
+
+    async def check(_services, _session, kind, _key, _limits):
+        checked.append(kind)
+        started.set()
+        if stop == 'error':
+            raise RuntimeError('private details')
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr('app.operations.inspections.service.inspect_target', check)
+    monkeypatch.setattr('app.operations.schedules.service.DEADLINE', 0.5 if stop == 'deadline' else 10)
+    task = await client.post(BASE, json=staged(sample_prod_host, deployed_v1_v2_app))
+    assert task.status_code == 201, task.text
+    url = f"{BASE}/{task.json()['id']}/run"
+    assert (await client.post(url)).status_code == 202
+    worker = asyncio.create_task(run_once(plane.state.container, 'inspection'))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if stop == 'cancel':
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        else:
+            assert await asyncio.wait_for(worker, 3)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    run, = (await client.get(BASE)).json()['runs']
+    assert checked == ['host'] and run['status'] == expected and 'private details' not in run['message']
+    result = (await client.get(f"/api/v1/inspections/{run['report_id']}")).json()
+    assert result['status'] == 'interrupted' and result['completed'] == 0
+    assert [row['status'] for row in result['items']] == ['pending', 'pending']
+    assert (await client.post(url)).status_code == 202
 
 
 @pytest.mark.parametrize('fault', [OSError, ValueError])
