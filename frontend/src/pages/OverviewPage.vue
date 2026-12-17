@@ -8,8 +8,9 @@ import AppIcon from '../shared/AppIcon.vue';
 import ReleaseFeed from '../features/overview/ReleaseFeed.vue';
 import ServiceRoster from '../features/overview/ServiceRoster.vue';
 import HandoverDialog from '../features/overview/HandoverDialog.vue';
+import TrendAlerts from '../features/overview/TrendAlerts.vue';
 
-const { data, hostSummaries, loading, error, refreshedAt, refresh } = useOverview();
+const { data, hostSummaries, trends, loading, error, refreshedAt, refresh } = useOverview();
 const env = ref('');
 const search = ref('');
 const filter = ref('');
@@ -93,6 +94,8 @@ function clearFilter() {
             <div class="panel-head queue-head">
               <h2>待办队列</h2>
               <div class="queue-tools">
+                <TrendAlerts v-if="trends" :alerts="trends.alerts" :rules="trends.rules" :env="env" />
+                <small v-else-if="trends === null" class="muted">预警暂不可用</small>
                 <button v-if="search || filter || env" class="reset" @click="clearFilter">清除筛选</button>
                 <HandoverDialog :data="data" :env="env" :stale="!!error" />
               </div>

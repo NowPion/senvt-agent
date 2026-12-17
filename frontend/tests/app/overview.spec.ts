@@ -67,10 +67,12 @@ function host(id: string, cpu: number | null, memory: number | null, disk: numbe
   };
 }
 
-async function openOverview(data: Overview, hosts: MonitorHostSummary[] = []) {
+async function openOverview(data: Overview, hosts: MonitorHostSummary[] = [],
+                            trends: () => Promise<Response> = async () => Response.json({ alerts: [], rules: [] })) {
   const request = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/v1/overview') return Response.json(data);
     if (path === '/api/v1/monitor/overview') return Response.json({ hosts });
+    if (path === '/api/v1/overview/trends') return trends();
     throw new Error(`Unexpected ${init?.method ?? 'GET'} ${path}`);
   });
   vi.stubGlobal('fetch', request);
@@ -143,7 +145,7 @@ describe('值班工作台', () => {
     expect(names()).toEqual(['delta', 'gamma', 'alpha']);
     await page.get('select[aria-label="筛选环境"]').setValue('prod');
     expect(names()).toEqual(['gamma', 'alpha', 'beta']);
-    expect(requests()).toEqual(['GET /api/v1/overview', 'GET /api/v1/monitor/overview']);
+    expect(requests()).toEqual(['GET /api/v1/overview', 'GET /api/v1/monitor/overview', 'GET /api/v1/overview/trends']);
   });
 
   it('keeps only the host count and entry for unavailable samples and links setup to apps', async () => {
@@ -154,7 +156,55 @@ describe('值班工作台', () => {
     expect(page.get('a[href="/hosts"]').text()).toContain('4 主机');
     expect(page.text()).not.toContain('主机资源');
     expect(page.text()).toContain('进入应用与发布');
-    expect(requests()).toEqual(['GET /api/v1/overview', 'GET /api/v1/monitor/overview']);
+    expect(requests()).toEqual(['GET /api/v1/overview', 'GET /api/v1/monitor/overview', 'GET /api/v1/overview/trends']);
+  });
+
+  it('shows one compact entry with the existing tools, filters by environment and clears failed trend data', async () => {
+    const alert = {
+      id: 'alpha:disk_pct', name: 'alpha', target_id: 'alpha', env: 'prod', metric: 'disk_pct', metric_label: '根盘',
+      kind: 'rising_metric', unit: '%', threshold: 90, latest_report_id: 'report-a', summary: '连续升至 86%',
+      points: [72, 80, 86].map(value => ({ value, checked_at: empty.updated_at, summary: `${value}%` })),
+      recommendation: '核对日志轮转与备份保留期',
+    };
+    const trends = vi.fn(async () => Response.json({ alerts: [alert], rules: ['基于最近三次巡检'] }));
+    const { page, requests } = await openOverview({ ...empty, hosts: 1 }, [host('alpha', 8, 24, 86)], trends);
+    const button = '.queue-tools button[aria-haspopup="dialog"]';
+    expect(page.get(button).text()).toContain('巡检预警');
+    expect(page.find('[data-trend-alert]').exists()).toBe(false);
+    expect(page.get('.tabs button b').text()).toBe('0');
+    expect(page.find('.handover').exists()).toBe(true);
+    expect(page.text()).toContain('主机资源');
+    expect(page.text()).toContain('暂无发布记录');
+    await page.get('select[aria-label="筛选环境"]').setValue('dev');
+    expect(page.find(button).exists()).toBe(false);
+    await page.get('select[aria-label="筛选环境"]').setValue('prod');
+    expect(page.get(button).text()).toContain('1');
+    expect(trends).toHaveBeenCalledOnce();
+    trends.mockRejectedValueOnce(new Error('趋势不可用'));
+    await page.get('button[aria-label="刷新"]').trigger('click');
+    await flushPromises();
+    expect(page.find(button).exists()).toBe(false);
+    expect(page.find('[role="alert"]').exists()).toBe(false);
+    expect(page.text()).toContain('预警暂不可用');
+    expect(page.text()).toContain('主机资源');
+    expect(requests().every(call => call.startsWith('GET '))).toBe(true);
+  });
+
+  it('keeps resources usable while trends wait and ignores a late result after refresh', async () => {
+    let release!: (response: Response) => void;
+    const trends = vi.fn(async () => Response.json({ alerts: [], rules: [] }))
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const { page, request } = await openOverview({ ...empty, hosts: 1 }, [host('beta', 32, 63, 41)], trends);
+    expect(page.get('tbody a').text()).toBe('beta');
+    const previous = request.mock.calls.find(([path]) => path.endsWith('/trends'))?.[1]?.signal;
+    expect(previous?.aborted).toBe(false);
+    await page.get('button[aria-label="刷新"]').trigger('click');
+    await flushPromises();
+    expect(previous?.aborted).toBe(true);
+    release(Response.json({ alerts: [{ id: 'beta:disk_pct', env: 'dev' }], rules: [] }));
+    await flushPromises();
+    expect(page.text()).not.toContain('巡检预警');
+    expect(trends).toHaveBeenCalledTimes(2);
   });
 
   it('drops failed monitor data on refresh without hiding the duty snapshot', async () => {

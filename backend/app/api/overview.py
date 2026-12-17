@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,6 +10,7 @@ from sqlalchemy.orm import load_only
 from app.api.apps import HealthRead
 from app.api.deps import get_container, get_session
 from app.api.incidents import IncidentFields, IncidentListItem, incident_list_items
+from app.api.overview_trends import TrendResponse, find_trends
 from app.approvals.models import ApprovalTicket, TicketStatus
 from app.approvals.queue import TicketSource, decision_queue
 from app.assets.models import AssetHost, AssetK8sCluster, EnvironmentType
@@ -18,8 +19,19 @@ from app.deployments.models import Application, ApplicationHealth, DeploymentRel
 from app.incidents.delivery import Delivery
 from app.incidents.models import Incident, IncidentState
 from app.runtime.container import AppContainer
+from app.runtime.local_console import _allowed
 
 router = APIRouter(prefix='/api/v1', tags=['overview'])
+
+
+@router.get('/overview/trends')
+async def overview_trends(
+    request: Request, response: Response, session: AsyncSession = Depends(get_session),
+) -> TrendResponse:
+    if not _allowed(request.scope, personal=True):
+        raise HTTPException(403, '请从本机同源控制台访问')
+    response.headers['Cache-Control'] = 'no-store'
+    return await find_trends(session, utcnow())
 
 
 class AppSummary(BaseModel):
