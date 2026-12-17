@@ -795,6 +795,53 @@ describe('工作台长期记忆', () => {
 });
 
 describe('workbench selection and resumption', () => {
+  it('locates the linked reply, then follows message-only navigation without reopening the session', async () => {
+    const load = vi.spyOn(api, 'getCopilotSession').mockResolvedValue({
+      ...session, messages: [reply('first'), reply('second'), reply('last')],
+    });
+    const { wrapper, router } = await openPage('/workbench?mode=copilot&sessionId=s1&messageId=first', document.body);
+    try {
+      const target = '[data-testid="copilot-message"][aria-current="true"]';
+      expect(wrapper.find(target).exists()).toBe(true);
+      expect(wrapper.get(target).text()).toContain('摘要 first');
+      expect(document.activeElement).toBe(wrapper.get(target).element);
+      await router.push('/workbench?mode=copilot&sessionId=s1&messageId=second');
+      await flushPromises();
+      expect(wrapper.get(target).text()).toContain('摘要 second');
+      expect(load).toHaveBeenCalledTimes(1);
+      await router.push('/workbench?mode=copilot&sessionId=s1&messageId=missing');
+      await flushPromises();
+      expect(wrapper.find(target).exists()).toBe(false);
+      expect(wrapper.text()).toContain('未找到指定回复');
+      await router.push('/workbench?mode=copilot&sessionId=s1');
+      await flushPromises();
+      expect(wrapper.text()).not.toContain('未找到指定回复');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('preserves eligible live replies during a lagging sync and refreshes explicit feedback from the server', async () => {
+    const live = { ...reply('answer'), can_feedback: true, feedback: null };
+    vi.mocked(api.listHosts).mockResolvedValue([host]);
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValueOnce(session).mockResolvedValueOnce(session)
+      .mockResolvedValue({ ...session, messages: [{ ...live, feedback: 'helpful' }] });
+    vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(live);
+    const request = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ feedback: 'helpful' }));
+    vi.stubGlobal('fetch', request);
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      await ask(wrapper, '排查磁盘');
+      expect(wrapper.text()).toContain('摘要 answer');
+      const useful = 'button[aria-label="有帮助"]';
+      await wrapper.get(useful).trigger('click');
+      await flushPromises();
+      expect(wrapper.get(useful).attributes('aria-pressed')).toBe('true');
+      await wrapper.get('.conversation .panel-head button').trigger('click');
+      await flushPromises();
+      expect(wrapper.get(useful).attributes('aria-pressed')).toBe('true');
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally { wrapper.unmount(); }
+  });
+
   it('keeps a host link editable even when a previous session arrives late', async () => {
     let sessionReady = false;
     const delayed = vi.waitUntil(() => sessionReady, { interval: 1 }).then(() => session);

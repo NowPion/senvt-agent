@@ -24,4 +24,10 @@ describe('运维人员保存的链接', () => {
     expect(route.name).toBe(name);
     expect(route.query[key]).toBe(value);
   });
+
+  it('resolves the independent Agent evaluation page', () => {
+    const route = router.resolve('/evaluation');
+    expect(route.name).toBe('evaluation');
+    expect(route.meta.title).toBe('Agent 评估');
+  });
 });

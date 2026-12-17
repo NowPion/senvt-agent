@@ -12,7 +12,9 @@ from app.copilot.knowledge import MemoryInput, MemoryItem
 from app.runtime.container import AppContainer
 
 
-class MemoryRoute(APIRoute):
+class PrivateCopilotRoute(APIRoute):
+    validation_error = '请核对主题、说明及字段，勿填写凭据、个人信息或多行文本'
+
     def get_route_handler(self):
         original = super().get_route_handler()
 
@@ -21,14 +23,14 @@ class MemoryRoute(APIRoute):
                 response = await original(request)
             except RequestValidationError:
                 # FastAPI's default errors include the rejected input, possibly a credential.
-                raise HTTPException(422, '请核对主题、说明及字段，勿填写凭据、个人信息或多行文本') from None
+                raise HTTPException(422, self.validation_error) from None
             response.headers['Cache-Control'] = 'no-store'
             return response
 
         return handler
 
 
-router = APIRouter(route_class=MemoryRoute)
+router = APIRouter(route_class=PrivateCopilotRoute)
 
 
 @router.get('/reviews/{review_id}/case', response_model=review_cases.View)

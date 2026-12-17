@@ -70,7 +70,7 @@ async def frontend(dist, console):
 async def test_vue_pages_serve_identifiable_uncached_html(frontend):
     for path in ('/', '/index.html', '/apps', '/workbench?tab=events', '/inspections', '/monitor', '/alerts',
                  '/system', '/projects', '/terminal', '/logs', '/schedules', '/databases', '/automation',
-                 '/hosts', '/assets', '/approvals'):
+                 '/hosts', '/assets', '/approvals', '/evaluation'):
         response = await frontend.get(path)
         assert response.status_code == 200, path
         assert response.content == b'<html>console</html>'

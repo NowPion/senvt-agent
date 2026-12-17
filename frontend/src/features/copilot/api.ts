@@ -1,5 +1,6 @@
 import { request, requestVoid } from '../../shared/api/http';
-import type { ProposedTicketRead, CopilotSessionRead, CopilotMessageRead, CopilotSessionDetailRead, MemoryInput, MemoryItem, ReviewCaseStatus } from './types';
+import type { EvaluationDays, EvaluationResponse } from '../evaluation/types';
+import type { ProposedTicketRead, CopilotSessionRead, CopilotMessageRead, CopilotSessionDetailRead, FeedbackValue, MemoryInput, MemoryItem, ReviewCaseStatus } from './types';
 
 const reviewCasePath = (reviewId: string) => `/api/v1/copilot/reviews/${encodeURIComponent(reviewId)}/case`;
 
@@ -18,6 +19,8 @@ export const copilotApi = {
   updateCopilotMemory: (id: string, payload: MemoryInput) =>
     request<MemoryItem>(`/api/v1/copilot/memories/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
   deleteCopilotMemory: (id: string) => requestVoid(`/api/v1/copilot/memories/${id}`, { method: 'DELETE' }),
+  getEvaluation: (days: EvaluationDays, signal: AbortSignal) =>
+    request<EvaluationResponse>(`/api/v1/copilot/evaluation?days=${days}`, { signal }),
   listCopilotSessions: () => request<CopilotSessionRead[]>('/api/v1/copilot/sessions'),
   createCopilotSession: (payload: {
     title?: string;
@@ -26,6 +29,10 @@ export const copilotApi = {
     cluster_id?: string | null;
   }) => request<CopilotSessionRead>('/api/v1/copilot/sessions', { method: 'POST', body: JSON.stringify(payload) }),
   getCopilotSession: (sessionId: string) => request<CopilotSessionDetailRead>(`/api/v1/copilot/sessions/${sessionId}`),
+  updateCopilotFeedback: (sessionId: string, messageId: string, payload: { feedback: FeedbackValue }) =>
+    request<{ feedback: FeedbackValue }>(`/api/v1/copilot/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/feedback`, {
+      method: 'PUT', body: JSON.stringify(payload),
+    }),
   deleteCopilotSession: (sessionId: string) => requestVoid(`/api/v1/copilot/sessions/${sessionId}`, { method: 'DELETE' }),
   investigationProgress: (id: string, requestId: string) =>
     request<{ message_id: string; total: number; verified: number } | null>(`/api/v1/copilot/sessions/${id}/investigation/${requestId}`),

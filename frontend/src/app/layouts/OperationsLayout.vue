@@ -24,6 +24,7 @@ const sections = [
     { name: 'databases', label: '数据库管理', short: '数据库', to: '/databases' },
     { name: 'schedules', label: '定时任务', short: '定时', to: '/schedules' },
     { name: 'automation', label: 'AI 自动化', short: '自动化', to: '/automation' },
+    { name: 'evaluation', label: 'Agent 评估', short: '评估', to: '/evaluation' },
     { name: 'inspections', label: '巡检中心', short: '巡检', to: '/inspections' },
     { name: 'hosts', label: '主机与容器', short: '主机', to: '/hosts' },
     { name: 'projects', label: 'Compose 与文件', short: '项目', to: '/projects' },
@@ -96,7 +97,7 @@ onUnmounted(() => {
                 <div v-if="item.name === 'inspections'" class="group-title">资源与审计</div>
                 <RouterLink :to="item.to" :aria-label="item.label" :aria-current-value="current === item.name ? 'page' : 'false'"
                   :class="{ selected: current === item.name }" @click="moreOpen = false">
-                  <span class="symbol" :class="`symbol-${item.name}`"><AppIcon :name="item.name" /></span>
+                  <span class="symbol" :class="`symbol-${item.name}`"><AppIcon :name="item.name === 'evaluation' ? 'chart' : item.name" /></span>
                   <span class="full">{{ item.label }}</span><span class="short">{{ item.short }}</span>
                 </RouterLink>
               </template>
@@ -130,7 +131,7 @@ nav a { min-height:48px; border-radius:14px; padding:6px 12px; font-size:.9375re
 nav a:hover { background:var(--fill) }
 nav a.selected { background:var(--selection); color:var(--accent); font-weight:650 }
 .symbol { display:grid; place-items:center; flex:none; font-size:1.125rem; width:28px; height:28px; border-radius:8px; color:white; background:var(--blue) }
-.symbol-apps, .symbol-databases { background:var(--indigo) }
+.symbol-apps, .symbol-databases, .symbol-evaluation { background:var(--indigo) }
 .symbol-terminal { background:var(--code-bg) }
 .symbol-logs, .symbol-hosts, .symbol-projects { background:var(--teal) }
 .symbol-monitor { background:var(--green) }

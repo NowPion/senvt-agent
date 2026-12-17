@@ -5,10 +5,11 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.copilot_memory import router as memory_router
+from app.api.copilot_memory import PrivateCopilotRoute, router as memory_router
 from app.api.deps import get_container, get_session
 from app.runtime.container import AppContainer
 from app.approvals.service import DriftDetectedError, TicketConflictError
+from app.copilot import evaluation
 from app.copilot.control import Control, Progress, progress, request_stop
 from app.copilot.service import (
     CopilotMessageRead,
@@ -45,6 +46,28 @@ class SendCopilotMessageRequest(BaseModel):
 class InlineTicketDecisionRequest(BaseModel):
     approver: str = 'operator'
     guidance: str = '操作员已取消该操作'
+
+
+class EvaluationRoute(PrivateCopilotRoute):
+    validation_error = '请核对评估周期或反馈选项'
+
+
+evaluation_router = APIRouter(route_class=EvaluationRoute)
+
+
+@evaluation_router.get('/evaluation', response_model=evaluation.EvaluationReport)
+async def copilot_evaluation(days: Literal['7', '30'] = '7', session: AsyncSession = Depends(get_session)):
+    return await evaluation.report(session, int(days))
+
+
+@evaluation_router.put('/sessions/{session_id}/messages/{message_id}/feedback')
+async def copilot_feedback(session_id: UUID, message_id: UUID, body: evaluation.Feedback,
+                           session: AsyncSession = Depends(get_session)) -> evaluation.Feedback:
+    await evaluation.set_feedback(session, session_id, message_id, body.feedback)
+    return body
+
+
+router.include_router(evaluation_router)
 
 
 @router.get('/sessions', response_model=list[CopilotSessionRead])

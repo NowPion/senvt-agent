@@ -1,10 +1,10 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import ForeignKey, JSON, Text, UniqueConstraint
+from sqlalchemy import BigInteger, ForeignKey, JSON, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db import Record, utcnow
+from app.db import Base, Record, utcnow
 
 
 class CopilotSession(Record):
@@ -24,6 +24,27 @@ class CopilotMessage(Record):
     tool_runs: Mapped[list] = mapped_column(JSON, default=list)
     proposed_ticket_id: Mapped[UUID | None] = mapped_column(default=None)
     duration_ms: Mapped[int] = mapped_column(default=0)
+
+
+class CopilotEvaluation(Base):
+    """One observation per answer. Never duplicate prompts, tool payloads or memory details."""
+    __tablename__ = 'copilot_evaluations'
+    message_id: Mapped[UUID] = mapped_column(ForeignKey('copilot_messages.id', ondelete='CASCADE'), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(index=True)
+    model: Mapped[str]
+    mode: Mapped[str]
+    completed: Mapped[bool | None]
+    multi_agent: Mapped[bool]
+    revised: Mapped[bool]
+    tool_calls: Mapped[int]
+    tool_successes: Mapped[int]
+    memory_enabled: Mapped[bool]
+    memory_hit: Mapped[bool]
+    duration_ms: Mapped[int]
+    total_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    clarification: Mapped[bool]
+    can_feedback: Mapped[bool]
+    feedback: Mapped[str | None]
 
 
 class CopilotMemory(Record):

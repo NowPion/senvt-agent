@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch, type DirectiveBinding } from 'vue';
+import { computed, ref, shallowRef, watch, type DirectiveBinding } from 'vue';
 import { connectionLabel, engines } from '../databases/api';
 import { localTime } from '../incidents/labels';
 import { useTargets } from '../incidents/useTargets';
@@ -78,10 +78,21 @@ watch(() => active.value?.messages.map((message) => message.proposed_ticket?.sta
   updateExpiry();
   cleanup(() => window.clearTimeout(timer));
 });
-watch([active, sending, () => active.value?.messages.length], async () => {
-  await nextTick();
-  if (scrollArea.value) scrollArea.value.scrollTop = scrollArea.value.scrollHeight;
-});
+const reviewId = computed(() => props.sessionId && props.sessionId === active.value?.id ? props.messageId ?? '' : '');
+const reviewTarget = computed(() => reviewId.value && active.value?.messages.some(message =>
+  message.id === reviewId.value && message.session_id === props.sessionId && message.role === 'assistant') ? reviewId.value : '');
+watch([active, sending, () => active.value?.messages.length, reviewTarget], ([, , , target], [, , , previous]) => {
+  const area = scrollArea.value;
+  if (!area) return;
+  // Focus the linked reply once. Follow subsequent conversation activity as usual.
+  if (target && target !== previous) {
+    const item = area.querySelector<HTMLElement>('article[aria-current="true"]');
+    item?.focus({ preventScroll: true });
+    item?.scrollIntoView?.({ block: 'center' });
+  } else {
+    area.scrollTop = area.scrollHeight;
+  }
+}, { flush: 'post' });
 
 function select(id: string) {
   if (id !== props.sessionId) emit('select', id);
@@ -245,9 +256,11 @@ function submit(event?: KeyboardEvent) {
           </div>
         </div>
         <CopilotMessage v-for="message in active?.messages" :key="message.id" :message="message" :now="now"
+          :aria-current="message.id === reviewTarget ? 'true' : undefined" :tabindex="message.id === reviewTarget ? -1 : undefined"
           :current="message.id === active?.messages.at(-1)?.id" :busy="busy || !!failedId || !!targetChanged || !!deleting"
-          :deciding="deciding" @decide="decide" @answer="answerQuestion"
+          :deciding="deciding" @decide="decide" @answer="answerQuestion" @feedback="message.feedback = $event"
           @remember="memory = { source: $event }" @reference="memory = { referenceId: $event }" />
+        <p v-if="reviewId && !reviewTarget && !loading && !failedId" role="status" class="muted text-sm">未找到指定回复，可在当前对话中查看其他消息。</p>
         <p v-if="sending" class="user-message">{{ draft }}</p>
         <div v-if="sending && progress" class="flex flex-wrap items-center gap-2 text-sm" role="status">
           <span>已核实 {{ progress.verified }} / {{ progress.total }}</span>
@@ -319,6 +332,7 @@ function submit(event?: KeyboardEvent) {
 }
 .messages { min-height:16rem; max-height:max(54dvh, 300px); overflow-y:auto }
 .messages:has(.suggestions) { max-height:none }
+.messages article[aria-current='true'] { border-inline-start:3px solid var(--accent); background:var(--soft); border-radius:var(--control-radius); padding:12px; scroll-margin-block:16px }
 .suggestions { display:grid; align-content:center; justify-items:center; min-height:100%; max-width:48rem; margin:0 auto; gap:14px }
 .suggestions > .app-icon { font-size:2.5rem; color:var(--accent) }
 .suggestions h3 { font-size:1.0625rem; font-weight:630; margin-bottom:6px; text-align:center }

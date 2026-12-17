@@ -22,7 +22,7 @@ from app.approvals.service import ApprovalService, StructuredActionPayload
 from app.assets.models import AssetHost, EnvironmentType
 from app.assets.service import AssetService
 from app.config import Settings
-from app.copilot import knowledge
+from app.copilot import evaluation, knowledge
 from app.copilot.project import analyze_project
 from app.copilot.control import Stopped, check_stop
 from app.copilot.memory import recall, resume
@@ -32,7 +32,7 @@ from app.copilot.clarification import (
     ASK_RULE, ASK_TOOL, Clarification, ask_user, interruption, missing_detail, pending_context, resume_question, saved_question,
 )
 from app.copilot.database import DATABASE_GUIDE, DatabaseTurn, QueryResult, ambiguous_user_followup, needs_database
-from app.copilot.models import CopilotMessage, CopilotSession
+from app.copilot.models import CopilotEvaluation, CopilotMessage, CopilotSession
 from app.db import required, utcnow
 from app.deployments.models import Application
 from app.deployments.service import DeploymentService
@@ -136,6 +136,8 @@ class CopilotMessageRead(BaseModel):
     task: Task | None = None
     memory_target: knowledge.MemoryTarget | None = None
     memory_refs: list[knowledge.MemoryRef] = Field(default_factory=list)
+    feedback: evaluation.FeedbackValue | None = None
+    can_feedback: bool = False
     query_results: list[QueryResult] = Field(default_factory=list)
     proposed_ticket: ProposedTicketRead | None = None
     duration_ms: int = 0
@@ -292,19 +294,21 @@ class CopilotService:
 
     async def get_session_detail(self, session: AsyncSession, session_id: UUID) -> CopilotSessionDetailRead:
         row = await required(session, CopilotSession, session_id)
-        msgs = list(
-            await session.scalars(
-                select(CopilotMessage)
-                .where(CopilotMessage.session_id == session_id)
-                .order_by(CopilotMessage.created_at)
-            )
+        records = await session.execute(
+            select(CopilotMessage, CopilotEvaluation.can_feedback, CopilotEvaluation.feedback)
+            .outerjoin(CopilotEvaluation, CopilotEvaluation.message_id == CopilotMessage.id)
+            .where(CopilotMessage.session_id == session_id)
+            .order_by(CopilotMessage.created_at)
         )
-        originals = {meta['reply_id']: meta for m in msgs if m.role == 'user'
+        msgs = records.all()
+        originals = {meta['reply_id']: meta for m, _, _ in msgs if m.role == 'user'
                      for meta in (m.tool_runs or [])[:1] if meta.get('reply_id')}
         known = await knowledge.referenced(session, originals)
         enriched = []
-        for message in msgs:
+        for message, can_feedback, feedback in msgs:
             item = await self._enrich_message(session, message)
+            item.can_feedback = bool(can_feedback)
+            item.feedback = feedback
             if meta := originals.get(str(message.id)):
                 item.memory_target = knowledge.target(meta, item.task)
                 item.memory_refs = [known[key] for key in meta.get('memory_versions', {}).items() if key in known]
@@ -466,7 +470,9 @@ class CopilotService:
         tool_runs = []
         created_ticket_ids: list[UUID] = []
         recalled = []
-        if clarification_id and clean_text in ('取消', '取消本次', '不用了', '算了'):
+        meter = evaluation.TurnMeter(previous)
+        cancelled = bool(clarification_id and clean_text in ('取消', '取消本次', '不用了', '算了'))
+        if cancelled:
             reply_text = '已取消本次追问，未继续执行。'
         elif local_scan:
             reply_text = await analyze_project()
@@ -478,7 +484,7 @@ class CopilotService:
                 await session.commit()
 
             catalog = Catalog(self, chat_session, database, goal)
-            llm = self.build_llm()
+            llm = meter.attach(self.build_llm())
             if remember and llm is not None:
                 recalled = await knowledge.retrieve(session, context[0], goal, database)
                 catalog.knowledge = knowledge.context(recalled)
@@ -496,7 +502,7 @@ class CopilotService:
             user_msg.tool_runs = context
         else:
             reply_text, question, tool_runs, recalled = await self._chat(
-                session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember)
+                session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter)
 
         if recalled:
             user_msg.tool_runs = [{**context[0], 'memory_versions': knowledge.versions(recalled)}]
@@ -517,9 +523,16 @@ class CopilotService:
         )
         chat_session.updated_at = utcnow()
         session.add(assistant_msg)
+        observation = None
+        if not (local_scan or cancelled) and (not task or task.status in ('completed', 'partial')):
+            await session.flush()
+            observation = meter.observation(assistant_msg, multi=multi, task=task, question=bool(question),
+                                            runs=tool_runs, remember=remember, hit=bool(recalled))
+            session.add(observation)
         await session.commit()
         await session.refresh(assistant_msg)
         reply = await self._enrich_message(session, assistant_msg)
+        reply.can_feedback = bool(observation and observation.can_feedback)
         reply.memory_target = knowledge.target(context[0], reply.task)
         reply.memory_refs = [knowledge.MemoryRef.model_validate(row) for row in recalled]
         # Rows are transient. Only the redacted tool summaries belong in chat history.
@@ -527,7 +540,7 @@ class CopilotService:
             reply.query_results = database.results
         return reply
 
-    async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember):
+    async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter):
         recalled = []
         host_env = EnvironmentType.DEV
         host_context_desc = '当前会话未绑定主机。'
@@ -649,6 +662,7 @@ class CopilotService:
                 question = ask_user('你想查看用户资料，还是这些用户的订单记录？', ['用户资料', '订单记录'])
                 last_text = question.question
             else:
+                llm = meter.attach(llm)
                 try:
                     last_text = await run_tools(llm=llm, tools=tools, messages=messages, budget=self.max_tool_calls,
                         interrupt=interrupt, blocked=blocked, record=record, replay_args=replay,

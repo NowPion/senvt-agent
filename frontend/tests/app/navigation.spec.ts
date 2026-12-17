@@ -44,3 +44,29 @@ it('keeps one current destination when a saved chat and an incident share the wo
     vi.unstubAllGlobals();
   }
 });
+
+it('opens Agent evaluation from More and selects the independent page', async () => {
+  const originalTitle = document.title;
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: routes.map(({ path, name, meta }) => ({ path, name, meta, component: {} })),
+  });
+  await router.push('/');
+  vi.stubGlobal('fetch', async () => Response.json({ status: 'ready' }));
+  const wrapper = mount(OperationsLayout, { global: { plugins: [createPinia(), router], stubs: { RouterView: true } } });
+  try {
+    const more = wrapper.get('button[aria-controls="more-pages"]');
+    await more.trigger('click');
+    const link = wrapper.get('#more-pages a[href="/evaluation"]');
+    expect(link.text()).toContain('Agent 评估');
+    await link.trigger('click');
+    await flushPromises();
+    expect(more.attributes('aria-expanded')).toBe('false');
+    expect(link.attributes('aria-current')).toBe('page');
+    expect(document.title).toContain('Agent 评估');
+  } finally {
+    wrapper.unmount();
+    document.title = originalTitle;
+    vi.unstubAllGlobals();
+  }
+});

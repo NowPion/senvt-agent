@@ -106,6 +106,14 @@ async def test_dispatch_in_parallel_review_then_collect_missing_evidence(workspa
     assert 'private exception' not in result.text and 'invented' not in result.text
     assert all('propose_remediation_action' not in names and 'ssh_readonly_exec' not in names for names in model.roles)
     assert (await client.get(path)).json()['messages'][-1]['task'] == data['task']
+    report = (await client.get('/api/v1/copilot/evaluation')).json()
+    stats = report['current']
+    assert stats['investigations'] == stats['completed'] == 1
+    assert stats['multi_agent'] == stats['multi_completed'] == 1
+    assert stats['revised'] == stats['revised_completed'] == 1
+    assert (stats['tool_calls'], stats['tool_successes']) == (4, 3)
+    assert report['issues'][0]['reasons'] == ['tool_failed']
+    assert 'HTTP 503' not in str(report) and 'disk=40%' not in str(report)
 
 
 async def test_redis_metrics_only_explicit_mode_and_review_cannot_cite_missing_evidence(workspace, monkeypatch):
@@ -198,6 +206,8 @@ async def test_progress_and_control_apply_to_the_exact_running_task_at_a_batch_b
         response = await posting
     reply = response.json()
     assert calls == ['host'] and reply['task']['status'] == state
+    assert not reply['can_feedback']
+    assert (await client.get('/api/v1/copilot/evaluation')).json()['current']['answers'] == 0
     assert (await client.post(command, json={'action': action})).status_code == 409
     assert (await client.get(path + '/investigation/' + request_id)).json() is None
     model.reviews = [dict(summary='补查完成', evidence_ids=[1, 2])]
@@ -268,6 +278,11 @@ async def test_resume_only_missing_steps_on_same_target_and_reuse_opt_in_experie
     res = await client.post(path + '/messages', json=payload)
     assert res.status_code == 200 and res.json()['task']['status'] == 'completed'
     assert calls.count('disk') == 1 and calls.count('docker') == 3
+    report = (await client.get('/api/v1/copilot/evaluation')).json()
+    stats = report['current']
+    assert (stats['investigations'], stats['completed']) == (2, 1)
+    assert (stats['tool_calls'], stats['tool_successes']) == (4, 2)
+    assert [issue['reasons'] for issue in report['issues']] == [['tool_failed', 'incomplete']]
     assert (await client.post(path + '/messages', json=payload)).status_code == 409
     for same, remember in [(True, True), (True, False), (False, True)]:
         fresh = (await client.post('/api/v1/copilot/sessions', json={'host_id': str(sample_prod_host.id)} if same else {})).json()

@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
+import { api } from '../../app/api';
 import { formatDuration, localTime, ticketNames, toolLabel } from '../incidents/labels';
-import { memoryLabels, type CopilotMessageRead, type MemorySource, type ProposedTicketRead } from './types';
+import { memoryLabels, type CopilotMessageRead, type FeedbackValue, type MemorySource, type ProposedTicketRead } from './types';
 import AssistantReply from './AssistantReply.vue';
 
 const props = defineProps<{ message: CopilotMessageRead; busy: boolean; deciding: string; now: number; current?: boolean }>();
-defineEmits<{
+const emit = defineEmits<{
+  feedback: [value: FeedbackValue];
   decide: [ticket: ProposedTicketRead, approve: boolean];
   answer: [text: string];
   remember: [source: MemorySource];
@@ -16,6 +18,45 @@ const expanded = ref(false);
 const ticket = computed(() => props.message.proposed_ticket);
 const expired = computed(() => ticket.value && Date.parse(ticket.value.expires_at) <= props.now);
 const failed = computed(() => props.message.tool_runs.filter((run) => !run.succeeded).length);
+
+const feedbackEligible = computed(() => {
+  const { role, can_feedback, task, clarification, proposed_ticket } = props.message;
+  return role === 'assistant' && can_feedback === true && !clarification && !proposed_ticket &&
+    (!task || task.status === 'completed' || task.status === 'partial');
+});
+const feedback = ref<FeedbackValue>(props.message.feedback ?? null);
+const feedbackSaving = ref(false);
+const feedbackError = ref<{ next: FeedbackValue; reason: string }>();
+let feedbackRequest = 0;
+watch([() => props.message, () => props.message.feedback, feedbackEligible], ([message, value, eligible], [last]) => {
+  if (!eligible || last.session_id !== message.session_id || last.id !== message.id) {
+    ++feedbackRequest;
+    feedbackSaving.value = false;
+    feedbackError.value = undefined;
+  }
+  if (feedbackSaving.value) return;
+  if (feedback.value !== (value ?? null)) feedbackError.value = undefined;
+  feedback.value = value ?? null;
+});
+onBeforeUnmount(() => { ++feedbackRequest; });
+
+async function saveFeedback(next: FeedbackValue) {
+  if (!feedbackEligible.value || feedbackSaving.value || props.busy) return;
+  const requestId = ++feedbackRequest;
+  feedbackSaving.value = true;
+  feedbackError.value = undefined;
+  try {
+    const result = await api.updateCopilotFeedback(props.message.session_id, props.message.id, { feedback: next });
+    if (requestId !== feedbackRequest) return;
+    feedback.value = result.feedback;
+    emit('feedback', result.feedback);
+  } catch (reason) {
+    if (requestId === feedbackRequest) feedbackError.value = { next, reason: reason instanceof Error ? reason.message : '请稍后再试' };
+  } finally {
+    if (requestId === feedbackRequest) feedbackSaving.value = false;
+  }
+}
+
 function stepStatus(role: string) {
   const task = props.message.task;
   if (task?.pending?.includes(role)) return '待复核';
@@ -112,6 +153,18 @@ function stepStatus(role: string) {
         </p>
         <pre v-if="ticket.execution_output" class="code-panel">{{ ticket.execution_output }}</pre>
       </section>
+      <div v-if="feedbackEligible" class="message-feedback" role="group" aria-label="回答反馈">
+        <button type="button" aria-label="有帮助" :aria-pressed="feedback === 'helpful'" :disabled="feedbackSaving || busy"
+          @click="saveFeedback(feedback === 'helpful' ? null : 'helpful')">有帮助</button>
+        <button type="button" aria-label="没解决" :aria-pressed="feedback === 'unhelpful'" :disabled="feedbackSaving || busy"
+          @click="saveFeedback(feedback === 'unhelpful' ? null : 'unhelpful')">没解决</button>
+        <span v-if="feedbackSaving" class="muted" role="status">保存中…</span>
+        <template v-else-if="feedbackError">
+          <span class="feedback-error" role="alert">反馈保存失败，{{ feedbackError.reason }}</span>
+          <button type="button" aria-label="重试反馈" :disabled="busy" @click="saveFeedback(feedbackError.next)">重试</button>
+        </template>
+        <span v-else-if="feedback" class="muted" role="status">再次点击可撤销</span>
+      </div>
       <div v-if="message.memory_target || message.memory_refs?.length" class="memory-actions flex flex-wrap items-center gap-x-4 text-xs">
         <button v-if="message.memory_target" type="button" aria-label="纠正 / 记住" aria-haspopup="dialog" :disabled="busy"
           @click="$emit('remember', { sessionId: message.session_id, messageId: message.id, target: message.memory_target })">纠正 / 记住</button>
@@ -133,10 +186,16 @@ function stepStatus(role: string) {
 </template>
 
 <style scoped>
+.message-feedback { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; font-size:.8125rem }
+.message-feedback button { color:var(--muted); min-height:30px; padding:3px 9px; border-radius:var(--control-radius); background:var(--soft) }
+.message-feedback button:hover:not(:disabled) { background:var(--fill) }
+.message-feedback button[aria-pressed='true'] { background:var(--selection); color:var(--accent); font-weight:620; box-shadow:inset 0 0 0 1px var(--accent) }
+.message-feedback button:disabled { opacity:.65 }
+.feedback-error { color:var(--danger) }
 .memory-actions :is(button, a) { min-height:28px; color:var(--accent); text-align:left; overflow-wrap:anywhere; align-content:center }
 .memory-actions :is(button, a):hover { text-decoration:underline }
 .memory-actions button:disabled { color:var(--muted) }
-@media (max-width:767px), (pointer:coarse) { .memory-actions :is(button, a) { min-height:44px } }
+@media (max-width:767px), (pointer:coarse) { .message-feedback button, .memory-actions :is(button, a) { min-height:44px } }
 .query-scroll { max-width:100%; overflow-x:auto; overscroll-behavior-x:contain; border:1px solid var(--line); border-radius:var(--control-radius) }
 .query-scroll:focus-visible { outline-offset:-3px }
 table { min-width:100%; border-collapse:collapse; text-align:left }

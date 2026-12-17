@@ -86,11 +86,15 @@ export interface ReviewCaseStatus {
   entry: { id: string; topic: string; detail: string; updated_at: string } | null;
 }
 
+export type FeedbackValue = 'helpful' | 'unhelpful' | null;
+
 export interface CopilotMessageRead {
   id: string;
   session_id: string;
   role: 'user' | 'assistant';
   content: string;
+  feedback?: FeedbackValue;
+  can_feedback?: boolean;
   memory_target?: MemoryTarget | null;
   memory_refs?: { id: string; kind: MemoryKind | 'review'; topic: string }[];
   query_results?: CopilotQueryResult[];
