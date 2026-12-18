@@ -2,8 +2,9 @@
 import base64
 import os
 from contextlib import ExitStack, asynccontextmanager, contextmanager
-from threading import Thread
+from threading import Event, Thread
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import yaml
 from kubernetes_asyncio import client
@@ -29,8 +30,60 @@ def inline_kubeconfig(raw: str) -> dict:
 
 
 @contextmanager
+def _windows_pem(data: bytes):
+    import pywintypes
+    import win32file
+    import win32pipe
+    import winerror
+
+    path = rf'\\.\pipe\senvt-pem-{uuid4().hex}'
+    pipe = win32pipe.CreateNamedPipe(
+        path, win32pipe.PIPE_ACCESS_OUTBOUND | win32pipe.FILE_FLAG_FIRST_PIPE_INSTANCE,
+        win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_NOWAIT | win32pipe.PIPE_REJECT_REMOTE_CLIENTS,
+        1, len(data), 0, 0, None,
+    )
+    stop = Event()
+    written = 0
+
+    def feed():
+        nonlocal written
+        try:
+            # OpenSSL may never open this pipe if an earlier certificate failed.
+            while not stop.is_set():
+                try:
+                    win32pipe.ConnectNamedPipe(pipe, None)
+                except pywintypes.error as exc:
+                    if exc.winerror != winerror.ERROR_PIPE_LISTENING:
+                        raise
+                    stop.wait(0.002)
+                    continue
+                if win32pipe.GetNamedPipeClientProcessId(pipe) == os.getpid():
+                    _, written = win32file.WriteFile(pipe, data)
+                break
+        except pywintypes.error:
+            # Close the pipe so OpenSSL sees EOF. Check the byte count on the caller's thread.
+            pass
+        finally:
+            pipe.Close()
+
+    thread = Thread(target=feed, daemon=True)
+    thread.start()
+    try:
+        yield path
+    finally:
+        stop.set()
+        thread.join()
+    if written != len(data):
+        raise OSError('Kubernetes TLS pipe transfer incomplete')
+
+
+@contextmanager
 def pem_descriptor(encoded):
     data = base64.b64decode(encoded, validate=True)
+    if os.name == 'nt':
+        with _windows_pem(data) as path:
+            yield path
+        return
     reader, writer = os.pipe()
     def feed():
         with os.fdopen(writer, 'wb') as out:
@@ -61,6 +114,6 @@ async def kube_api(raw: str):
                                ('cert_file', user.get('client-certificate-data')), ('key_file', user.get('client-key-data'))]:
             if encoded:
                 setattr(cfg, field, stack.enter_context(pem_descriptor(encoded)))
-        api = client.ApiClient(cfg)
-    async with api:
-        yield api
+        async with client.ApiClient(cfg) as api:
+            stack.close()  # All TLS material is loaded by the constructor.
+            yield api
