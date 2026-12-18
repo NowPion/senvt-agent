@@ -49,7 +49,7 @@ async function save() {
     case 'k8s':
       await api.createK8sCluster({
         name: label, env: cluster.env, allowed_namespaces: namespaces.value,
-        diagnostic_kubeconfig: cluster.diagnostic, executor_kubeconfig: cluster.executor.trim() || null,
+        diagnostic_kubeconfig: cluster.diagnostic, executor_kubeconfig: cluster.executor.trim() ? cluster.executor : null,
       });
       cluster.diagnostic = '';
       cluster.executor = '';

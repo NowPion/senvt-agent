@@ -94,6 +94,26 @@ describe('Kubernetes 集群检查', () => {
     expect(dialog.text()).not.toContain('TLS 校验失败');
   });
 
+  it('确认时只展示身份类型，保留非空执行配置的 YAML 缩进', async () => {
+    const { page, fetcher, click } = await render();
+    const form = page.get('form');
+    await form.get('input').setValue('演示');
+    const inputs = form.findAll('textarea');
+    const executor = '  apiVersion: v1\n  kind: Config\n  current-context: demo-context\n';
+    await inputs[0].setValue('diagnostic-example');
+    await inputs[1].setValue(executor);
+    await form.trigger('submit');
+    await flushPromises();
+    const dialog = page.get('[role="dialog"]');
+    expect(dialog.text()).toContain('含执行凭据');
+    expect(dialog.text()).not.toContain('demo-context');
+    expect(dialog.text()).not.toContain('diagnostic-example');
+    fetcher.mockResolvedValueOnce(Response.json(clusters[0])).mockResolvedValueOnce(Response.json(clusters));
+    await click('确认保存');
+    expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body)).executor_kubeconfig).toBe(executor);
+    expect(fetcher.mock.calls.some(([url]) => String(url).endsWith('/probe'))).toBe(false);
+  });
+
   it('切换资产时取消在途请求，禁止并发重复检查', async () => {
     const { page, fetcher, click, button } = await render();
     await click('检查连接与权限');
