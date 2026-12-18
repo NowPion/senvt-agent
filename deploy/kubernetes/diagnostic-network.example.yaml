@@ -1,0 +1,27 @@
+# 可选：仅为指定命名空间的现有诊断账号增加 Service / Ingress 列表读取。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: senvt-diagnostic-network
+  namespace: default
+rules:
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: senvt-diagnostic-network
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: senvt-diagnostic-reader
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: senvt-diagnostic-network

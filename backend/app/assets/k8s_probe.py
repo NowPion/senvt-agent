@@ -68,6 +68,14 @@ async def review_access(api, namespace: str | None, verb: str, target: str) -> b
 
 
 async def bounded_json(api, path, *, review=None, params=None, limit=65536):
+    payload = await bounded_response(api, path, review=review, params=params, limit=limit)
+    try:
+        return json.loads(payload)
+    except (ValueError, RecursionError):
+        raise ReviewFailed('Kubernetes API 未返回有效的响应') from None
+
+
+async def bounded_response(api, path, *, review=None, params=None, limit=65536):
     # The only non-GET request this transport accepts is an access self-review.
     if review is not None and path != _REVIEW:
         raise ValueError('Not a self-review')
@@ -90,10 +98,7 @@ async def bounded_json(api, path, *, review=None, params=None, limit=65536):
             if len(payload) + len(chunk) > limit:
                 raise ReviewFailed('Kubernetes API 响应过大')
             payload.extend(chunk)
-        try:
-            return json.loads(payload)
-        except (ValueError, RecursionError):
-            raise ReviewFailed('Kubernetes API 未返回有效的响应') from None
+        return bytes(payload)
 
 
 async def check_replacement(raw: str, namespaces: list[str]) -> None:

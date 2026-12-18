@@ -19,17 +19,42 @@ _PHASES = {'Running', 'Pending', 'Failed', 'Succeeded', 'Unknown'}
 Status = Literal['ok', 'truncated', 'forbidden', 'unconfirmed', 'unauthenticated', 'timeout', 'failed', 'tls_failed']
 
 
+class ContainerState(DTO):
+    name: Namespace
+    init: bool
+    ready: bool | None
+    restarts: int | None
+    reason: str | None
+    previous_reason: str | None
+    exit_code: int | None
+
+
 class PodState(DTO):
     name: str
     phase: str
     ready: bool | None
     restarts: int | None
+    containers: list[ContainerState] = []
 
 
 class DeploymentState(DTO):
     name: str
     desired: int | None
     ready: int | None
+    updated: int | None = None
+    available: int | None = None
+    observed: bool | None = None
+
+
+class ServiceState(DTO):
+    name: str
+    type: Literal['ClusterIP', 'NodePort', 'LoadBalancer', 'ExternalName']
+    ports: list[str]
+
+
+class IngressState(DTO):
+    name: str
+    backends: list[str]
 
 
 class NodeState(DTO):
@@ -67,6 +92,76 @@ def _ready(status) -> bool | None:
     return {'True': True, 'False': False}.get(ready[0]) if len(ready) == 1 else None
 
 
+class NetworkState(DTO):
+    services: ResourceList[ServiceState]
+    ingresses: ResourceList[IngressState]
+
+
+async def read_network(raw: str, namespace: str) -> NetworkState:
+    async with kube_api(raw) as api:
+        services, ingresses = await asyncio.gather(
+            _section(api, 'Service', f'/api/v1/namespaces/{namespace}/services', namespace),
+            _section(api, 'Ingress', f'/apis/networking.k8s.io/v1/namespaces/{namespace}/ingresses', namespace),
+        )
+    return NetworkState(services={'status': services[0], 'items': services[1]},
+                        ingresses={'status': ingresses[0], 'items': ingresses[1]})
+
+
+def _reason(state):
+    value = state.get('reason')
+    if not value:
+        return None
+    # Do not project arbitrary messages supplied by containers or admission controllers.
+    return value if value in {'CrashLoopBackOff', 'ImagePullBackOff', 'ErrImagePull', 'OOMKilled', 'Error',
+        'CreateContainerConfigError', 'CreateContainerError', 'RunContainerError', 'ContainerCreating',
+        'PodInitializing', 'InvalidImageName', 'Completed', 'ContainerCannotRun', 'DeadlineExceeded',
+        'StartError', 'ContainerStatusUnknown', 'Evicted', 'Terminated'} else 'Unknown'
+
+
+def container_states(item) -> list[ContainerState]:
+    spec, status = item.get('spec', {}), item.get('status', {})
+    result = []
+    for init, key, statuses in [(True, 'initContainers', 'initContainerStatuses'), (False, 'containers', 'containerStatuses')]:
+        by_name = {s['name']: s for s in status.get(statuses, []) if s.get('name')}
+        for definition in spec.get(key, []):
+            name = definition.get('name')
+            if not name:
+                continue
+            current = by_name.get(name, {})
+            state = current.get('state', {})
+            last = current.get('lastState', {}).get('terminated', {})
+            terminated = state.get('terminated', {})
+            ready = current.get('ready')
+            result.append(ContainerState(name=name, init=init, ready=ready if type(ready) is bool else None,
+                restarts=_count(current.get('restartCount')), reason=_reason(state.get('waiting') or terminated),
+                previous_reason=_reason(last), exit_code=_count((terminated or last).get('exitCode'))))
+    return result
+
+
+def _network_item(kind, name, spec):
+    if kind == 'Service':
+        ports = []
+        for entry in spec.get('ports', []):
+            number, protocol = entry['port'], entry.get('protocol', 'TCP')
+            if type(number) is not int or not 1 <= number <= 65535 or protocol not in {'TCP', 'UDP', 'SCTP'}:
+                raise ValueError('Invalid service port')
+            ports.append(f'{number}/{protocol}')
+        return ServiceState(name=name, type=spec.get('type', 'ClusterIP'), ports=ports)
+    backends = [spec['defaultBackend']] if 'defaultBackend' in spec else []
+    for rule in spec.get('rules', []):
+        backends.extend(path['backend'] for path in rule.get('http', {}).get('paths', []))
+    targets = []
+    for backend in backends:
+        service = backend.get('service')
+        if not service:
+            continue
+        port = service['port'].get('name') or service['port'].get('number')
+        if not re.fullmatch(r'[a-z0-9][-a-z0-9]{0,62}', service['name']) or not re.fullmatch(r'[a-z0-9-]{1,63}', str(port)):
+            raise ValueError('Invalid ingress backend')
+        targets.append(f"{service['name']}:{port}")
+    return IngressState(name=name, backends=list(dict.fromkeys(targets)))
+
+
 def _project(kind, namespace, item):
     meta = item['metadata']
     if meta.get('namespace') != namespace or item.get('kind', kind) != kind:
@@ -81,15 +176,21 @@ def _project(kind, namespace, item):
     status = item.get('status', {})
     if kind == 'Node':
         return NodeState(name=name, ready=_ready(status))
+    if kind in {'Service', 'Ingress'}:
+        return _network_item(kind, name, item.get('spec', {}))
     if kind == 'Deployment':
-        # Kubernetes omits zero readyReplicas. A completely missing status is not a measurement.
-        ready = status.get('readyReplicas', 0 if status else None)
-        return DeploymentState(name=name, desired=_count(item.get('spec', {}).get('replicas', 1)), ready=_count(ready))
+        # Kubernetes omits zero replica counters. Missing status is not a measurement.
+        default = 0 if status else None
+        generation, observed = _count(meta.get('generation')), _count(status.get('observedGeneration'))
+        return DeploymentState(name=name, desired=_count(item.get('spec', {}).get('replicas', 1)),
+            ready=_count(status.get('readyReplicas', default)), updated=_count(status.get('updatedReplicas', default)),
+            available=_count(status.get('availableReplicas', default)),
+            observed=observed >= generation if generation is not None and observed is not None else None)
     phase = status.get('phase')
     containers = status.get('containerStatuses', [])
     counts = [_count(c.get('restartCount')) for c in containers + status.get('initContainerStatuses', [])]
     return PodState(name=name, phase=phase if phase in _PHASES else 'Unknown', ready=_ready(status),
-                    restarts=sum(counts) if containers and None not in counts else None)
+                    restarts=sum(counts) if containers and None not in counts else None, containers=container_states(item))
 
 
 async def _section(api, kind: str, path: str, namespace: str | None) -> tuple[Status, list]:
@@ -111,7 +212,7 @@ async def _section(api, kind: str, path: str, namespace: str | None) -> tuple[St
                 if cursor:
                     params['continue'] = cursor
                 data = await bounded_json(api, path, params=params, limit=_PAGE_BYTES)
-                version = 'apps/v1' if kind == 'Deployment' else 'v1'
+                version = {'Deployment': 'apps/v1', 'Ingress': 'networking.k8s.io/v1'}.get(kind, 'v1')
                 if (data.get('kind') != kind + 'List' or data.get('apiVersion') != version
                         or not isinstance(data.get('items'), list)):
                     raise ValueError('Invalid resource list')

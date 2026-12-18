@@ -7,8 +7,9 @@ from fastapi.routing import APIRoute
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_container, get_session
-from app.assets.k8s_overview import ClusterOverview, read_overview
-from app.assets.k8s_probe import ProbeReport, ProbeRequest, ReviewFailed, probe_access
+from app.assets.k8s_logs import LogExcerpt, LogRequest, read_pod_logs
+from app.assets.k8s_overview import ClusterOverview, NetworkState, read_network, read_overview
+from app.assets.k8s_probe import AccessDenied, AuthenticationFailed, ProbeReport, ProbeRequest, ReviewFailed, probe_access
 from app.assets.models import AssetK8sCluster
 from app.integrations.kubernetes import kubeconfig_credentials
 from app.runtime.container import AppContainer
@@ -204,6 +205,36 @@ async def k8s_overview(
         raise HTTPException(400, '无法加载诊断身份，请核对 Kubeconfig 与证书') from None
     except Exception:
         raise HTTPException(502, '无法读取集群总览，请检查集群连接') from None
+
+
+@cluster_router.post('/k8s-clusters/{cluster_id}/network')
+async def k8s_network(cluster_id: UUID, body: ProbeRequest, session: AsyncSession = Depends(get_session),
+                      container: AppContainer = Depends(get_container)) -> NetworkState:
+    raw = await _diagnostic_config(session, container, cluster_id, body.namespace)
+    await session.rollback()
+    try:
+        return await read_network(raw, body.namespace)
+    except Exception:
+        raise HTTPException(502, '无法读取服务入口，请核对集群连接与证书') from None
+
+
+@cluster_router.post('/k8s-clusters/{cluster_id}/pod-logs')
+async def k8s_pod_logs(cluster_id: UUID, body: LogRequest, session: AsyncSession = Depends(get_session),
+                       container: AppContainer = Depends(get_container)) -> LogExcerpt:
+    raw = await _diagnostic_config(session, container, cluster_id, body.namespace)
+    await session.rollback()
+    try:
+        return await read_pod_logs(raw, body)
+    except LookupError:
+        raise HTTPException(404, '未找到指定 Pod 或容器，请重新读取总览') from None
+    except AuthenticationFailed:
+        raise HTTPException(401, '诊断身份认证失败，请核对令牌有效期') from None
+    except AccessDenied:
+        raise HTTPException(403, '未授权，请核对 list pods 和 get pods/log 权限') from None
+    except TimeoutError:
+        raise HTTPException(504, '读取日志超时') from None
+    except Exception:
+        raise HTTPException(502, '未取得日志，请检查目标实例和集群连接') from None
 
 
 @cluster_router.post('/k8s-clusters/{cluster_id}/probe')

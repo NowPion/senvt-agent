@@ -1,5 +1,5 @@
 import { request, requestVoid } from '../../shared/api/http';
-import type { AlertWebhookRead, ClusterOverview, ClusterProbeReport, DatasourceRead, HostCapabilities, HostRead, K8sClusterRead, RegistryRead } from './types';
+import type { AlertWebhookRead, ClusterOverview, ClusterProbeReport, DatasourceRead, HostCapabilities, HostRead, K8sClusterRead, NetworkState, PodLog, RegistryRead } from './types';
 
 export const assetsApi = {
   listHosts: () => request<HostRead[]>('/api/v1/assets/hosts'),
@@ -18,6 +18,14 @@ export const assetsApi = {
   readClusterOverview: (clusterId: string, namespace: string, signal: AbortSignal) =>
     request<ClusterOverview>(`/api/v1/assets/k8s-clusters/${encodeURIComponent(clusterId)}/overview`, {
       method: 'POST', body: JSON.stringify({ namespace }), signal,
+    }),
+  readClusterNetwork: (clusterId: string, namespace: string, signal: AbortSignal) =>
+    request<NetworkState>(`/api/v1/assets/k8s-clusters/${encodeURIComponent(clusterId)}/network`, {
+      method: 'POST', body: JSON.stringify({ namespace }), signal,
+    }),
+  readPodLogs: (clusterId: string, target: { namespace: string; pod: string; container: string; previous: boolean; tail: number }, signal: AbortSignal) =>
+    request<PodLog>(`/api/v1/assets/k8s-clusters/${encodeURIComponent(clusterId)}/pod-logs`, {
+      method: 'POST', body: JSON.stringify(target), signal,
     }),
   updateDiagnosticToken: (clusterId: string, token: string, signal: AbortSignal) =>
     request<K8sClusterRead>(`/api/v1/assets/k8s-clusters/${encodeURIComponent(clusterId)}/diagnostic-token`, {

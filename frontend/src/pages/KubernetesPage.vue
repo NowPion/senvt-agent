@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vu
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../app/api';
 import ClusterSection from '../features/assets/ClusterSection.vue';
+import ClusterNetwork from '../features/assets/ClusterNetwork.vue';
+import PodDetail from '../features/assets/PodDetail.vue';
 import DiagnosticTokenDialog from '../features/assets/DiagnosticTokenDialog.vue';
 import type { ClusterOverview, K8sClusterRead } from '../features/assets/types';
 import { ApiError } from '../shared/api/http';
@@ -33,7 +35,11 @@ const authenticationFailed = computed(() => {
   return s && [s.pods, s.deployments, s.events, s.nodes].some(section => section.status === 'unauthenticated');
 });
 
+const openPod = ref('');
+const openDeployment = ref('');
 function clear() {
+  openPod.value = '';
+  openDeployment.value = '';
   pending.value?.abort();
   pending.value = undefined;
   snapshot.value = undefined;
@@ -148,20 +154,35 @@ function readiness(rows: { ready: boolean | null }[]) {
             :summary="readiness(snapshot.pods.items)">
             <table aria-label="Pod 状态">
               <thead><tr><th>名称</th><th>阶段</th><th>就绪</th><th>重启</th></tr></thead>
-              <tbody><tr v-for="pod in snapshot.pods.items" :key="pod.name">
-                <td>{{ pod.name }}</td><td>{{ pod.phase }}</td><td :data-ready="pod.ready">{{ readyLabel(pod.ready) }}</td><td>{{ pod.restarts ?? '—' }}</td>
-              </tr></tbody>
+              <tbody><template v-for="pod in snapshot.pods.items" :key="pod.name">
+                <tr>
+                  <td><button class="resource-link" :aria-label="`查看 Pod ${pod.name}`" :aria-expanded="openPod === pod.name"
+                    @click="openPod = openPod === pod.name ? '' : pod.name">{{ pod.name }}</button></td>
+                  <td>{{ pod.phase }}</td><td :data-ready="pod.ready">{{ readyLabel(pod.ready) }}</td><td>{{ pod.restarts ?? '—' }}</td>
+                </tr>
+                <tr v-if="openPod === pod.name"><td colspan="4" class="detail">
+                  <PodDetail :cluster-id="snapshot.cluster_id" :namespace="snapshot.namespace" :pod="pod" />
+                </td></tr>
+              </template></tbody>
             </table>
           </ClusterSection>
           <ClusterSection data-section="deployments" :namespace="namespace" title="Deployment" :status="snapshot.deployments.status"
             :empty="!snapshot.deployments.items.length" :summary="`${snapshot.deployments.items.length} 个工作负载`">
             <table aria-label="Deployment 副本">
               <thead><tr><th>名称</th><th>就绪 / 期望副本</th></tr></thead>
-              <tbody><tr v-for="row in snapshot.deployments.items" :key="row.name">
-                <td>{{ row.name }}</td><td :data-ready="row.ready == null || row.desired == null ? null : row.ready === row.desired">
-                  {{ row.ready ?? '—' }} / {{ row.desired ?? '—' }}
-                </td>
-              </tr></tbody>
+              <tbody><template v-for="row in snapshot.deployments.items" :key="row.name">
+                <tr>
+                  <td><button class="resource-link" :aria-label="`查看 Deployment ${row.name}`" :aria-expanded="openDeployment === row.name"
+                    @click="openDeployment = openDeployment === row.name ? '' : row.name">{{ row.name }}</button></td>
+                  <td :data-ready="row.ready == null || row.desired == null ? null : row.ready === row.desired">
+                    {{ row.ready ?? '—' }} / {{ row.desired ?? '—' }}
+                  </td>
+                </tr>
+                <tr v-if="openDeployment === row.name"><td colspan="2" class="detail">
+                  <p>已更新 {{ row.updated ?? '—' }} · 可用 {{ row.available ?? '—' }}</p>
+                  <p class="muted">{{ row.observed == null ? '版本观测未确认' : row.observed ? '已观测最新版本' : '尚未观测最新版本' }}</p>
+                </td></tr>
+              </template></tbody>
             </table>
           </ClusterSection>
           <ClusterSection data-section="events" :namespace="namespace" title="事件" :status="snapshot.events.status" :empty="snapshot.events.total === 0"
@@ -171,6 +192,7 @@ function readiness(rows: { ready: boolean | null }[]) {
             </div>
           </ClusterSection>
         </div>
+        <ClusterNetwork :cluster-id="snapshot.cluster_id" :namespace="snapshot.namespace" />
       </div>
       <div v-else class="panel empty-state" role="status">
         <h2>{{ updated ? '已更新诊断令牌' : '尚未读取集群数据' }}</h2>
@@ -203,6 +225,10 @@ th { font-size: .8125rem; font-weight: 500; background: var(--soft); color: var(
 th:first-child, td:first-child { padding-left: 18px; width: 100%; overflow-wrap: anywhere; white-space: normal; }
 th:last-child, td:last-child { padding-right: 18px; text-align: right; }
 tr + tr { border-top: 1px solid var(--line); }
+.resource-link { color: var(--accent); cursor: pointer; text-align: left; overflow-wrap: anywhere; font-weight: 550; }
+.resource-link:hover, .resource-link[aria-expanded=true] { text-decoration: underline; }
+td.detail:last-child { background: var(--soft); text-align: left; white-space: normal; }
+.detail > p { line-height: 1.8; }
 [data-ready="true"] { color: var(--success); }
 [data-ready="false"], .warning { color: var(--warning); }
 .events { display: flex; align-items: center; gap: 16px; padding: 18px 20px; }

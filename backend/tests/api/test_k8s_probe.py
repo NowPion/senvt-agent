@@ -340,9 +340,11 @@ async def test_overview_limited_to_diagnostic_namespace_and_minimum_public_field
     report = result.json()
     assert report['cluster_id'] == endpoint.split('/')[-2] and report['namespace'] == 'orders' and report['checked_at']
     assert report['pods'] == {'status': 'ok', 'items': [
-        {'name': 'api-1', 'phase': 'Running', 'ready': True, 'restarts': 4},
-        {'name': 'api-2', 'phase': 'Pending', 'ready': None, 'restarts': None}]}
-    assert report['deployments']['items'] == [{'name': 'api', 'desired': 2, 'ready': 1}, {'name': 'off', 'desired': 0, 'ready': 0}]
+        {'name': 'api-1', 'phase': 'Running', 'ready': True, 'restarts': 4, 'containers': []},
+        {'name': 'api-2', 'phase': 'Pending', 'ready': None, 'restarts': None, 'containers': []}]}
+    assert report['deployments']['items'] == [
+        {'name': 'api', 'desired': 2, 'ready': 1, 'updated': 0, 'available': 0, 'observed': None},
+        {'name': 'off', 'desired': 0, 'ready': 0, 'updated': 0, 'available': 0, 'observed': None}]
     assert report['events'] == {'status': 'ok', 'total': 2, 'warnings': 1}
     assert report['nodes'] == {'status': 'forbidden', 'items': []}
     assert all(v not in result.text for v in ('192.0.2.9', 'not-for-browser', 'demo-reader', 'k3s.test', 'demo-executor', 'next+'))
@@ -355,6 +357,76 @@ async def test_overview_limited_to_diagnostic_namespace_and_minimum_public_field
         else:
             assert request.split()[0] == b'GET' and request.split()[1].split(b'?')[0].decode() in {PODS, DEPLOYMENTS, EVENTS}
             assert int(body['limit'][0]) <= 100 and body.keys() <= {'limit', 'continue'}
+
+
+async def test_container_details_and_rollout_are_bounded_fields(console, peer):
+    http, _ = console
+    endpoint = (await register(http, peer)).removesuffix('probe') + 'overview'
+    peer.pages[PODS, ''] = page('Pod', {'metadata': meta('api'), 'spec': {'containers': [{'name': 'web', 'env': ['hidden']}],
+        'initContainers': [{'name': 'setup'}]}, 'status': {'containerStatuses': [{'name': 'web', 'ready': False,
+        'restartCount': 3, 'state': {'waiting': {'reason': 'CrashLoopBackOff', 'message': 'hidden'}},
+        'lastState': {'terminated': {'reason': 'OOMKilled', 'exitCode': 137, 'message': 'hidden'}}}]}})
+    peer.pages[DEPLOYMENTS, ''] = page('Deployment', {'metadata': {**meta('api'), 'generation': 5},
+        'spec': {'replicas': 2, 'template': {'spec': {'containers': [{'env': ['hidden']}]}}},
+        'status': {'observedGeneration': 4, 'readyReplicas': 1, 'updatedReplicas': 1, 'availableReplicas': 1}})
+    result = await http.post(endpoint, json={'namespace': 'orders'})
+    assert result.status_code == 200 and 'hidden' not in result.text
+    init, web = result.json()['pods']['items'][0]['containers']
+    assert init['name'] == 'setup' and init['init'] and init['ready'] is None
+    assert web['reason'] == 'CrashLoopBackOff' and web['previous_reason'] == 'OOMKilled' and web['exit_code'] == 137
+    assert web['ready'] is False and web['restarts'] == 3
+    deployment, = result.json()['deployments']['items']
+    assert deployment['updated'] == deployment['available'] == 1 and deployment['observed'] is False
+
+
+async def test_network_projects_ports_and_ingress_backends_independently(console, peer):
+    http, _ = console
+    endpoint = (await register(http, peer)).removesuffix('probe') + 'network'
+    services = '/api/v1/namespaces/orders/services'
+    ingresses = '/apis/networking.k8s.io/v1/namespaces/orders/ingresses'
+    peer.pages[services, ''] = page('Service', {'metadata': meta('shop'), 'spec': {'type': 'ClusterIP',
+        'clusterIP': '192.0.2.90', 'ports': [{'protocol': 'TCP', 'port': 80, 'targetPort': 8080}]}})
+    peer.pages[ingresses, ''] = 200, {'kind': 'IngressList', 'apiVersion': 'networking.k8s.io/v1', 'items': [{
+        'metadata': meta('shop-in'), 'spec': {'tls': [{'secretName': 'hidden'}], 'rules': [{'host': 'hidden',
+        'http': {'paths': [{'path': '/hidden', 'backend': {'service': {'name': 'shop', 'port': {'number': 80}}}}]}}]}}]}
+    assert (await http.post(endpoint, json={'namespace': 'invalid'})).status_code == 403 and not peer.requests
+    response = await http.post(endpoint, json={'namespace': 'orders'})
+    assert response.status_code == 200 and not any(s in response.text for s in ('hidden', '192.0.2.90', 'not-for-browser'))
+    assert response.json()['services']['items'][0]['ports'] == ['80/TCP']
+    assert response.json()['ingresses']['items'][0]['backends'] == ['shop:80']
+    assert all(r[1] == 'Bearer demo-reader' and r[0].startswith(b'GET ') for r in peer.requests)
+    peer.pages[services, ''] = (403, {})
+    second = (await http.post(endpoint, json={'namespace': 'orders'})).json()
+    assert second['services']['status'] == 'forbidden' and second['ingresses']['status'] == 'ok'
+
+
+async def test_pod_logs_require_target_membership_and_never_follow_or_echo(console, peer):
+    http, _ = console
+    endpoint = (await register(http, peer)).removesuffix('probe') + 'pod-logs'
+    body = dict(namespace='orders', pod='api-1', container='web', previous=True, tail=20)
+    for change in ({'pod': '../secrets'}, {'container': 'web/exec'}, {'follow': True}, {'tail': 999}, {'tail': True}):
+        assert (await http.post(endpoint, json=body | change)).status_code == 422
+    assert (await http.post(endpoint, json=body | {'namespace': 'kube-system'})).status_code == 403
+    assert not peer.requests
+    path = PODS + '/api-1/log'
+    peer.pages[PODS, ''] = page('Pod', {'metadata': meta('api-1'), 'spec': {'containers': [{'name': 'web'}]}})
+    assert (await http.post(endpoint, json=body | {'container': 'other'})).status_code == 404
+    assert len(peer.requests) == 1
+    peer.pages[path, ''] = 200, (b'2026-01-02T00:00:00Z startup failed\n2026-01-02T00:00:01Z token=hidden\n'
+        b'2026-01-02T00:00:02Z Authorization: Bearer hidden\n2026-01-02T00:00:03Z -----BEGIN PRIVATE KEY-----\n'
+        b'2026-01-02T00:00:04Z hidden\n2026-01-02T00:00:05Z -----END PRIVATE KEY-----\n')
+    response = await http.post(endpoint, json=body)
+    assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
+    assert 'startup failed' in response.text and 'hidden' not in response.text and 'REDACTED' in response.text
+    request, auth, params = peer.requests[-1]
+    assert auth == 'Bearer demo-reader' and request.startswith(f'GET {path}?'.encode())
+    assert params['container'] == ['web'] and params['previous'] == ['true'] and params['tailLines'] == ['20']
+    assert 'follow' not in params and int(params['limitBytes'][0]) <= 65536
+    for status, data in [(307, b'hidden'), (403, b'hidden'), (200, b'hidden' * 16000)]:
+        peer.pages[path, ''] = status, data
+        result = await http.post(endpoint, json=body)
+        assert result.status_code == (403 if status == 403 else 502) and 'hidden' not in result.text
+    assert not any(b'/wrong' in q[0] for q in peer.requests)
 
 
 async def test_overview_never_falls_back_to_other_targets(console, peer):

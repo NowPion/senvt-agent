@@ -59,12 +59,32 @@ interface ResourceList<T> {
   items: T[];
 }
 
+export interface ContainerState {
+  name: string;
+  init: boolean;
+  ready: boolean | null;
+  restarts: number | null;
+  reason: string | null;
+  previous_reason: string | null;
+  exit_code: number | null;
+}
+
+export interface NetworkState {
+  services: ResourceList<{ name: string; type: string; ports: string[] }>;
+  ingresses: ResourceList<{ name: string; backends: string[] }>;
+}
+
+export interface PodLog {
+  lines: string[];
+  truncated: boolean;
+}
+
 export interface ClusterOverview {
   cluster_id: string;
   namespace: string;
   checked_at: string;
-  pods: ResourceList<{ name: string; phase: string; ready: boolean | null; restarts: number | null }>;
-  deployments: ResourceList<{ name: string; desired: number | null; ready: number | null }>;
+  pods: ResourceList<{ name: string; phase: string; ready: boolean | null; restarts: number | null; containers: ContainerState[] }>;
+  deployments: ResourceList<{ name: string; desired: number | null; ready: number | null; updated: number | null; available: number | null; observed: boolean | null }>;
   nodes: ResourceList<{ name: string; ready: boolean | null }>;
   events: { status: ResourceStatus; total: number | null; warnings: number | null };
 }

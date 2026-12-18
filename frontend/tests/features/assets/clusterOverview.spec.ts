@@ -76,6 +76,43 @@ describe('Kubernetes 只读总览', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
+  it('按需查看工作负载、路由后端和前一实例日志，刷新后丢弃日志', async () => {
+    const { page, fetcher, read } = await render();
+    fetcher.mockResolvedValueOnce(Response.json({ ...snapshot,
+      pods: { status: 'ok', items: [{ ...snapshot.pods.items[0], containers: [{ name: 'sidecar', ready: false,
+        init: false, restarts: 3, reason: 'CrashLoopBackOff', previous_reason: 'OOMKilled', exit_code: 137 }] }] },
+      deployments: { status: 'ok', items: [{ ...snapshot.deployments.items[0], updated: 2, available: 2, observed: false }] },
+    }));
+    await read();
+    await page.get('[aria-label="查看 Deployment web-api"]').trigger('click');
+    expect(page.text()).toContain('尚未观测最新版本');
+    await page.get('[aria-label="查看 Pod web-1"]').trigger('click');
+    expect(page.text()).toContain('CrashLoopBackOff');
+    expect(page.text()).toContain('OOMKilled');
+    expect(page.text()).toContain('137');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await page.get('select[aria-label="日志容器"]').setValue('sidecar');
+    await page.get('select[aria-label="日志实例"]').setValue('previous');
+    fetcher.mockResolvedValueOnce(Response.json({ lines: ['<b>startup failed</b>'], truncated: false }));
+    await page.get('[aria-label="读取容器日志"]').trigger('click');
+    await flushPromises();
+    expect(fetcher.mock.calls[2][0]).toBe(`${base}/alpha/pod-logs`);
+    expect(JSON.parse(String(fetcher.mock.calls[2][1]?.body))).toMatchObject({ namespace: 'orders', pod: 'web-1', container: 'sidecar', previous: true });
+    expect(page.get('pre').text()).toContain('<b>startup failed</b>');
+    expect(page.find('pre b').exists()).toBe(false);
+    fetcher.mockResolvedValueOnce(Response.json({ services: { status: 'forbidden', items: [] },
+      ingresses: { status: 'ok', items: [{ name: 'shop-in', backends: ['shop:80'] }] } }));
+    await page.get('[aria-label="读取 Service 和 Ingress"]').trigger('click');
+    await flushPromises();
+    expect(fetcher.mock.calls[3][0]).toBe(`${base}/alpha/network`);
+    expect(page.text()).toContain('shop:80');
+    expect(page.get('[data-section="services"]').text()).toContain('未授权');
+    fetcher.mockResolvedValueOnce(Response.json(snapshot));
+    await read();
+    expect(page.text()).not.toContain('startup failed');
+    expect(page.text()).not.toContain('shop:80');
+  });
+
   it('切换目标后隔离迟到结果，刷新失败不会留下旧数据', async () => {
     const { page, fetcher, router, read } = await render();
     let deliver!: (value: Response) => void;
