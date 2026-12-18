@@ -38,6 +38,9 @@ _CHECKS = (
     ('list', 'pods'), ('get', 'pods/log'), ('list', 'events'), ('list', 'deployments'),
     ('delete', 'pods'), ('create', 'pods/exec'), ('patch', 'deployments'), ('patch', 'deployments/scale'),
 )
+_EXECUTOR_CHECKS = (
+    ('patch', 'deployments'), ('patch', 'deployments/scale'), ('list', 'replicasets'),
+)
 _TIMEOUT = 12
 _REVIEW = '/apis/authorization.k8s.io/v1/selfsubjectaccessreviews'
 
@@ -114,6 +117,15 @@ async def check_replacement(raw: str, namespaces: list[str]) -> None:
                         raise ValueError('Missing required read permission')
                 elif allowed:
                     raise ValueError('Unexpected write permission')
+
+
+async def check_executor_replacement(raw: str, namespaces: list[str]) -> None:
+    async with asyncio.timeout(_TIMEOUT), kube_api(raw) as api:
+        for namespace in dict.fromkeys(namespaces):
+            for verb, resource in _EXECUTOR_CHECKS:
+                allowed = await review_access(api, namespace, verb, resource)
+                if allowed is not True:
+                    raise ValueError('Missing required executor permission')
 
 
 async def probe_access(raw: str, namespace: str) -> ProbeReport:

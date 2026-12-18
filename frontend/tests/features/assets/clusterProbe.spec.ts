@@ -6,8 +6,8 @@ import AssetsPage from '../../../src/pages/AssetsPage.vue';
 
 const base = '/api/v1/assets/k8s-clusters';
 const clusters = [
-  { id: 'local', name: '本地集群', env: 'dev', allowed_namespaces: ['default', 'orders'], executor_configured: false, can_update_token: true, secret_masked: '******' },
-  { id: 'other', name: '预演集群', env: 'staging', allowed_namespaces: ['stage'], executor_configured: true, secret_masked: '******' },
+  { id: 'local', name: '本地集群', env: 'dev', allowed_namespaces: ['default', 'orders'], executor_configured: false, can_update_token: true, can_update_executor_token: false, secret_masked: '******' },
+  { id: 'other', name: '预演集群', env: 'staging', allowed_namespaces: ['stage'], executor_configured: true, can_update_token: false, can_update_executor_token: true, secret_masked: '******' },
 ];
 const checks = [
   { verb: 'list', resource: 'pods', allowed: true }, { verb: 'get', resource: 'pods/log', allowed: true },
@@ -139,6 +139,17 @@ describe('Kubernetes 集群检查', () => {
     expect(page.text()).toContain('已更新诊断令牌');
     expect(page.text()).not.toContain('new-demo');
     expect(fetcher).toHaveBeenCalledTimes(3);
+
+    expect(page.findAll('article')[0].text()).not.toContain('更新执行令牌');
+    await click('更新执行令牌');
+    expect(page.get('[role="dialog"]').text()).toContain('更新执行令牌');
+    await input().setValue('new-exec');
+    fetcher.mockResolvedValueOnce(Response.json(clusters[1]));
+    await click('验证并更新');
+    expect(fetcher.mock.calls[3][0]).toBe(`${base}/other/executor-token`);
+    expect(fetcher.mock.calls[3][1]).toMatchObject({ method: 'PUT', body: JSON.stringify({ token: 'new-exec' }) });
+    expect(page.text()).toContain('已更新执行令牌');
+    expect(page.text()).not.toContain('new-exec');
   });
 
   it('切换资产时取消在途请求，禁止并发重复检查', async () => {

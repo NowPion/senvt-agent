@@ -38,6 +38,7 @@ export interface K8sClusterRead {
   allowed_namespaces: string[];
   executor_configured: boolean;
   can_update_token: boolean;
+  can_update_executor_token?: boolean;
   secret_masked: '******';
 }
 

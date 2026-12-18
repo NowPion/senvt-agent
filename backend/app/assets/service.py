@@ -12,7 +12,7 @@ from app.assets.schemas import (
     DatasourceConnectionConfig, DatasourceCreate, DatasourceRead, HostCapabilities, HostConnectionSecret,
     HostCreate, HostRead, K8sClusterCreate, K8sClusterRead, RegistryAuthConfig, RegistryCreate, RegistryRead,
 )
-from app.assets.k8s_probe import check_replacement
+from app.assets.k8s_probe import check_executor_replacement, check_replacement
 from app.db import required
 from app.integrations.kubernetes import inline_kubeconfig, kubeconfig_credentials
 from app.integrations.ssh import ssh_connection
@@ -57,16 +57,27 @@ class AssetService:
                                   executor_secret_id=await self._store(session, data.executor_kubeconfig.get_secret_value()) if data.executor_kubeconfig else None)
         session.add(cluster)
         await session.commit()
-        return self._cluster_view(cluster, data.diagnostic_kubeconfig.get_secret_value())
+        return self._cluster_view(
+            cluster,
+            data.diagnostic_kubeconfig.get_secret_value(),
+            data.executor_kubeconfig.get_secret_value() if data.executor_kubeconfig else None,
+        )
 
     @staticmethod
-    def _cluster_view(cluster: AssetK8sCluster, raw: str | None) -> K8sClusterRead:
+    def _is_token_only(raw: str | None) -> bool:
+        if not raw:
+            return False
+        try:
+            return set(inline_kubeconfig(raw)['users'][0]['user']) == {'token'}
+        except ValueError:
+            return False  # Older, unsupported entries must still be visible in inventory.
+
+    @classmethod
+    def _cluster_view(cls, cluster: AssetK8sCluster, raw: str | None, executor_raw: str | None = None) -> K8sClusterRead:
         view = K8sClusterRead.model_validate(cluster)
-        if raw and cluster.diagnostic_secret_id != cluster.executor_secret_id:
-            try:
-                view.can_update_token = set(inline_kubeconfig(raw)['users'][0]['user']) == {'token'}
-            except ValueError:
-                pass  # Older, unsupported entries must still be visible in inventory.
+        if cluster.diagnostic_secret_id != cluster.executor_secret_id:
+            view.can_update_token = cls._is_token_only(raw)
+            view.can_update_executor_token = bool(cluster.executor_configured and cls._is_token_only(executor_raw))
         return view
 
     async def update_diagnostic_token(self, session: AsyncSession, cluster_id: UUID, token: str) -> K8sClusterRead:
@@ -108,7 +119,47 @@ class AssetService:
             if secret is None or secret.encrypted_blob != old_blob:
                 raise AssetInUseError('诊断凭据已改变，请重新检查')
             secret.encrypted_blob = self.vault.encrypt(candidate)
-            return self._cluster_view(current, candidate)
+            executor_raw = self.vault.decrypt(executor_blob) if executor_blob else None
+            return self._cluster_view(current, candidate, executor_raw)
+
+    async def update_executor_token(self, session: AsyncSession, cluster_id: UUID, token: str) -> K8sClusterRead:
+        cluster = await required(session, AssetK8sCluster, cluster_id)
+        if not cluster.executor_configured or cluster.diagnostic_secret_id == cluster.executor_secret_id:
+            raise AssetInUseError('该集群未配置独立的执行凭据，不能更新执行令牌')
+        diagnostic = await required(session, CredentialSecret, cluster.diagnostic_secret_id)
+        diagnostic_raw = self.vault.decrypt(diagnostic.encrypted_blob)
+        original = await required(session, CredentialSecret, cluster.executor_secret_id)
+        config = inline_kubeconfig(self.vault.decrypt(original.encrypted_blob))
+        user = config['users'][0]['user']
+        if set(user) != {'token'}:
+            raise ValueError('Not a token-only identity')
+        if token in kubeconfig_credentials(diagnostic_raw):
+            raise ValueError('Conflicting diagnostic identity')
+        user['token'] = token
+        candidate = json.dumps(config)
+
+        def version(row):
+            return (row.name, row.env, tuple(row.allowed_namespaces), row.diagnostic_secret_id, row.executor_secret_id)
+
+        previous = version(cluster)
+        old_blob = original.encrypted_blob
+        diag_blob = diagnostic.encrypted_blob
+        namespaces = list(cluster.allowed_namespaces)
+        await session.rollback()  # Do not keep a transaction open during remote verification.
+        await check_executor_replacement(candidate, namespaces)
+
+        async with session.begin():
+            current = await session.get(AssetK8sCluster, cluster_id, populate_existing=True, with_for_update=True)
+            if current is None or version(current) != previous:
+                raise AssetInUseError('集群已改变，请刷新列表后重新检查')
+            diag_active = await session.get(CredentialSecret, current.diagnostic_secret_id, populate_existing=True, with_for_update=True)
+            if diag_active is None or diag_active.encrypted_blob != diag_blob:
+                raise AssetInUseError('诊断凭据已改变，请重新检查')
+            secret = await session.get(CredentialSecret, current.executor_secret_id, populate_existing=True, with_for_update=True)
+            if secret is None or secret.encrypted_blob != old_blob:
+                raise AssetInUseError('执行凭据已改变，请重新检查')
+            secret.encrypted_blob = self.vault.encrypt(candidate)
+            return self._cluster_view(current, diagnostic_raw, candidate)
 
     async def create_datasource(self, session: AsyncSession, data: DatasourceCreate) -> DatasourceRead:
         auth = json.dumps({'username': data.username, 'password': data.password.get_secret_value() if data.password else None,
@@ -130,17 +181,25 @@ class AssetService:
         if not token_info:
             rows = await session.scalars(select(AssetK8sCluster).order_by(AssetK8sCluster.created_at.desc()))
             return [K8sClusterRead.model_validate(r) for r in rows]
-        entries = await session.execute(select(AssetK8sCluster, CredentialSecret.encrypted_blob).outerjoin(
-            CredentialSecret, CredentialSecret.id == AssetK8sCluster.diagnostic_secret_id,
-        ).order_by(AssetK8sCluster.created_at.desc()))
-        views = []
-        for cluster, blob in entries:
+        clusters = list(await session.scalars(select(AssetK8sCluster).order_by(AssetK8sCluster.created_at.desc())))
+        secret_ids = {
+            sid for cluster in clusters for sid in (cluster.diagnostic_secret_id, cluster.executor_secret_id) if sid is not None
+        }
+        blobs = {}
+        if secret_ids:
+            rows = await session.execute(select(CredentialSecret.id, CredentialSecret.encrypted_blob).where(CredentialSecret.id.in_(secret_ids)))
+            blobs = dict(rows.all())
+
+        def decrypt(sid):
+            blob = blobs.get(sid) if sid is not None else None
+            if not blob:
+                return None
             try:
-                raw = self.vault.decrypt(blob) if blob else None
+                return self.vault.decrypt(blob)
             except ValueError:
-                raw = None
-            views.append(self._cluster_view(cluster, raw))
-        return views
+                return None
+
+        return [self._cluster_view(c, decrypt(c.diagnostic_secret_id), decrypt(c.executor_secret_id)) for c in clusters]
 
     async def list_datasources(self, session: AsyncSession) -> list[DatasourceRead]:
         rows = await session.scalars(select(AssetDatasource).order_by(AssetDatasource.created_at.desc()))

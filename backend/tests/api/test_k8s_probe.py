@@ -240,6 +240,38 @@ async def test_update_token_checks_every_namespace_and_keeps_executor_and_bindin
     assert {r[1] for r in peer.requests} == {'Bearer fresh-demo'}
 
 
+async def test_update_executor_token_verifies_write_rbac_and_keeps_diagnostic_separate(console, peer, db_session):
+    from uuid import UUID
+    from app.integrations.kubernetes import inline_kubeconfig
+
+    http, app = console
+    probe = await register(http, peer)
+    before, = (await http.get(BASE)).json()
+    assert before['can_update_executor_token'] is True
+    endpoint = probe.removesuffix('probe') + 'executor-token'
+    assert (await http.put(endpoint, json={'token': 'demo-reader'})).status_code == 422
+    peer.statuses['deployments'] = {'allowed': False}
+    assert (await http.put(endpoint, json={'token': 'fresh-exec'})).status_code == 422
+    peer.statuses.pop('deployments', None)
+    peer.statuses['deployments'] = {'allowed': True}
+    peer.statuses['deployments/scale'] = {'allowed': True}
+    peer.statuses['replicasets'] = {'allowed': True}
+    peer.requests.clear()
+    updated = await http.put(endpoint, json={'token': 'fresh-exec'})
+    assert updated.status_code == 200 and updated.headers['cache-control'] == 'no-store'
+    assert 'fresh-exec' not in updated.text and updated.json()['can_update_executor_token'] is True
+    assert len(peer.requests) == 6
+    assert {q['spec']['resourceAttributes']['namespace'] for _, _, q in peer.requests} == {'default', 'orders'}
+    assert all(identity == 'Bearer fresh-exec' for _, identity, _ in peer.requests)
+    assets = app.state.container.asset_service
+    cid = UUID(before['id'])
+    assert await assets.get_decrypted_k8s_kubeconfig(db_session, cid) == peer.config
+    stored_exec = await assets.get_decrypted_k8s_kubeconfig(db_session, cid, for_write=True)
+    assert inline_kubeconfig(stored_exec) == inline_kubeconfig(peer.config.replace('demo-reader', 'fresh-exec'))
+    assert (await http.put(endpoint, json={'token': 'x'}, headers={'Host': 'other.test'})).status_code == 403
+    assert (await http.put(f'{BASE}/{uuid4()}/executor-token', json={'token': 'x'})).status_code == 404
+
+
 async def test_update_token_refuses_extra_fields_alias_cert_and_executor_before_connecting(console, peer, db_session):
     from uuid import UUID
     from app.assets.models import AssetK8sCluster

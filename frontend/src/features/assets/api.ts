@@ -31,6 +31,10 @@ export const assetsApi = {
     request<K8sClusterRead>(`/api/v1/assets/k8s-clusters/${encodeURIComponent(clusterId)}/diagnostic-token`, {
       method: 'PUT', body: JSON.stringify({ token }), signal,
     }),
+  updateExecutorToken: (clusterId: string, token: string, signal: AbortSignal) =>
+    request<K8sClusterRead>(`/api/v1/assets/k8s-clusters/${encodeURIComponent(clusterId)}/executor-token`, {
+      method: 'PUT', body: JSON.stringify({ token }), signal,
+    }),
   probeK8sCluster: (clusterId: string, namespace: string, signal: AbortSignal) =>
     request<ClusterProbeReport>(`/api/v1/assets/k8s-clusters/${encodeURIComponent(clusterId)}/probe`, {
       method: 'POST', body: JSON.stringify({ namespace }), signal,

@@ -92,6 +92,7 @@ class K8sClusterRead(K8sBase):
     id: UUID
     executor_configured: bool
     can_update_token: bool = False
+    can_update_executor_token: bool = False
     secret_masked: Literal['******'] = '******'
 
 
