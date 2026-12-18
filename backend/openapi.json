@@ -1441,6 +1441,165 @@
           }
         }
       }
+    },
+    "/api/v1/copilot/sessions/{session_id}": {
+      "get": {
+        "tags": [
+          "copilot"
+        ],
+        "summary": "Get Copilot Session",
+        "operationId": "get_copilot_session_api_v1_copilot_sessions__session_id__get",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Session Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CopilotSessionDetailRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/copilot/sessions/{session_id}/messages": {
+      "post": {
+        "tags": [
+          "copilot"
+        ],
+        "summary": "Send Copilot Message",
+        "operationId": "send_copilot_message_api_v1_copilot_sessions__session_id__messages_post",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Session Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendCopilotMessageRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CopilotMessageRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/copilot/sessions/{session_id}/tickets/{ticket_id}/approve": {
+      "post": {
+        "tags": [
+          "copilot"
+        ],
+        "summary": "Approve Copilot Ticket",
+        "operationId": "approve_copilot_ticket_api_v1_copilot_sessions__session_id__tickets__ticket_id__approve_post",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "ticket_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Ticket Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InlineTicketDecisionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CopilotMessageRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3468,6 +3627,847 @@
           "items"
         ],
         "title": "ResourceList[PodState]"
+      },
+      "CopilotSessionDetailRead": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "app_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "App Id"
+          },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/CopilotMessageRead"
+            },
+            "type": "array",
+            "title": "Messages"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "host_id",
+          "app_id",
+          "cluster_id",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "CopilotSessionDetailRead"
+      },
+      "CopilotMessageRead": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Session Id"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role"
+          },
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "tool_runs": {
+            "items": {
+              "$ref": "#/components/schemas/ToolRunItem"
+            },
+            "type": "array",
+            "title": "Tool Runs"
+          },
+          "clarification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Clarification"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Task"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "memory_target": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MemoryTarget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "memory_refs": {
+            "items": {
+              "$ref": "#/components/schemas/MemoryRef"
+            },
+            "type": "array",
+            "title": "Memory Refs"
+          },
+          "feedback": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "helpful",
+                  "unhelpful"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feedback"
+          },
+          "can_feedback": {
+            "type": "boolean",
+            "title": "Can Feedback",
+            "default": false
+          },
+          "query_results": {
+            "items": {
+              "$ref": "#/components/schemas/QueryResult"
+            },
+            "type": "array",
+            "title": "Query Results"
+          },
+          "proposed_ticket": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposedTicketRead"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "duration_ms": {
+            "type": "integer",
+            "title": "Duration Ms",
+            "default": 0
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "session_id",
+          "role",
+          "content",
+          "created_at"
+        ],
+        "title": "CopilotMessageRead"
+      },
+      "ToolRunItem": {
+        "properties": {
+          "tool_name": {
+            "type": "string",
+            "title": "Tool Name"
+          },
+          "target_host_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Host Id"
+          },
+          "args": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Args"
+          },
+          "output": {
+            "type": "string",
+            "title": "Output",
+            "default": ""
+          },
+          "duration_ms": {
+            "type": "integer",
+            "title": "Duration Ms",
+            "default": 0
+          },
+          "succeeded": {
+            "type": "boolean",
+            "title": "Succeeded",
+            "default": true
+          },
+          "failure_kind": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "policy_blocked",
+                  "duplicate",
+                  "target_unavailable",
+                  "invalid_arguments",
+                  "authentication",
+                  "host_key",
+                  "connection_lost",
+                  "connect_failed",
+                  "timeout",
+                  "remote_error",
+                  "failed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Kind"
+          },
+          "retried": {
+            "type": "boolean",
+            "title": "Retried",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "tool_name"
+        ],
+        "title": "ToolRunItem"
+      },
+      "Clarification": {
+        "properties": {
+          "question": {
+            "type": "string",
+            "maxLength": 240,
+            "minLength": 2,
+            "title": "Question"
+          },
+          "options": {
+            "items": {
+              "type": "string",
+              "maxLength": 48,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 4,
+            "title": "Options"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "question"
+        ],
+        "title": "Clarification"
+      },
+      "Task": {
+        "properties": {
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Started At"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/Step"
+            },
+            "type": "array",
+            "title": "Steps"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "partial",
+              "completed",
+              "paused",
+              "cancelled"
+            ],
+            "title": "Status",
+            "default": "running"
+          },
+          "observations": {
+            "items": {
+              "$ref": "#/components/schemas/Observation"
+            },
+            "type": "array",
+            "title": "Observations"
+          },
+          "evidence_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Evidence Ids"
+          },
+          "pending": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "host",
+                "docker",
+                "logs",
+                "database",
+                "prometheus",
+                "k8s"
+              ]
+            },
+            "type": "array",
+            "title": "Pending"
+          },
+          "revisions": {
+            "items": {
+              "items": {
+                "type": "string",
+                "enum": [
+                  "host",
+                  "docker",
+                  "logs",
+                  "database",
+                  "prometheus",
+                  "k8s"
+                ]
+              },
+              "type": "array"
+            },
+            "type": "array",
+            "title": "Revisions"
+          },
+          "verified_roles": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "host",
+                "docker",
+                "logs",
+                "database",
+                "prometheus",
+                "k8s"
+              ]
+            },
+            "type": "array",
+            "title": "Verified Roles",
+            "readOnly": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "steps",
+          "verified_roles"
+        ],
+        "title": "Task"
+      },
+      "Step": {
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "host",
+              "docker",
+              "logs",
+              "database",
+              "prometheus",
+              "k8s"
+            ],
+            "title": "Role"
+          },
+          "objective": {
+            "type": "string",
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Objective"
+          },
+          "depends_on": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "host",
+                "docker",
+                "logs",
+                "database",
+                "prometheus",
+                "k8s"
+              ]
+            },
+            "type": "array",
+            "maxItems": 5,
+            "title": "Depends On"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "role",
+          "objective"
+        ],
+        "title": "Step"
+      },
+      "Observation": {
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "host",
+              "docker",
+              "logs",
+              "database",
+              "prometheus",
+              "k8s"
+            ],
+            "title": "Role"
+          },
+          "tool_name": {
+            "type": "string",
+            "title": "Tool Name"
+          },
+          "output": {
+            "type": "string",
+            "title": "Output"
+          },
+          "succeeded": {
+            "type": "boolean",
+            "title": "Succeeded"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "title": "Duration Ms",
+            "default": 0
+          },
+          "attempt": {
+            "type": "integer",
+            "title": "Attempt",
+            "default": 1
+          }
+        },
+        "type": "object",
+        "required": [
+          "role",
+          "tool_name",
+          "output",
+          "succeeded"
+        ],
+        "title": "Observation"
+      },
+      "MemoryTarget": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "database": {
+            "type": "boolean",
+            "title": "Database"
+          },
+          "can_save_case": {
+            "type": "boolean",
+            "title": "Can Save Case"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "database",
+          "can_save_case"
+        ],
+        "title": "MemoryTarget"
+      },
+      "MemoryRef": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "note",
+                  "correction",
+                  "case",
+                  "term"
+                ]
+              },
+              {
+                "type": "string",
+                "const": "review"
+              }
+            ],
+            "title": "Kind"
+          },
+          "topic": {
+            "type": "string",
+            "title": "Topic"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "topic"
+        ],
+        "title": "MemoryRef"
+      },
+      "QueryResult": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "schema_name": {
+            "type": "string",
+            "title": "Schema Name"
+          },
+          "table": {
+            "type": "string",
+            "title": "Table"
+          },
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Columns"
+          },
+          "order": {
+            "type": "string",
+            "title": "Order"
+          },
+          "descending": {
+            "type": "boolean",
+            "title": "Descending"
+          },
+          "rows": {
+            "items": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            "type": "array",
+            "title": "Rows"
+          },
+          "more": {
+            "type": "boolean",
+            "title": "More"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated"
+          },
+          "filter_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filter Label"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source",
+          "schema_name",
+          "table",
+          "columns",
+          "order",
+          "descending",
+          "rows",
+          "more",
+          "truncated"
+        ],
+        "title": "QueryResult"
+      },
+      "ProposedTicketRead": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "action_type": {
+            "type": "string",
+            "title": "Action Type"
+          },
+          "display_command": {
+            "type": "string",
+            "title": "Display Command"
+          },
+          "rollback_hint": {
+            "type": "string",
+            "title": "Rollback Hint"
+          },
+          "env": {
+            "$ref": "#/components/schemas/EnvironmentType"
+          },
+          "status": {
+            "$ref": "#/components/schemas/TicketStatus"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At"
+          },
+          "approver": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approver"
+          },
+          "execution_output": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Output"
+          },
+          "execution_succeeded": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Succeeded"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "action_type",
+          "display_command",
+          "rollback_hint",
+          "env",
+          "status",
+          "expires_at"
+        ],
+        "title": "ProposedTicketRead"
+      },
+      "SendCopilotMessageRequest": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "app_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "App Id"
+          },
+          "database_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Database Id"
+          },
+          "database_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Database Name"
+          },
+          "clarification_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clarification Id"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "chat",
+              "investigate",
+              "project"
+            ],
+            "title": "Mode",
+            "default": "chat"
+          },
+          "resume_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resume Id"
+          },
+          "style": {
+            "type": "string",
+            "enum": [
+              "default",
+              "brief",
+              "detailed"
+            ],
+            "title": "Style",
+            "default": "default"
+          },
+          "remember": {
+            "type": "boolean",
+            "title": "Remember",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "title": "SendCopilotMessageRequest"
+      },
+      "InlineTicketDecisionRequest": {
+        "properties": {
+          "approver": {
+            "type": "string",
+            "title": "Approver",
+            "default": "operator"
+          },
+          "guidance": {
+            "type": "string",
+            "title": "Guidance",
+            "default": "操作员已取消该操作"
+          }
+        },
+        "type": "object",
+        "title": "InlineTicketDecisionRequest"
       }
     }
   }

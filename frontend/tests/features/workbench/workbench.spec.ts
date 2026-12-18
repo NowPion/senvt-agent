@@ -106,13 +106,16 @@ describe('copilot read-only database scope', () => {
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue({ ...session, messages: [
       { ...reply('q'), clarification: { question: '请确认目标', options: [] } },
       { ...reply('t'), task: { status: 'partial', steps: [], observations: [], evidence_ids: [] }, tool_runs: [failed] },
-      { ...reply('ok'), tool_runs: [{ ...failed, succeeded: true }] },
+      { ...reply('ok'), tool_runs: [{ ...failed, succeeded: true },
+        { ...failed, failure_kind: 'policy_blocked' }, { ...failed, failure_kind: 'duplicate' }] },
     ] });
     const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
     try {
       const panel = wrapper.get('[aria-label="会话评估"]');
       expect(panel.text()).toContain('追问 1 次');
       expect(panel.text()).toContain('工具失败 1 / 2');
+      expect(panel.text()).toContain('拦截 1 次');
+      expect(panel.text()).toContain('跳过 1 次');
       expect(panel.text()).toContain('排查完成 0 / 1');
       expect(panel.text()).toContain('平均用时 10 ms');
     } finally { wrapper.unmount(); }

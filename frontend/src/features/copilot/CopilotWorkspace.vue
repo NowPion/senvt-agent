@@ -4,6 +4,7 @@ import { connectionLabel, engines } from '../databases/api';
 import { localTime } from '../incidents/labels';
 import { useTargets } from '../incidents/useTargets';
 import { useConversation, type ChatLink } from './useConversation';
+import { toolCounts } from './toolRuns';
 import type { MemorySource } from './types';
 import CopilotMessage from './CopilotMessage.vue';
 import MemoryDialog from './MemoryDialog.vue';
@@ -118,7 +119,7 @@ const quality = computed(() => {
   const tasks = replies.filter(m => m.task);
   return {
     replies: replies.length, questions: replies.filter(m => m.clarification).length,
-    failures: runs.filter(run => !run.succeeded).length, calls: runs.length,
+    ...toolCounts(runs),
     completed: tasks.filter(m => m.task?.status === 'completed').length, tasks: tasks.length,
     average: Math.round(replies.reduce((sum, m) => sum + m.duration_ms, 0) / Math.max(1, replies.length)),
   };
@@ -193,6 +194,8 @@ function submit(event?: KeyboardEvent) {
           <div class="mt-2 grid gap-1" aria-live="polite">
             <span>追问 {{ quality.questions }} 次</span>
             <span>工具失败 {{ quality.failures }} / {{ quality.calls }}</span>
+            <span v-if="quality.blocked">拦截 {{ quality.blocked }} 次</span>
+            <span v-if="quality.skipped">跳过 {{ quality.skipped }} 次</span>
             <span>排查完成 {{ quality.completed }} / {{ quality.tasks }}</span>
             <span>平均用时 {{ quality.average }} ms</span>
             <span>当前对话的执行统计，不能推断回答准确率。</span>

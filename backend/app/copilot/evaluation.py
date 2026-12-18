@@ -16,6 +16,7 @@ from app.copilot.knowledge_input import clean
 from app.copilot.models import CopilotEvaluation, CopilotMessage
 from app.copilot.supervisor import Task
 from app.db import utcnow
+from app.gateway.host_turn import NOT_EXECUTED
 
 
 FeedbackValue = Literal['helpful', 'unhelpful']
@@ -101,6 +102,8 @@ class TurnMeter:
             complete = task.status == 'completed' and task.covers_plan(set(task.evidence_ids))
             # Zero-duration specialist entries describe unexecuted steps, e.g. unavailable tools.
             runs = [o for o in task.observations[self.observations:] if o.duration_ms > 0]
+        else:
+            runs = [run for run in runs if run.failure_kind not in NOT_EXECUTED]
         tokens = [usage.get('total_tokens') for usage in self.usage.usage_metadata.values()]
         reported = sum(tokens) if tokens and all(type(n) is int and n >= 0 for n in tokens) else None
         return CopilotEvaluation(

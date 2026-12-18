@@ -38,6 +38,7 @@ from app.deployments.models import Application
 from app.deployments.service import DeploymentService
 from app.gateway.executor import ControlledExecutor
 from app.gateway.host_tools import HostReadonlyToolset
+from app.gateway.host_turn import FailureKind, HostReadTurn, NOT_EXECUTED
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
 from app.gateway.policy import RemediationActionType, sanitize_and_wrap_tool_output
 from app.security.vault import scrub_sensitive_text
@@ -81,6 +82,21 @@ class ToolRunItem(BaseModel):
     output: str = ''
     duration_ms: int = 0
     succeeded: bool = True
+    failure_kind: FailureKind | None = None
+    retried: bool = False
+
+
+def _host_target(name: str, args: dict) -> dict:
+    """Only replay and attribute measurements to validated, non-sensitive target fields."""
+    if name == 'host_http_probe':
+        port = args.get('port', 80)
+        if re.fullmatch(r'[0-9]{1,5}', str(port)) and 1 <= int(port) <= 65535:
+            return {'port': int(port)}
+    if name in {'docker_inspect_container', 'docker_logs_stats'}:
+        container = args.get('container_name')
+        if isinstance(container, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', container):
+            return {'container_name': container}
+    return {}
 
 
 def _observed_values(goal: str, runs: list[ToolRunItem]) -> str:
@@ -89,7 +105,7 @@ def _observed_values(goal: str, runs: list[ToolRunItem]) -> str:
     for run in runs:
         if run.tool_name == 'host_http_probe' and '状态码' in goal:
             match = re.match(r'^HTTP/\d(?:\.\d)?\s+([1-5]\d\d)\b', run.output) if run.succeeded else None
-            port = run.args.get('port', 80)
+            port = run.args.get('port', 80 if run.succeeded else None)
             if str(port).isdigit():
                 lines.append(f'- 端口 {port} · HTTP 状态码 ' + (match[1] if match else '未核实'))
         elif run.tool_name == 'docker_inspect_container' and re.search(r'重启次数|RestartCount', goal, re.I):
@@ -501,8 +517,9 @@ class CopilotService:
                 reply_text = ('排查已暂停，已保存进度。' if task.status == 'paused' else '排查已取消，不再派发新步骤。')
             user_msg.tool_runs = context
         else:
-            reply_text, question, tool_runs, recalled = await self._chat(
-                session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter)
+            async with HostReadTurn(chat_session.host_id) as turn:
+                reply_text, question, tool_runs, recalled = await self._chat(
+                    session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter, turn)
 
         if recalled:
             user_msg.tool_runs = [{**context[0], 'memory_versions': knowledge.versions(recalled)}]
@@ -540,7 +557,8 @@ class CopilotService:
             reply.query_results = database.results
         return reply
 
-    async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter):
+    async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter,
+                    turn: HostReadTurn):
         recalled = []
         host_env = EnvironmentType.DEV
         host_context_desc = '当前会话未绑定主机。'
@@ -561,8 +579,11 @@ class CopilotService:
             if host_obj is not None:
                 host_env = host_obj.env
                 host_context_desc = f'目标主机：{host_obj.name} ({host_obj.ip}:{host_obj.port}, 环境={host_obj.env.value}, 用户={host_obj.username})'
-                tools, container_tools = host_catalog(self.host_toolset, session, host_obj)
+                tools, container_tools = host_catalog(self.host_toolset, session, host_obj, turn)
                 host_tools = {tool.name for tool in tools}
+                host_context_desc += ('\n容器异常先查状态、退出码、OOM 标志及专用日志工具。SSH 断连由系统控制重试，'
+                                      '不要改行数重复取证，禁止用通用命令替代被拒绝的检查。仅按工具说明读取配置，'
+                                      '不读取 /root。日志缺失时区分观察与推测，不把断连当成容器失败原因。')
                 if container_tools:
                     host_context_desc += ('\n容器诊断可查看进程、应用目录、非敏感配置、应用日志和文件系统用量。'
                                           '文件相关工具需要容器内的 Python 3，失败时说明限制，不要尝试任意命令。')
@@ -638,7 +659,14 @@ class CopilotService:
             def replay(tool, args):
                 if database:
                     return database.audit(tool, args, for_model=True)
-                return args if tool and tool.name not in container_tools else {}
+                if tool and tool.name in host_tools:
+                    return _host_target(tool.name, args)
+                return args if tool else {}
+
+            async def invoke(tool, args):
+                if tool.name in host_tools:
+                    return await turn.invoke(tool, args)
+                return await tool.ainvoke(args)
 
             def error_text(exc):
                 if not database:
@@ -646,13 +674,17 @@ class CopilotService:
                 return exc.detail if isinstance(exc, HTTPException) else '请核对表名、字段、筛选条件或查询范围'
 
             def record(name, tool, args, ok, output, duration):
+                kind = turn.failure_kind if name in host_tools and not ok else None
                 if database:
                     args = database.audit(tool, args)
-                elif not tool or (name in container_tools and not ok):
+                elif not tool or kind in NOT_EXECUTED:
                     args = {}
+                elif name in host_tools and (not ok or name in {'host_http_probe', 'host_read_config_file', 'ssh_readonly_exec'}):
+                    args = _host_target(name, args)
+                retried = turn.retried if name in host_tools else False
                 tool_runs.append(ToolRunItem(tool_name=name, args=args, succeeded=ok, duration_ms=duration,
                     target_host_id=chat_session.host_id if name in host_tools else None,
-                    output=scrub_sensitive_text(output)[:4000]))
+                    output=scrub_sensitive_text(output)[:4000], failure_kind=kind, retried=retried))
 
             def finished():
                 if database and database.answer and all(run.succeeded for run in tool_runs):
@@ -666,7 +698,7 @@ class CopilotService:
                 try:
                     last_text = await run_tools(llm=llm, tools=tools, messages=messages, budget=self.max_tool_calls,
                         interrupt=interrupt, blocked=blocked, record=record, replay_args=replay,
-                        error_text=error_text, finished=finished)
+                        error_text=error_text, finished=finished, invoke=invoke)
                 except (OpenAIError, TimeoutError):
                     if created_ticket_ids:
                         last_text = '已生成审批工单，等待确认，尚未执行变更。'
@@ -696,8 +728,12 @@ class CopilotService:
             elif created_ticket_ids:
                 reply_text = '已生成审批工单，等待确认，尚未执行变更。'
             elif tool_runs:
-                succeeded = sum(run.succeeded for run in tool_runs)
-                reply_text = f'本轮工具调用成功 {succeeded}/{len(tool_runs)} 次，未能生成结论。请展开工具输出查看结果。'
+                attempted = [run for run in tool_runs if run.failure_kind not in NOT_EXECUTED]
+                if attempted:
+                    succeeded = sum(run.succeeded for run in attempted)
+                    reply_text = f'本轮工具调用成功 {succeeded}/{len(attempted)} 次，未能生成结论。请展开工具输出查看结果。'
+                else:
+                    reply_text = '本轮检查均被拦截或跳过，未能取得证据。请展开查看原因。'
             else:
                 reply_text = '本轮未能生成答复，也没有执行工具。'
         else:
@@ -707,14 +743,14 @@ class CopilotService:
                 for tname in ('docker_ps_inspect', 'host_overview_stats'):
                     t_start = time.perf_counter()
                     try:
-                        out = str(await tool_map[tname].ainvoke({}))
+                        out = str(await turn.invoke(tool_map[tname], {}))
                         ok = True
                     except Exception as exc:
                         out = str(exc)
                         ok = False
                     tool_runs.append(
                         ToolRunItem(
-                            tool_name=tname,
+                            tool_name=tname, failure_kind=turn.failure_kind, retried=turn.retried,
                             target_host_id=chat_session.host_id if tname in host_tools else None,
                             args={},
                             output=scrub_sensitive_text(_unwrap_tool_output(out))[:2000],

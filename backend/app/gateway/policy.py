@@ -10,6 +10,10 @@ from app.assets.models import EnvironmentType
 from app.security.vault import scrub_sensitive_text
 
 
+class LocalPolicyDenied(PermissionError):
+    """Rejected locally, before a host command was dispatched."""
+
+
 class RiskLevel(StrEnum):
     L0_READONLY = 'L0'
     L1_LOW_RISK = 'L1'

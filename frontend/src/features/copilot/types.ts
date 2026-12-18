@@ -1,12 +1,17 @@
 import type { TicketStatus } from '../approvals/types';
 import type { EnvironmentType } from '../../shared/types';
 
+export type ToolFailureKind = 'policy_blocked' | 'duplicate' | 'target_unavailable' | 'invalid_arguments' | 'authentication' | 'host_key' |
+  'connection_lost' | 'connect_failed' | 'timeout' | 'remote_error' | 'failed';
+
 export interface ToolRunItem {
   tool_name: string;
   args: Record<string, unknown>;
   output: string;
   duration_ms: number;
   succeeded: boolean;
+  failure_kind?: ToolFailureKind | null;
+  retried?: boolean;
 }
 
 export interface ProposedTicketRead {

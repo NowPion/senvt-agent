@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents.state import SpecialistEvidence
 from app.assets.models import AssetDatasource
 from app.deployments.models import Application
+from app.gateway.host_turn import TurnRejected
 from app.gateway.policy import sanitize_and_wrap_tool_output
 
 ROLE_LABELS = {
@@ -101,7 +102,7 @@ def _error(call_id, reason):
 
 
 async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blocked=None, finished=None,
-                    replay_args=None, error_text=str, rejected=None, reuse_reads=False) -> str:
+                    replay_args=None, error_text=str, rejected=None, reuse_reads=False, invoke=None) -> str:
     """One protocol for chat and specialists. Policies own the scope, audit and stop conditions."""
     registry = {t.name: t for t in tools}
     bound = llm.bind_tools(list(registry.values())) if registry else llm
@@ -153,10 +154,13 @@ async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blo
                 result = _error(cid, f'未知工具：{name}')
             else:
                 try:
-                    output = _ensure_wrapped_tool_output(str(await tool.ainvoke(args)))
+                    raw = await invoke(tool, args) if invoke else await tool.ainvoke(args)
+                    output = _ensure_wrapped_tool_output(str(raw))
                     result = ToolMessage(tool_call_id=cid, content=output)
                     if reuse_reads and _unwrap_tool_output(output):
                         cached[key] = output
+                except TurnRejected as exc:
+                    result = _error(cid, str(exc))
                 except Exception as exc:
                     result = _error(cid, f'工具执行失败：{error_text(exc)}')
             duration = max(1, int((time.perf_counter() - before) * 1000))

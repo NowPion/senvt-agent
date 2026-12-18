@@ -130,6 +130,24 @@ describe('工作台对话正文', () => {
     expect(renderMessage('失败', { tool_runs: [{ ...run, succeeded: false }] }).text()).not.toContain('重新查询');
   });
 
+  it('区分执行失败、策略拦截、重复跳过和重连，旧记录仍按原状态展示', async () => {
+    const run = { tool_name: 'docker_logs_stats', output: '未取得日志', args: {}, succeeded: false, duration_ms: 10 };
+    const view = renderMessage('未能确认', { tool_runs: [run,
+      { ...run, failure_kind: 'connection_lost', retried: true },
+      { ...run, failure_kind: 'policy_blocked' }, { ...run, failure_kind: 'duplicate' },
+      { ...run, succeeded: true, retried: true, output: 'ok' },
+    ] });
+    const toggle = view.get('[data-testid="btn-toggle-tool-runs"]');
+    expect(toggle.text()).toContain('3 项工具调用');
+    expect(toggle.text()).toContain('2 项失败');
+    expect(toggle.text()).toContain('1 项拦截');
+    expect(toggle.text()).toContain('1 项跳过');
+    await toggle.trigger('click');
+    for (const label of ['连接断开', '策略拦截', '重复跳过', '重连后成功', '重试后失败']) {
+      expect(view.text()).toContain(label);
+    }
+  });
+
   it('distinguishes assistant prose from user input and raw tool output', async () => {
     const literal = '## 原文 **保留** <code>log</code>';
     const user = renderMessage(literal, { role: 'user' });

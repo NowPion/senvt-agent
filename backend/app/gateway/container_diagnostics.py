@@ -9,7 +9,8 @@ import shlex
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.gateway.policy import sanitize_and_wrap_tool_output
+from app.gateway.host_turn import HostTransportError
+from app.gateway.policy import LocalPolicyDenied, sanitize_and_wrap_tool_output
 
 
 MAX_WIRE_BYTES = 64 * 1024
@@ -60,7 +61,7 @@ def _check_path(path: str, operation: str) -> None:
     if (not any(path == root or path.startswith(root + '/') for root in _ROOTS)
             or any(not _NAME.fullmatch(part) or '..' in part or _PRIVATE.search(part) for part in parts)
             or (suffixes and not path.lower().endswith(suffixes))):
-        raise PermissionError('Only permitted application directories and file types are allowed')
+        raise LocalPolicyDenied('Only permitted application directories and file types are allowed')
 
 
 # Only compile-time constants are embedded. All validated inputs travel as argv.
@@ -204,7 +205,7 @@ def _text(text: str, operation: str, limit: int) -> str:
 
 
 def _invalid_arguments(error: ValidationError) -> str:
-    raise PermissionError('Invalid container diagnostic arguments') from None
+    raise LocalPolicyDenied('Invalid container diagnostic arguments') from None
 
 
 def build_container_diagnostics(run: Callable[[str], Awaitable[str]]) -> list[BaseTool]:
@@ -237,6 +238,8 @@ def build_container_diagnostics(run: Callable[[str], Awaitable[str]]) -> list[Ba
                     else:
                         output = _text(result, operation, limit)
                 return sanitize_and_wrap_tool_output(output, max_bytes=_MAX_TEXT)
+            except HostTransportError:
+                raise
             except TimeoutError:
                 raise TimeoutError('Container diagnostic timed out') from None
             except Exception:

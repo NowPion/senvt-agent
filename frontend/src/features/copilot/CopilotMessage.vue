@@ -4,6 +4,7 @@ import { RouterLink } from 'vue-router';
 import { api } from '../../app/api';
 import { formatDuration, localTime, ticketNames, toolLabel } from '../incidents/labels';
 import { memoryLabels, type CopilotMessageRead, type FeedbackValue, type MemorySource, type ProposedTicketRead } from './types';
+import { outcome, runState, toolCounts } from './toolRuns';
 import AssistantReply from './AssistantReply.vue';
 
 const props = defineProps<{ message: CopilotMessageRead; busy: boolean; deciding: string; now: number; current?: boolean }>();
@@ -17,7 +18,7 @@ const emit = defineEmits<{
 const expanded = ref(false);
 const ticket = computed(() => props.message.proposed_ticket);
 const expired = computed(() => ticket.value && Date.parse(ticket.value.expires_at) <= props.now);
-const failed = computed(() => props.message.tool_runs.filter((run) => !run.succeeded).length);
+const counts = computed(() => toolCounts(props.message.tool_runs));
 
 const feedbackEligible = computed(() => {
   const { role, can_feedback, task, clarification, proposed_ticket } = props.message;
@@ -122,13 +123,17 @@ function stepStatus(role: string) {
       </section>
       <div v-if="message.tool_runs.length" class="space-y-2">
         <button data-testid="btn-toggle-tool-runs" class="py-1 text-left text-sm text-[var(--accent)]" :aria-expanded="expanded" @click="expanded = !expanded">
-          {{ expanded ? '收起原文' : '查看原始输出' }} · {{ message.tool_runs.length }} 项工具调用
-          <strong v-if="failed" class="text-[var(--danger)]">（{{ failed }} 项失败）</strong>
+          {{ expanded ? '收起原文' : '查看原始输出' }} · {{ counts.calls }} 项工具调用
+          <strong v-if="counts.failures" class="text-[var(--danger)]">（{{ counts.failures }} 项失败）</strong>
+          <strong v-if="counts.blocked" class="text-[var(--warning)]">（{{ counts.blocked }} 项拦截）</strong>
+          <strong v-if="counts.skipped" class="muted">（{{ counts.skipped }} 项跳过）</strong>
         </button>
         <template v-if="expanded">
           <div v-for="(run, index) in message.tool_runs" :key="index" class="space-y-1 text-sm">
             <p>{{ toolLabel(run.tool_name) }} <span class="muted">{{ run.tool_name }} · {{ formatDuration(run.duration_ms) }}</span>
-              <strong :class="{ 'text-[var(--danger)]': !run.succeeded }"> {{ run.succeeded ? '成功' : '失败' }}</strong>
+              <strong :class="{ 'text-[var(--danger)]': outcome(run) === 'failed', 'text-[var(--warning)]': outcome(run) === 'blocked' }">
+                {{ runState(run) }}
+              </strong>
             </p>
             <pre class="code-panel">{{ run.output || '无输出' }}</pre>
           </div>

@@ -19,9 +19,10 @@ _GROUPS = {
 }
 
 
-def host_catalog(toolset, session, host: AssetHost):
-    common = toolset.build_tools(session, host.id)
-    diagnostics = toolset.build_container_tools(session, host.id) if host.host_key_fingerprint else []
+def host_catalog(toolset, session, host: AssetHost, turn=None):
+    args = (session, host.id) if turn is None else (session, host.id, turn)
+    common = toolset.build_tools(*args)
+    diagnostics = toolset.build_container_tools(*args) if host.host_key_fingerprint else []
     return [*common, *diagnostics], {tool.name for tool in diagnostics}
 
 
