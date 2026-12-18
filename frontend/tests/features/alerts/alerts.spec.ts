@@ -39,6 +39,22 @@ it('keeps the active incident visible when a silence is rejected after an extern
   } finally { view.unmount(); }
 });
 
+it('opens the monitored cluster and namespace without losing the incident link, and respects a paused target', async () => {
+  const cluster_id = 'c0d82e68-ba5b-4bf1-9ae8-3f6517363344';
+  const alert = { ...page.active[0], id: 'case2', source: 'k8s_monitor', title: 'API 资源异常', cluster_id, namespace: 'orders' };
+  vi.spyOn(api, 'alertCenter').mockResolvedValue({ ...page, active: [...page.active, alert] });
+  const view = await open('/alerts');
+  try {
+    await view.get('select[aria-label="筛选告警来源"]').setValue('k8s_monitor');
+    expect(view.findAll('article')).toHaveLength(1);
+    expect(view.get('article').text()).toContain('集群巡检');
+    expect(view.get('article').text()).toContain('提醒已停止');
+    expect(view.find('select[aria-label*="静默"]').exists()).toBe(false);
+    expect(view.get('a[href*="incidentId="]').attributes('href')).toContain('incidentId=case2');
+    expect(view.get('a[href^="/k8s"]').attributes('href')).toBe(`/k8s?clusterId=${cluster_id}&namespace=orders&panel=monitor`);
+  } finally { view.unmount(); }
+});
+
 it('distinguishes requeue from successful delivery and does not offer a duplicate retry', async () => {
   vi.spyOn(api, 'alertCenter').mockResolvedValueOnce(page).mockResolvedValue({ ...page, failed: 0,
     deliveries: [{ ...page.deliveries[0], status: 'pending', note: '已安排重新发送' }] });

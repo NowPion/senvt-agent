@@ -7,6 +7,7 @@ from fastapi.routing import APIRoute
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_container, get_session
+from app.api.k8s_monitor import router as k8s_router
 from app.operations.monitor import service
 from app.operations.monitor.schemas import MonitorHistory, MonitorOverview, MonitorSettingsRead, MonitorSettingsWrite, MonitorSwitch, PointRead
 from app.runtime.container import AppContainer
@@ -30,6 +31,7 @@ class MonitorRoute(APIRoute):
 
 
 router = APIRouter(prefix='/api/v1/monitor', tags=['monitor'], route_class=MonitorRoute)
+router.include_router(k8s_router)
 
 
 @router.get('/overview')

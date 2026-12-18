@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_session
+from app.assets.models import AssetK8sCluster
 from app.db import utcnow
 from app.incidents.delivery import AlertActivity, Delivery, cancel_pending, enqueue, REMINDER_INTERVAL
 from app.incidents.models import Incident, IncidentState
@@ -32,6 +33,8 @@ class AlertRead(BaseModel):
     muted_until: datetime | None
     remind_at: datetime | None
     recovering_since: datetime | None
+    cluster_id: UUID | None = None
+    namespace: str | None = None
 
 
 class DeliveryRead(BaseModel):
@@ -68,9 +71,12 @@ async def center(response: Response, session: AsyncSession = Depends(get_session
     ).order_by(Incident.resolved_at.desc()).limit(50)
     alerts = await session.execute(select(
         Incident.id, Incident.source, Incident.title, Incident.state, Incident.env, Incident.created_at,
+        Incident.cluster_id, Incident.dedup_key, AssetK8sCluster.allowed_namespaces,
         Incident.resolved_at, Incident.alert_count, AlertActivity.severity, AlertActivity.detail,
         AlertActivity.last_seen_at, AlertActivity.muted_until, AlertActivity.remind_at, AlertActivity.recovering_since,
-    ).outerjoin(AlertActivity).where(Incident.dedup_key.is_not(None),
+    ).outerjoin(AlertActivity, AlertActivity.incident_id == Incident.id).outerjoin(
+        AssetK8sCluster, AssetK8sCluster.id == Incident.cluster_id,
+    ).where(Incident.dedup_key.is_not(None),
         (Incident.state != IncidentState.RESOLVED) | Incident.id.in_(recent),
     ).order_by(func.coalesce(Incident.resolved_at, AlertActivity.last_seen_at, Incident.created_at).desc()))
     active, resolved = [], []
@@ -82,6 +88,10 @@ async def center(response: Response, session: AsyncSession = Depends(get_session
             muted_until=row.muted_until if row.muted_until and row.muted_until > now else None,
             remind_at=row.remind_at, recovering_since=row.recovering_since,
         )
+        if row.source == 'k8s_monitor' and row.cluster_id:
+            parts = row.dedup_key.split(':')
+            if len(parts) == 3 and parts[0] == str(row.cluster_id) and parts[1] in (row.allowed_namespaces or []):
+                item.cluster_id, item.namespace = row.cluster_id, parts[1]
         (resolved if item.state == IncidentState.RESOLVED else active).append(item)
     channels, failed = (await session.execute(select(
         select(func.count()).select_from(AlertWebhook).where(AlertWebhook.enabled.is_(True)).scalar_subquery(),
@@ -110,6 +120,8 @@ async def silence(incident_id: UUID, body: Silence, session: AsyncSession = Depe
         raise HTTPException(409, '探针已更换或停用，原告警不再提醒')
     now = utcnow()
     activity = await session.get(AlertActivity, incident_id, with_for_update=True)
+    if incident.source == 'k8s_monitor' and (not activity or not activity.remind_at):
+        raise HTTPException(409, '集群巡检提醒已停止，请先核对巡检目标')
     if activity is None:
         activity = AlertActivity(incident_id=incident.id, severity='warning', detail='', last_seen_at=incident.created_at)
         session.add(activity)

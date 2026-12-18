@@ -99,7 +99,8 @@ async def resolve_signal(session: AsyncSession, incident: Incident, detail: str)
 
 async def record_signal(session: AsyncSession, *, source: str, key: str, title: str, firing: bool,
                         detail: str, severity: str = 'warning', host_id: UUID | None = None,
-                        app_id: UUID | None = None, env: EnvironmentType | None = None) -> None:
+                        app_id: UUID | None = None, cluster_id: UUID | None = None,
+                        env: EnvironmentType | None = None) -> None:
     """Persist monitor/schedule findings without launching an unrelated application repair."""
     await lock_signal(session, source, key)
     incident = await session.scalar(select(Incident).where(
@@ -113,14 +114,19 @@ async def record_signal(session: AsyncSession, *, source: str, key: str, title: 
     if incident is None:
         incident = Incident(title=clean_message(title), source=source, dedup_key=key,
                             env=env or EnvironmentType.PROD, state=IncidentState.ESCALATED,
-                            host_id=host_id, app_id=app_id, alert_count=1, raw_alerts=[])
+                            host_id=host_id, app_id=app_id, cluster_id=cluster_id,
+                            alert_count=1, raw_alerts=[])
         session.add(incident)
         await session.flush()
         session.add(AgentRunTrace(incident_id=incident.id, agent_role='告警中心', tool_name='signal_detected',
                                   summary=clean_message(detail)))
     else:
         incident.alert_count += 1
-    await observed(session, incident, severity, detail, new=new)
+    activity = await observed(session, incident, severity, detail, new=new)
+    if source == 'k8s_monitor' and activity.remind_at is None:
+        # A paused incident is still open. Resume only on fresh confirmed evidence.
+        activity.remind_at = utcnow() + REMINDER_INTERVAL
+        await enqueue(session, incident, 'reminder', activity.detail, activity.severity)
 
 
 async def probe_recovered(session: AsyncSession, app_id: UUID, checked_at: datetime,

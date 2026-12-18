@@ -4,6 +4,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from app.assets.k8s_overview import Status
+from app.assets.schemas import Namespace
+
 
 class MonitorSwitch(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -71,3 +74,38 @@ class MonitorHostSummary(BaseModel):
 
 class MonitorOverview(BaseModel):
     hosts: list[MonitorHostSummary]
+
+
+class K8sMonitorTargetRead(BaseModel):
+    cluster_id: UUID
+    namespace: Namespace
+    enabled: bool
+    interval_seconds: int
+    running: bool
+    next_due: datetime | None
+
+
+class K8sMonitorSnapshot(BaseModel):
+    pod_anomaly: int | None
+    pod_restart_growth: int | None
+    deployment_replicas: int | None
+    node_not_ready: int | None
+
+
+class K8sMonitorSampleRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    cluster_id: UUID
+    namespace: Namespace
+    sampled_at: datetime
+    manual: bool
+    status: Literal['ok', 'partial', 'failed', 'forbidden', 'unauthenticated', 'timeout', 'tls_failed']
+    pods_status: Status
+    deployments_status: Status
+    nodes_status: Status
+    events_status: Status
+    snapshot: K8sMonitorSnapshot
+    error: str | None
+
+
+class K8sMonitorHistory(K8sMonitorTargetRead):
+    samples: list[K8sMonitorSampleRead]

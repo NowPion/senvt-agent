@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assets.models import AssetHost
 from app.db import utcnow
-from app.operations.monitor import collector
+from app.operations.monitor import collector, k8s_service
 from app.operations.monitor.models import MonitorAlertState, MonitorPoint, MonitorSettings, MonitorTarget
 from app.operations.monitor.schemas import MonitorHistory, MonitorHostSummary, MonitorOverview, MonitorSettingsRead, MonitorSettingsWrite, PointRead
 from app.runtime.container import AppContainer
@@ -346,17 +346,20 @@ async def expire_points(services: AppContainer) -> None:
         await session.execute(delete(MonitorPoint).where(MonitorPoint.sampled_at <= utcnow() - RETENTION))
 
 
-async def _worker(services: AppContainer) -> None:
+async def _worker(services: AppContainer, *, kubernetes: bool = False) -> None:
     from app.runtime.health import beat
 
     while True:
         try:
-            sampled = await collect_due(services)
-            beat('monitor')
+            if kubernetes:
+                sampled = await k8s_service.collect_due(services)
+            else:
+                sampled = await collect_due(services)
+                beat('monitor')
             if sampled:
                 continue
         except (SQLAlchemyError, OSError, LookupError):
-            logger.warning('监控采集暂时不可用，请检查主机资产和控制台数据库')
+            logger.warning('%s采集暂时不可用，请检查资产和控制台数据库', '集群巡检' if kubernetes else '主机监控')
         await asyncio.sleep(3)
 
 
@@ -364,9 +367,12 @@ async def monitor_loop(services: AppContainer) -> None:
     async with asyncio.TaskGroup() as group:
         for _ in range(3):
             group.create_task(_worker(services))
+        # One bounded cluster reader, so slow Kubernetes requests cannot starve the host workers.
+        group.create_task(_worker(services, kubernetes=True))
         while True:
-            try:
-                await expire_points(services)
-            except (SQLAlchemyError, OSError):
-                logger.warning('监控历史清理失败，请检查控制台数据库')
+            for expire in (expire_points, k8s_service.expire_samples):
+                try:
+                    await expire(services)
+                except (SQLAlchemyError, OSError):
+                    logger.warning('监控历史清理失败，请检查控制台数据库')
             await asyncio.sleep(600)

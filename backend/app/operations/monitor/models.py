@@ -44,3 +44,12 @@ class MonitorAlertState(Base):
     active: Mapped[bool] = mapped_column(default=False)
     above_count: Mapped[int] = mapped_column(default=0)
     below_count: Mapped[int] = mapped_column(default=0)
+
+
+# Keep the Kubernetes monitor models discoverable from the existing monitor models
+# module so metadata registration and feature imports remain consistent.
+from app.operations.monitor.k8s_models import (  # noqa: E402,F401
+    K8sMonitorAlertState,
+    K8sMonitorSample,
+    K8sMonitorTarget,
+)

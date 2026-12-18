@@ -132,6 +132,8 @@ function silence(item: AlertItem, event: Event) {
             <RouterLink class="title" :to="incidentLink(item.id)">{{ item.title }}<AppIcon name="right" /></RouterLink>
             <p v-if="item.detail && item.detail !== item.title">{{ item.detail }}</p>
             <div class="meta"><span>{{ sourceNames[item.source] ?? item.source }} · {{ item.env.toUpperCase() }}</span><span>{{ item.alert_count }} 次</span>
+              <RouterLink v-if="item.source === 'k8s_monitor' && item.cluster_id && item.namespace" class="monitor-link"
+                :to="{ path: '/k8s', query: { clusterId: item.cluster_id, namespace: item.namespace, panel: 'monitor' } }">查看 {{ item.namespace }} 巡检记录</RouterLink>
               <time :datetime="item.created_at">开始 {{ localTime(item.created_at) }}</time>
               <time v-if="item.resolved_at" :datetime="item.resolved_at">恢复 {{ localTime(item.resolved_at) }}</time>
               <time v-else-if="item.last_seen_at !== item.created_at" :datetime="item.last_seen_at">最近 {{ localTime(item.last_seen_at) }}</time>
@@ -141,7 +143,7 @@ function silence(item: AlertItem, event: Event) {
           </div>
           <div v-if="!item.resolved_at" class="actions">
             <span>{{ stateNames[item.state] }}</span>
-            <span v-if="!item.remind_at && item.source === 'health_probe'" class="muted">提醒已停止</span>
+            <span v-if="!item.remind_at && (item.source === 'health_probe' || item.source === 'k8s_monitor')" class="muted">提醒已停止</span>
             <select v-else :aria-label="`静默告警 ${item.title}`" :disabled="!!pending || !!error" @change="silence(item, $event)">
               <option value="" disabled selected>{{ pending === item.id ? '保存中' : item.muted_until ? '调整静默' : '静默' }}</option>
               <option v-if="item.muted_until" value="0">解除并提醒</option>
@@ -179,7 +181,7 @@ function silence(item: AlertItem, event: Event) {
 <style scoped>
 .alerts { font-size:.875rem; overflow-wrap:anywhere }
 .controls,.filters,.notice,.meta,.actions,.check,.refresh { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px }
-.controls a,.actions button,.pager button,.notice a,summary { color:var(--accent); font-weight:550 }
+.controls a,.actions button,.pager button,.notice a,.monitor-link,summary { color:var(--accent); font-weight:550 }
 .controls a,.check,.actions button,.pager button { min-height:44px; align-content:center }
 .refresh,select { border-radius:12px; background:var(--surface); min-height:42px; padding:7px 14px; box-shadow:var(--panel-shadow); color:var(--ink); max-width:100% }
 .refresh { gap:7px; color:var(--accent); font-weight:570 }

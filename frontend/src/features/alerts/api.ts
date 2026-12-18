@@ -1,7 +1,7 @@
 import type { IncidentListItem } from '../incidents/types';
 import { request } from '../../shared/api/http';
 
-export const sourceNames: Record<string, string> = { monitor: '主机监控', schedule: '定时任务', health_probe: '应用探针', alertmanager: 'Alertmanager' };
+export const sourceNames: Record<string, string> = { monitor: '主机监控', k8s_monitor: '集群巡检', schedule: '定时任务', health_probe: '应用探针', alertmanager: 'Alertmanager' };
 
 export type AlertItem = Pick<IncidentListItem, 'id' | 'title' | 'source' | 'state' | 'env' | 'created_at' | 'resolved_at' | 'alert_count'> & {
   severity: 'critical' | 'warning' | 'info';
@@ -9,6 +9,8 @@ export type AlertItem = Pick<IncidentListItem, 'id' | 'title' | 'source' | 'stat
   last_seen_at: string;
   muted_until: string | null;
   recovering_since: string | null;
+  cluster_id?: string | null;
+  namespace?: string | null;
   remind_at: string | null;
 };
 export interface Delivery {
