@@ -58,6 +58,53 @@ async def test_asset_onboarding_masks_secrets_and_separates_k8s_read_write_creds
     )
     assert await svc.get_decrypted_k8s_kubeconfig(db_session, cluster.id, for_write=False) == "RO_KUBECONFIG"
     assert await svc.get_decrypted_k8s_kubeconfig(db_session, cluster.id, for_write=True) == "RW_KUBECONFIG"
+    assert cluster.executor_configured is True
+    assert 'RW_KUBECONFIG' not in cluster.model_dump_json()
+
+
+@pytest.mark.parametrize('aliased', [False, True])
+async def test_k8s_write_requires_separate_secret_before_decryption(db_session, asset_service, monkeypatch, aliased):
+    from app.assets.models import AssetK8sCluster
+
+    cluster = await asset_service.create_k8s_cluster(db_session, K8sClusterCreate(
+        name='local', env=EnvironmentType.DEV, diagnostic_kubeconfig='diagnostic-only',
+    ))
+    if aliased:
+        row = await db_session.get(AssetK8sCluster, cluster.id)
+        row.executor_secret_id = row.diagnostic_secret_id
+        await db_session.commit()
+    assert await asset_service.get_decrypted_k8s_kubeconfig(db_session, cluster.id) == 'diagnostic-only'
+    monkeypatch.setattr(asset_service.vault, 'decrypt', lambda blob: pytest.fail('read diagnostic secret for execution'))
+    with pytest.raises(PermissionError, match='执行凭据'):
+        await asset_service.get_decrypted_k8s_kubeconfig(db_session, cluster.id, for_write=True)
+    listed, = await asset_service.list_k8s_clusters(db_session)
+    assert listed.executor_configured is False
+    assert 'secret_id' not in listed.model_dump_json()
+
+
+async def test_readonly_cluster_blocks_deployment_and_remediation_before_connecting(db_session, asset_service, monkeypatch):
+    from types import SimpleNamespace
+    from app.approvals.service import StructuredActionPayload
+    from app.deployments import deployers
+    from app.deployments.schemas import ReleaseCreate
+    from app.gateway import executor
+
+    cluster = await asset_service.create_k8s_cluster(db_session, K8sClusterCreate(
+        name='local', env=EnvironmentType.DEV, diagnostic_kubeconfig='diagnostic-only',
+    ))
+    def unexpected_connection(config):
+        pytest.fail('opened Kubernetes client for a diagnostic-only cluster')
+
+    monkeypatch.setattr(deployers, 'kube_api', unexpected_connection)
+    monkeypatch.setattr(executor, 'kube_api', unexpected_connection)
+    app = SimpleNamespace(cluster_id=cluster.id, namespace='default', slug='demo', registry_id=None)
+    data = ReleaseCreate(artifact_content='apiVersion: v1\nkind: Service\nmetadata: {name: demo}\nspec: {}')
+    with pytest.raises(PermissionError, match='执行凭据'):
+        await deployers.K8sManifestDeployer(asset_service).apply(db_session, app, 1, data)
+    action = StructuredActionPayload(action_type='k8s_rollout_restart', cluster_id=cluster.id,
+                                     params={'deployment_name': 'demo'}, display_command='restart demo')
+    with pytest.raises(PermissionError, match='执行凭据'):
+        await executor.ControlledExecutor(None, None, asset_service)._dispatch_k8s(db_session, action)
 
 
 def test_nonce_is_fresh_and_key_must_be_256_bits(master_key):

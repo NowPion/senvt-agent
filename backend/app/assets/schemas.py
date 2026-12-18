@@ -74,6 +74,7 @@ class K8sClusterCreate(K8sBase):
 
 class K8sClusterRead(K8sBase):
     id: UUID
+    executor_configured: bool
     secret_masked: Literal['******'] = '******'
 
 

@@ -156,7 +156,9 @@ class AssetService:
 
     async def get_decrypted_k8s_kubeconfig(self, session: AsyncSession, cluster_id: UUID, *, for_write: bool = False) -> str:
         cluster = await required(session, AssetK8sCluster, cluster_id)
-        return await self._read(session, (for_write and cluster.executor_secret_id) or cluster.diagnostic_secret_id)
+        if for_write and not cluster.executor_configured:
+            raise PermissionError('该集群仅支持诊断，未配置独立的执行凭据，不能执行变更')
+        return await self._read(session, cluster.executor_secret_id if for_write else cluster.diagnostic_secret_id)
 
     async def get_decrypted_datasource_auth(self, session: AsyncSession, datasource_id: UUID) -> DatasourceConnectionConfig:
         ds = await required(session, AssetDatasource, datasource_id)

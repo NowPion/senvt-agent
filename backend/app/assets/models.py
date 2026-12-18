@@ -48,6 +48,10 @@ class AssetK8sCluster(Record):
     diagnostic_secret_id: Mapped[UUID] = mapped_column(ForeignKey('credential_secrets.id'))
     executor_secret_id: Mapped[UUID | None] = mapped_column(ForeignKey('credential_secrets.id'))
 
+    @property
+    def executor_configured(self) -> bool:
+        return self.executor_secret_id is not None and self.executor_secret_id != self.diagnostic_secret_id
+
 
 class AssetDatasource(Record):
     __tablename__ = 'asset_datasources'
