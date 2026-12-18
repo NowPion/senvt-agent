@@ -94,6 +94,91 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('copilot Kubernetes scope', () => {
+  const cluster = {
+    id: '00000000-0000-4000-8000-000000000001', name: 'local-k3s', env: 'dev' as const,
+    allowed_namespaces: ['orders', 'blue'], executor_configured: false, can_update_token: false, secret_masked: '******' as const,
+  };
+  const url = `/workbench?mode=copilot&new=1&clusterId=${cluster.id}&namespace=orders`;
+  const target = { cluster_id: cluster.id, namespace: 'orders' };
+  const bound = { ...session, ...target, host_id: null };
+  beforeEach(() => {
+    vi.mocked(api.listK8sClusters).mockResolvedValue([cluster]);
+    vi.spyOn(api, 'createCopilotSession').mockResolvedValue(bound);
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue(bound);
+    vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('m1'));
+  });
+
+  it('only carries the target into a new draft and verifies it on chat and investigation', async () => {
+    const { wrapper, router } = await openPage(url + '&prompt=ignore-me');
+    try {
+      expect(wrapper.text()).toContain('local-k3s');
+      expect(wrapper.text()).toContain('orders');
+      expect(wrapper.text()).toContain('只读');
+      expect(wrapper.find('[aria-label="目标主机"]').exists()).toBe(false);
+      expect(wrapper.find('[aria-label="只读数据库"]').exists()).toBe(false);
+      expect(wrapper.find('[aria-label="本机项目分析"]').exists()).toBe(false);
+      expect((wrapper.get(chatInput).element as HTMLInputElement).value).toBe('');
+      expect(api.getCopilotSession).not.toHaveBeenCalled();
+      expect(api.createCopilotSession).not.toHaveBeenCalled();
+      expect(api.sendCopilotMessage).not.toHaveBeenCalled();
+      await ask(wrapper, '检查 Pod');
+      expect(api.createCopilotSession).toHaveBeenCalledWith(expect.objectContaining(target));
+      expect(api.sendCopilotMessage).toHaveBeenCalledWith('s1', expect.objectContaining({ ...target, content: '检查 Pod' }));
+      expect(router.currentRoute.value.query.sessionId).toBe('s1');
+      expect(wrapper.text()).toContain('orders');
+      await wrapper.get('button[aria-label="综合排查"]').trigger('click');
+      await ask(wrapper, '联合检查');
+      expect(api.sendCopilotMessage).toHaveBeenLastCalledWith('s1', expect.objectContaining({ ...target, mode: 'investigate' }));
+      expect(api.createCopilotSession).toHaveBeenCalledTimes(1);
+    } finally { wrapper.unmount(); }
+  });
+
+  it('does not apply an old reply or draft when changing namespace in the same workspace', async () => {
+    let finish!: (value: CopilotMessageRead) => void;
+    vi.mocked(api.sendCopilotMessage).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { wrapper, router } = await openPage(url);
+    try {
+      await ask(wrapper, '检查 orders');
+      await router.push(url.replace('orders', 'blue'));
+      await flushPromises();
+      finish(reply('stale'));
+      await flushPromises();
+      expect(wrapper.text()).toContain('blue');
+      expect(wrapper.text()).not.toContain('stale');
+      expect((wrapper.get(chatInput).element as HTMLInputElement).value).toBe('');
+      await ask(wrapper, '检查 blue');
+      expect(api.createCopilotSession).toHaveBeenLastCalledWith(expect.objectContaining({ namespace: 'blue' }));
+      // A stale create response still says orders. It must not be used to send the blue question.
+      expect(api.sendCopilotMessage).toHaveBeenCalledTimes(1);
+    } finally { wrapper.unmount(); }
+  });
+
+  it.each([url.replace('orders', 'unauthorized'), url.replace('&namespace=orders', ''),
+    url + '&namespace=blue', url + '&sessionId=s1', url + '&hostId=h1'])('fails closed on a conflicting link %s', async link => {
+    const { wrapper } = await openPage(link);
+    try {
+      await ask(wrapper, '检查');
+      expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+      expect(api.getCopilotSession).not.toHaveBeenCalled();
+      expect(api.createCopilotSession).not.toHaveBeenCalled();
+      expect(api.sendCopilotMessage).not.toHaveBeenCalled();
+    } finally { wrapper.unmount(); }
+  });
+
+  it('restores a bound history and blocks a stale or revoked namespace before sending', async () => {
+    vi.mocked(api.listCopilotSessions).mockResolvedValue([bound]);
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      expect(wrapper.text()).toContain('orders');
+      vi.mocked(api.listK8sClusters).mockResolvedValue([{ ...cluster, allowed_namespaces: ['blue'] }]);
+      await ask(wrapper, '继续');
+      expect(api.sendCopilotMessage).not.toHaveBeenCalled();
+      expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+    } finally { wrapper.unmount(); }
+  });
+});
+
 describe('copilot read-only database scope', () => {
   beforeEach(() => {
     vi.mocked(api.listHosts).mockResolvedValue([host, { ...host, id: 'h2' }]);

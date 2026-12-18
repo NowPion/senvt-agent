@@ -2,13 +2,14 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.copilot_memory import PrivateCopilotRoute, router as memory_router
 from app.api.deps import get_container, get_session
 from app.runtime.container import AppContainer
 from app.approvals.service import DriftDetectedError, TicketConflictError
+from app.assets.schemas import Namespace
 from app.copilot import evaluation
 from app.copilot.control import Control, Progress, progress, request_stop
 from app.copilot.service import (
@@ -18,19 +19,29 @@ from app.copilot.service import (
     ProposedTicketRead,
 )
 
-router = APIRouter(prefix='/api/v1/copilot', tags=['copilot'])
+
+class SessionRoute(PrivateCopilotRoute):
+    validation_error = '请核对会话目标、命名空间和消息参数'
+
+
+router = APIRouter(prefix='/api/v1/copilot', tags=['copilot'], route_class=SessionRoute)
 router.include_router(memory_router)
 
 
 class CreateCopilotSessionRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
     title: str = '新运维对话'
     host_id: UUID | None = None
     app_id: UUID | None = None
     cluster_id: UUID | None = None
+    namespace: Namespace | None = None
 
 
 class SendCopilotMessageRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
     content: str
+    cluster_id: UUID | None = None
+    namespace: Namespace | None = None
     host_id: UUID | None = None
     app_id: UUID | None = None
     database_id: UUID | None = None
@@ -90,6 +101,7 @@ async def create_copilot_session(
         host_id=body.host_id,
         app_id=body.app_id,
         cluster_id=body.cluster_id,
+        namespace=body.namespace,
     )
 
 
@@ -146,6 +158,8 @@ async def send_copilot_message(
             body.content,
             host_id=body.host_id,
             app_id=body.app_id,
+            cluster_id=body.cluster_id,
+            namespace=body.namespace,
             database_id=body.database_id,
             database_name=body.database_name,
             clarification_id=body.clarification_id, request_id=body.request_id,

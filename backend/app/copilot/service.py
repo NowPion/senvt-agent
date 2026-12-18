@@ -32,7 +32,8 @@ from app.copilot.clarification import (
     ASK_RULE, ASK_TOOL, Clarification, ask_user, interruption, missing_detail, pending_context, resume_question, saved_question,
 )
 from app.copilot.database import DATABASE_GUIDE, DatabaseTurn, QueryResult, ambiguous_user_followup, needs_database
-from app.copilot.models import CopilotEvaluation, CopilotMessage, CopilotSession
+from app.copilot.kubernetes import ClusterScope, IncompleteOverview, diagnostic_error, validate_namespace
+from app.copilot.models import CopilotClusterTarget, CopilotEvaluation, CopilotMessage, CopilotSession
 from app.db import required, utcnow
 from app.deployments.models import Application
 from app.deployments.service import DeploymentService
@@ -138,6 +139,7 @@ class CopilotSessionRead(BaseModel):
     host_id: UUID | None
     app_id: UUID | None
     cluster_id: UUID | None
+    namespace: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -227,7 +229,7 @@ class CopilotService:
 
     async def list_sessions(self, session: AsyncSession) -> list[CopilotSessionRead]:
         rows = await session.scalars(select(CopilotSession).order_by(desc(CopilotSession.updated_at)).limit(50))
-        return [CopilotSessionRead.model_validate(r) for r in rows]
+        return [CopilotSessionRead.model_validate(r).model_copy(update={'namespace': r.namespace}) for r in rows]
 
     async def create_session(
         self,
@@ -237,14 +239,24 @@ class CopilotService:
         host_id: UUID | None = None,
         app_id: UUID | None = None,
         cluster_id: UUID | None = None,
+        namespace: str | None = None,
     ) -> CopilotSessionRead:
-        if app_id is not None and (host_id is None or cluster_id is None):
+        binding = None
+        if cluster_id is not None or namespace is not None:
+            if not (cluster_id and namespace) or host_id or app_id:
+                raise HTTPException(422, '请单独选择集群和允许的命名空间')
+            await validate_namespace(session, cluster_id, namespace)
+            binding = CopilotClusterTarget(cluster_id=cluster_id, namespace=namespace)
+            title = scrub_sensitive_text(title)
+        elif app_id is not None:
             app_obj = await session.get(Application, app_id)
             if app_obj is not None:
+                if app_obj.cluster_id:
+                    raise HTTPException(422, '请从集群总览选择命名空间后新建对话')
                 host_id = host_id or app_obj.host_id
-                cluster_id = cluster_id or app_obj.cluster_id
 
         row = CopilotSession(
+            cluster_target=binding,
             title=(title or '新运维对话').strip()[:80],
             host_id=host_id,
             app_id=app_id,
@@ -254,7 +266,7 @@ class CopilotService:
         session.add(row)
         await session.commit()
         await session.refresh(row)
-        return CopilotSessionRead.model_validate(row)
+        return CopilotSessionRead.model_validate(row).model_copy(update={'namespace': row.namespace})
 
     async def delete_session(self, session: AsyncSession, session_id: UUID) -> None:
         await required(session, CopilotSession, session_id)
@@ -330,7 +342,7 @@ class CopilotService:
                 item.memory_refs = [known[key] for key in meta.get('memory_versions', {}).items() if key in known]
             enriched.append(item)
         return CopilotSessionDetailRead(
-            **CopilotSessionRead.model_validate(row).model_dump(),
+            **CopilotSessionRead.model_validate(row).model_copy(update={'namespace': row.namespace}).model_dump(),
             messages=enriched,
         )
 
@@ -417,6 +429,8 @@ class CopilotService:
         *,
         host_id: UUID | None = None,
         app_id: UUID | None = None,
+        cluster_id: UUID | None = None,
+        namespace: str | None = None,
         database_id: UUID | None = None,
         database_name: str | None = None,
         clarification_id: UUID | None = None,
@@ -427,6 +441,24 @@ class CopilotService:
         remember: bool = False,
     ) -> CopilotMessageRead:
         chat_session = await required(session, CopilotSession, session_id)
+        cluster = None
+        binding = chat_session.cluster_target
+        if binding:
+            if (not chat_session.cluster_id or cluster_id != binding.cluster_id or cluster_id != chat_session.cluster_id
+                    or namespace != binding.namespace):
+                raise HTTPException(409, '原集群或命名空间不匹配，请重新选择目标并新建对话')
+            if (host_id or app_id or database_id or database_name is not None or mode == 'project'
+                    or chat_session.host_id or chat_session.app_id):
+                raise HTTPException(422, '集群只读对话不能混用其他目标')
+            cluster = await ClusterScope.resolve(session, binding.cluster_id, binding.namespace)
+            content = scrub_sensitive_text(content)
+        elif chat_session.cluster_id or cluster_id or namespace:
+            # Never upgrade an old session into a Kubernetes evidence source, even on a follow-up.
+            raise HTTPException(409, '请从集群总览选择命名空间后新建对话')
+        elif (app_id or chat_session.app_id) and await session.scalar(
+            select(Application.cluster_id).where(Application.id == (app_id or chat_session.app_id))
+        ):
+            raise HTTPException(422, '请从集群总览选择命名空间后新建对话')
         if database_name is not None and database_id is None:
             raise HTTPException(422, '请同时选择数据库连接和库名')
         if resume_id and (clarification_id or mode != 'investigate'):
@@ -456,7 +488,8 @@ class CopilotService:
 
         # The question's private JSON links both messages even for a reply with no tools.
         reply_id = uuid4()
-        scope = database.history_context() if database else {
+        target = cluster or database
+        scope = target.history_context() if target else {
             'target': f'ops:{chat_session.host_id}:{chat_session.app_id}:{chat_session.cluster_id}',
         }
         if local_scan:
@@ -473,6 +506,8 @@ class CopilotService:
         context = [{**scope, 'reply_id': str(reply_id)}]
         if not local_scan:
             context[0]['memory_label'] = await knowledge.describe_target(session, chat_session, database, multi)
+            if cluster:
+                context[0]['memory_label'] += f' · 命名空间 {cluster.namespace}'
             if database:
                 context[0].update(database_name=database_name, relational=database.profile.engine != 'redis')
         if goal != clean_text:
@@ -499,7 +534,7 @@ class CopilotService:
                                        'request_id': str(request_id) if request_id else None}]
                 await session.commit()
 
-            catalog = Catalog(self, chat_session, database, goal)
+            catalog = Catalog(self, chat_session, database, goal, cluster=cluster)
             llm = meter.attach(self.build_llm())
             if remember and llm is not None:
                 recalled = await knowledge.retrieve(session, context[0], goal, database)
@@ -519,7 +554,8 @@ class CopilotService:
         else:
             async with HostReadTurn(chat_session.host_id) as turn:
                 reply_text, question, tool_runs, recalled = await self._chat(
-                    session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter, turn)
+                    session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter, turn,
+                    cluster=cluster)
 
         if recalled:
             user_msg.tool_runs = [{**context[0], 'memory_versions': knowledge.versions(recalled)}]
@@ -533,7 +569,7 @@ class CopilotService:
             id=reply_id,
             session_id=session_id,
             role='assistant',
-            content=reply_text,
+            content=scrub_sensitive_text(reply_text) if cluster else reply_text,
             tool_runs=records,
             proposed_ticket_id=created_ticket_ids[-1] if created_ticket_ids else None,
             duration_ms=total_ms,
@@ -558,7 +594,7 @@ class CopilotService:
         return reply
 
     async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter,
-                    turn: HostReadTurn):
+                    turn: HostReadTurn, cluster: ClusterScope | None = None):
         recalled = []
         host_env = EnvironmentType.DEV
         host_context_desc = '当前会话未绑定主机。'
@@ -569,8 +605,10 @@ class CopilotService:
         clean_text = user_msg.content
 
         question = missing_detail(goal, bool(database), bool(chat_session.host_id or chat_session.app_id))
-        guide = not database and needs_database(goal)
-        if question:
+        guide = not (cluster or database) and needs_database(goal)
+        if cluster:
+            tools = cluster.tools(session, self.assets)
+        elif question:
             pass
         elif database:
             tools = database.tools(goal)
@@ -588,17 +626,17 @@ class CopilotService:
                     host_context_desc += ('\n容器诊断可查看进程、应用目录、非敏感配置、应用日志和文件系统用量。'
                                           '文件相关工具需要容器内的 Python 3，失败时说明限制，不要尝试任意命令。')
 
-        if not (database or guide or question) and self.mcp_registry is not None:
+        if not (cluster or database or guide or question) and self.mcp_registry is not None:
             ds_row = await resolve_incident_datasource(
                 session,
                 app_id=chat_session.app_id,
                 host_id=chat_session.host_id,
                 cluster_id=chat_session.cluster_id,
             )
-            if ds_row is not None:
+            if ds_row is not None and not ds_row.cluster_id:
                 tools.extend(await self.mcp_registry.get_prometheus_readonly_tools(session, ds_row.id))
 
-        if not (database or guide or question) and (chat_session.host_id or chat_session.app_id):
+        if not (cluster or database or guide or question) and (chat_session.host_id or chat_session.app_id):
             tools.append(self._build_propose_action_tool(session, chat_session, host_env, created_ticket_ids))
 
         tool_runs: list[ToolRunItem] = []
@@ -609,10 +647,16 @@ class CopilotService:
             reply_text = question.question
         elif guide:
             reply_text = DATABASE_GUIDE
+        elif cluster and llm is None:
+            reply_text = '当前模型不可用，本轮未检查集群。请从集群总览手动查看。'
         elif database and llm is None:
             reply_text = '未配置模型，本轮未查询数据库。可在「数据库管理」中手动进行只读查询。'
         elif llm is not None:
             prompt = database.prompt() if database else f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'
+            if cluster:
+                prompt = (f'你是 Kubernetes 只读排查助手。目标仅限当前集群的 {cluster.namespace} 命名空间和集群节点状态。'
+                          '根据问题调用所给的无参数工具，用中文说明异常及未核实项目。不能跨范围、获取日志、执行指令或变更。'
+                          '历史数据不能代表当前状态，缺测、截断和拒绝不能判为正常。\n' + UNTRUSTED_DATA_RULE)
             tools.append(ASK_TOOL)
             messages: list[Any] = [SystemMessage(content=f'{prompt}\n{ASK_RULE}\n{preferences}')]
             history = await session.scalars(
@@ -657,6 +701,8 @@ class CopilotService:
                     return '本轮已生成审批工单，本次未执行。'
 
             def replay(tool, args):
+                if cluster:
+                    return {}
                 if database:
                     return database.audit(tool, args, for_model=True)
                 if tool and tool.name in host_tools:
@@ -664,18 +710,26 @@ class CopilotService:
                 return args if tool else {}
 
             async def invoke(tool, args):
+                if cluster and args:
+                    raise IncompleteOverview('工具参数无效，未执行。当前集群工具只接受无参数调用。')
                 if tool.name in host_tools:
                     return await turn.invoke(tool, args)
                 return await tool.ainvoke(args)
 
             def error_text(exc):
+                if cluster:
+                    return diagnostic_error(exc)
                 if not database:
                     return str(exc)
                 return exc.detail if isinstance(exc, HTTPException) else '请核对表名、字段、筛选条件或查询范围'
 
             def record(name, tool, args, ok, output, duration):
                 kind = turn.failure_kind if name in host_tools and not ok else None
-                if database:
+                if cluster:
+                    args = {}
+                    if not tool:
+                        name, output = 'unknown', '未授权的工具，未执行。'
+                elif database:
                     args = database.audit(tool, args)
                 elif not tool or kind in NOT_EXECUTED:
                     args = {}
@@ -698,7 +752,7 @@ class CopilotService:
                 try:
                     last_text = await run_tools(llm=llm, tools=tools, messages=messages, budget=self.max_tool_calls,
                         interrupt=interrupt, blocked=blocked, record=record, replay_args=replay,
-                        error_text=error_text, finished=finished, invoke=invoke)
+                        error_text=error_text, finished=finished, invoke=invoke, reuse_reads=bool(cluster))
                 except (OpenAIError, TimeoutError):
                     if created_ticket_ids:
                         last_text = '已生成审批工单，等待确认，尚未执行变更。'
@@ -720,6 +774,8 @@ class CopilotService:
 
             if question:
                 reply_text = question.question
+            elif cluster and (not tool_runs or any(not r.succeeded for r in tool_runs)):
+                reply_text = '本轮集群排查未取得完整证据，不能判定正常。请核对目标、权限和采样情况。'
             elif database and database.clarification and not database.results:
                 question = ask_user(database.clarification)
                 reply_text = question.question
@@ -777,6 +833,8 @@ class CopilotService:
         approver: str = 'operator',
     ) -> CopilotMessageRead:
         chat_session = await required(session, CopilotSession, session_id)
+        if chat_session.cluster_target:
+            raise HTTPException(409, '集群只读会话不处理审批')
         ticket = await required(session, ApprovalTicket, ticket_id)
         if ticket.incident_id != chat_session.id:
             raise LookupError('Ticket does not belong to this Copilot session')
@@ -827,6 +885,8 @@ class CopilotService:
         guidance: str = '操作员已取消该执行方案',
     ) -> ProposedTicketRead:
         chat_session = await required(session, CopilotSession, session_id)
+        if chat_session.cluster_target:
+            raise HTTPException(409, '集群只读会话不处理审批')
         ticket = await required(session, ApprovalTicket, ticket_id)
         if ticket.incident_id != chat_session.id:
             raise LookupError('Ticket does not belong to this Copilot session')

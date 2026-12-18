@@ -33,6 +33,7 @@ export interface CopilotSessionRead {
   host_id: string | null;
   app_id: string | null;
   cluster_id: string | null;
+  namespace?: string | null;
   created_at: string;
   updated_at: string;
 }

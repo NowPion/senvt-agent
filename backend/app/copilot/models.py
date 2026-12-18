@@ -2,9 +2,17 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import BigInteger, ForeignKey, JSON, Text, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base, Record, utcnow
+
+
+class CopilotClusterTarget(Base):
+    """Immutable selection, separate from legacy/app-derived cluster IDs and retained on asset deletion."""
+    __tablename__ = 'copilot_cluster_targets'
+    session_id: Mapped[UUID] = mapped_column(ForeignKey('copilot_sessions.id', ondelete='CASCADE'), primary_key=True)
+    cluster_id: Mapped[UUID]
+    namespace: Mapped[str]
 
 
 class CopilotSession(Record):
@@ -14,6 +22,11 @@ class CopilotSession(Record):
     app_id: Mapped[UUID | None] = mapped_column(ForeignKey('applications.id', ondelete='SET NULL'), default=None)
     cluster_id: Mapped[UUID | None] = mapped_column(ForeignKey('asset_k8s_clusters.id', ondelete='SET NULL'), default=None)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    cluster_target: Mapped[CopilotClusterTarget | None] = relationship(lazy='selectin')
+
+    @property
+    def namespace(self) -> str | None:
+        return self.cluster_target.namespace if self.cluster_target else None
 
 
 class CopilotMessage(Record):

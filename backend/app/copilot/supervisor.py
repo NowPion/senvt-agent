@@ -11,6 +11,7 @@ from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
 from app.agents.tools import invoke_structured, run_tools
 from app.copilot.catalog import Catalog, LABELS, Role
 from app.copilot.clarification import Clarification, ask_user
+from app.copilot.kubernetes import diagnostic_error
 from app.db import utcnow
 from app.gateway.policy import sanitize_and_wrap_tool_output
 from app.security.vault import scrub_sensitive_text
@@ -163,12 +164,22 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
 
                 def record(name, tool, args, ok, output, duration):
                     success = ok and bool(output)
-                    observe(name if tool else 'unknown', success, output[:1000] if success else '未取得有效结果', duration)
+                    if step.role == 'k8s' and tool:
+                        # A partial overview keeps the successful sections and explicit gaps, not a verified role.
+                        detail = output[:4000]
+                    else:
+                        detail = output[:1000] if success else '未取得有效结果'
+                    observe(name if tool else 'unknown', success, detail, duration)
+
+                async def invoke(tool, args):
+                    if step.role == 'k8s' and args:
+                        raise ValueError('集群只读工具不接受模型参数')
+                    return await tool.ainvoke(args)
 
                 await run_tools(llm=llm, tools=tools, budget=2 if retry else 4, record=record, reuse_reads=True,
                     messages=[SystemMessage(content=prompt), HumanMessage(content=json.dumps(payload, ensure_ascii=False))],
                     rejected=lambda name: observe(name, False, '工具请求未执行', 0),
-                    replay_args=lambda tool, args: {}, error_text=lambda exc: '请核对目标、参数和工具权限')
+                    replay_args=lambda tool, args: {}, error_text=diagnostic_error, invoke=invoke)
     except Exception:
         observe(step.role, False, '专家检查未完成，请核对目标、工具和连接。', 0)
     if not calls:
@@ -227,7 +238,8 @@ async def _review(llm, catalog, task, available, preferences, final):
         {'goal': catalog.goal, 'preferences': preferences, 'final': final, 'available': available,
          'knowledge': getattr(catalog, 'knowledge', []),
          'steps': [s.model_dump() for s in task.steps],
-         'observations': [dict(id=i, usable=i in valid, **o.model_dump(exclude={'output'}), output=o.output[:170])
+         'observations': [dict(id=i, usable=i in valid, **o.model_dump(exclude={'output'}),
+                               output=o.output[:3000 if o.role == 'k8s' and i in valid else 170])
                           for i, o in enumerate(task.observations, 1)]})
 
 

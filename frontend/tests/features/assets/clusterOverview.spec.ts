@@ -25,7 +25,7 @@ async function render(path = '/k8s?clusterId=alpha&namespace=orders', rows = clu
   const component = (await (route.component as () => Promise<{ default: object }>)()).default;
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/k8s', name: 'k8s', component }, { path: '/assets', name: 'assets', component: {} },
-    { path: '/hosts', component: {} }, { path: '/databases', component: {} },
+    { path: '/hosts', component: {} }, { path: '/databases', component: {} }, { path: '/workbench', component: {} },
   ] });
   await router.push(path);
   const page = mount(component, { attachTo: document.body, global: { plugins: [router, ElementPlus] } });
@@ -56,6 +56,15 @@ describe('Kubernetes 只读总览', () => {
     expect(page.get('[data-section="nodes"]').text()).toContain('未授权');
     expect(page.get('[data-section="nodes"]').text()).not.toContain('0 / 0');
     expect(page.text()).not.toContain('null');
+  });
+
+  it('仅把明确选择的集群和命名空间带入新助手会话', async () => {
+    const { page, router, fetcher } = await render();
+    const link = page.get('a[aria-label="在运维助手中排查"]');
+    expect(router.resolve(link.attributes('href')!).query).toEqual({ mode: 'copilot', new: '1', clusterId: 'alpha', namespace: 'orders' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await router.push('/k8s?clusterId=deleted');
+    expect(page.find('a[aria-label="在运维助手中排查"]').exists()).toBe(false);
   });
 
   it('空命名空间仍展示集群节点，并区分独立主机和数据库', async () => {
