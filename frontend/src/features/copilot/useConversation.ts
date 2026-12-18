@@ -186,7 +186,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
 
   void loadDatabases();
   const initialList = loadList();
-  watch([() => link.sessionId, () => link.hostId, () => link.prompt, () => link.fresh], async ([id, host, prompt, fresh]) => {
+  watch([() => link.sessionId, () => link.hostId, () => link.clusterId, () => link.namespace, () => link.prompt, () => link.fresh], async ([id, host, linkedCluster, linkedNamespace, prompt, fresh]) => {
     // A just-created session is already loaded. Replacing its draft URL must not resend it.
     if (id && id === createdId && active.value?.id === id && !host && !prompt) {
       createdId = '';
@@ -199,7 +199,9 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       await open(id);
     } else if (host || prompt || fresh) {
       hostId.value = host || null;
-      draft.value = prompt;
+      clusterId.value = linkedCluster || null;
+      namespace.value = linkedNamespace || null;
+      draft.value = clusterMode.value ? '' : prompt;
     } else {
       const version = selection;
       loading.value = true;
