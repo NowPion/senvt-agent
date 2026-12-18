@@ -11,7 +11,7 @@ from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
 from app.agents.tools import invoke_structured, run_tools
 from app.copilot.catalog import Catalog, LABELS, Role
 from app.copilot.clarification import Clarification, ask_user
-from app.copilot.kubernetes import diagnostic_error
+from app.copilot.kubernetes import diagnostic_error, nodes_unverified, partial_cluster_reply
 from app.db import utcnow
 from app.gateway.policy import sanitize_and_wrap_tool_output
 from app.security.vault import scrub_sensitive_text
@@ -85,6 +85,8 @@ class Task(BaseModel):
             calls = [self.observations[i - 1] for i in ids]
             if all(o.succeeded for o in calls) and (
                 step.role != 'logs' or any(o.tool_name != 'docker_ps_inspect' for o in calls)
+            ) and (
+                step.role != 'k8s' or all(not nodes_unverified(o.output) for o in calls)
             ):
                 verified.add(step.role)
         return verified
@@ -105,6 +107,7 @@ class Task(BaseModel):
         return covered == {step.role for step in self.steps}
 
     def report(self, review: Review | None) -> str:
+        current = self.current()
         valid = self.valid_ids()
         refs = set(review.evidence_ids) if review else set()
         missing = [step.role for step in self.steps if step.role not in self.successful()]
@@ -118,9 +121,23 @@ class Task(BaseModel):
             summary = '证据不足，尚不能确认完整结论。'
             if missing:
                 summary += '未核实：' + '、'.join(LABELS[r] for r in missing) + '。'
+            k8s_partial = [
+                self.observations[i - 1].output
+                for i in current.get('k8s', [])
+                if self.observations[i - 1].succeeded and nodes_unverified(self.observations[i - 1].output)
+            ]
+            if k8s_partial:
+                summary += '\n\n' + partial_cluster_reply(k8s_partial)
         lines = [summary, '', '### 排查依据']
         for i, obs in enumerate(self.observations, 1):
-            outcome = ('已取证' if i in valid else '历史记录，不作为结论依据') if obs.succeeded else '未取得有效结果'
+            if not obs.succeeded:
+                outcome = '未取得有效结果'
+            elif i in valid:
+                outcome = '已取证'
+            elif obs.role == 'k8s' and i in current.get('k8s', []) and nodes_unverified(obs.output):
+                outcome = '部分取证（节点状态未核实）'
+            else:
+                outcome = '历史记录，不作为结论依据'
             lines.append(f'- [{i}] {LABELS[obs.role]} · {outcome} · {obs.duration_ms} ms')
         if self.evidence_ids:
             lines.append('结论引用：' + '、'.join(str(i) for i in self.evidence_ids))
@@ -165,21 +182,23 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
                 def record(name, tool, args, ok, output, duration):
                     success = ok and bool(output)
                     if step.role == 'k8s' and tool:
-                        # A partial overview keeps the successful sections and explicit gaps, not a verified role.
+                        # Keep bounded namespace findings even when optional cluster-level nodes remain unverified.
                         detail = output[:4000]
                     else:
                         detail = output[:1000] if success else '未取得有效结果'
                     observe(name if tool else 'unknown', success, detail, duration)
 
                 async def invoke(tool, args):
-                    if step.role in {'k8s', 'prometheus'} and args:
-                        raise ValueError('集群只读工具不接受模型参数')
+                    if getattr(catalog, 'cluster', None):
+                        validated = catalog.cluster.validate_call(tool, args)
+                        return await tool.ainvoke(validated)
                     return await tool.ainvoke(args)
 
                 await run_tools(llm=llm, tools=tools, budget=2 if retry else 4, record=record, reuse_reads=True,
                     messages=[SystemMessage(content=prompt), HumanMessage(content=json.dumps(payload, ensure_ascii=False))],
                     rejected=lambda name: observe(name, False, '工具请求未执行', 0),
-                    replay_args=lambda tool, args: {}, error_text=diagnostic_error, invoke=invoke)
+                    replay_args=lambda tool, args: catalog.cluster.audit_args(tool, args) if getattr(catalog, 'cluster', None) else {},
+                    error_text=diagnostic_error, invoke=invoke)
     except Exception:
         observe(step.role, False, '专家检查未完成，请核对目标、工具和连接。', 0)
     if not calls:
@@ -234,6 +253,7 @@ async def _review(llm, catalog, task, available, preferences, final):
         '独立复核原问题的覆盖和证据矛盾。只核实用户要求的项目。只问状态码、计数等事实时，异常值也是有效结果，不追加根因调查。'
         '仅引用 usable 为真的编号，每位专家至少一条。区分事实、推测和缺口。'
         '如需换方法核实已有步骤，在 retry 指定角色。新线索需要其他专家时，在 follow_up 给出新步骤的具体目标及依赖。'
+        '若某角色的工具仅覆盖已绑定范围（如集群会话仅限当前命名空间）且已取得有效采样，应基于当前范围直接给出明确结论并注明范围限制，不要无意义重复 retry 同一无参工具。'
         '仅限 available 中尚未安排的角色，依赖项放在前面。两项合计最多两名专家。final 为真时只汇总，不再派工。',
         {'goal': catalog.goal, 'preferences': preferences, 'final': final, 'available': available,
          'knowledge': getattr(catalog, 'knowledge', []),

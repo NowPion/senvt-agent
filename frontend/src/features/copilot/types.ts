@@ -16,6 +16,7 @@ export interface ToolRunItem {
 
 export interface ProposedTicketRead {
   id: string;
+  source?: 'incident' | 'copilot' | 'cluster' | 'unknown';
   action_type: string;
   display_command: string;
   rollback_hint: string;

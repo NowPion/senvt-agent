@@ -119,6 +119,11 @@ describe('copilot Kubernetes scope', () => {
       expect(wrapper.find('[aria-label="只读数据库"]').exists()).toBe(false);
       expect(wrapper.find('[aria-label="本机项目分析"]').exists()).toBe(false);
       expect((wrapper.get(chatInput).element as HTMLInputElement).value).toBe('');
+      const suggestions = wrapper.findAll('button.prompt');
+      expect(suggestions.some(item => item.text().includes('Pod'))).toBe(true);
+      expect(suggestions.some(item => item.text().includes('Docker'))).toBe(false);
+      await suggestions[0].trigger('click');
+      expect((wrapper.get(chatInput).element as HTMLInputElement).value).toContain('Pod');
       expect(api.getCopilotSession).not.toHaveBeenCalled();
       expect(api.createCopilotSession).not.toHaveBeenCalled();
       expect(api.sendCopilotMessage).not.toHaveBeenCalled();
@@ -154,7 +159,36 @@ describe('copilot Kubernetes scope', () => {
     } finally { wrapper.unmount(); }
   });
 
+  it('discards a late inventory preflight after switching namespaces', async () => {
+    const { wrapper, router } = await openPage(url);
+    try {
+      let finish!: (value: typeof cluster[]) => void;
+      vi.mocked(api.listK8sClusters).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      await ask(wrapper, '旧问题');
+      await router.push(url.replace('orders', 'blue'));
+      await flushPromises();
+      finish([cluster]);
+      await flushPromises();
+      expect(api.createCopilotSession).not.toHaveBeenCalled();
+      expect(api.sendCopilotMessage).not.toHaveBeenCalled();
+      expect(wrapper.text()).toContain('blue');
+      expect(wrapper.text()).not.toContain('旧问题');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('never applies an automatic snapshot for a different scope', async () => {
+    vi.mocked(api.getCopilotSession).mockResolvedValue({ ...bound, namespace: 'blue', messages: [reply('foreign')] });
+    const { wrapper } = await openPage(url);
+    try {
+      await ask(wrapper, '检查');
+      expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+      expect(wrapper.text()).not.toContain('foreign');
+      expect(wrapper.text()).toContain('orders');
+    } finally { wrapper.unmount(); }
+  });
+
   it.each([url.replace('orders', 'unauthorized'), url.replace('&namespace=orders', ''),
+    '/workbench?mode=copilot&new=1&namespace=orders', '/workbench?mode=copilot&new=1&clusterId=&namespace=',
     url + '&namespace=blue', url + '&sessionId=s1', url + '&hostId=h1'])('fails closed on a conflicting link %s', async link => {
     const { wrapper } = await openPage(link);
     try {

@@ -17,7 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents.backends import recovery_verifier
 from app.agents.tools import _unwrap_tool_output, resolve_incident_datasource, run_tools
 from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
-from app.approvals.models import ApprovalTicket, AuditLog, TicketStatus
+from app.approvals.models import ApprovalTicket, AuditLog, ClusterApprovalTicket, TicketStatus
+from app.approvals.queue import TicketSource
 from app.approvals.service import ApprovalService, StructuredActionPayload
 from app.assets.models import AssetHost, EnvironmentType
 from app.assets.service import AssetService
@@ -32,7 +33,7 @@ from app.copilot.clarification import (
     ASK_RULE, ASK_TOOL, Clarification, ask_user, interruption, missing_detail, pending_context, resume_question, saved_question,
 )
 from app.copilot.database import DATABASE_GUIDE, DatabaseTurn, QueryResult, ambiguous_user_followup, needs_database
-from app.copilot.kubernetes import ClusterScope, diagnostic_error, validate_namespace
+from app.copilot.kubernetes import ClusterScope, diagnostic_error, nodes_unverified, partial_cluster_reply, validate_namespace
 from app.copilot.models import CopilotClusterTarget, CopilotEvaluation, CopilotMessage, CopilotSession
 from app.db import required, utcnow
 from app.deployments.models import Application
@@ -121,6 +122,7 @@ def _observed_values(goal: str, runs: list[ToolRunItem]) -> str:
 
 class ProposedTicketRead(BaseModel):
     id: UUID
+    source: TicketSource | None = None
     action_type: str
     display_command: str
     rollback_hint: str
@@ -278,24 +280,28 @@ class CopilotService:
         proposed: ProposedTicketRead | None = None
         if msg.proposed_ticket_id is not None:
             ticket = await session.get(ApprovalTicket, msg.proposed_ticket_id)
-            if ticket is not None:
+            cluster_ticket = None if ticket is not None else await session.get(ClusterApprovalTicket, msg.proposed_ticket_id)
+            found = ticket or cluster_ticket
+            if found is not None:
                 audit = (
                     await session.scalars(
                         select(AuditLog)
-                        .where(AuditLog.ticket_id == ticket.id)
+                        .where(AuditLog.ticket_id == found.id)
                         .order_by(desc(AuditLog.created_at))
                         .limit(1)
                     )
                 ).one_or_none()
+                action_type = ticket.action_type.value if ticket is not None else cluster_ticket.action_type
                 proposed = ProposedTicketRead(
-                    id=ticket.id,
-                    action_type=ticket.action_type.value,
-                    display_command=ticket.display_command,
-                    rollback_hint=ticket.rollback_hint,
-                    env=ticket.env,
-                    status=ticket.status,
-                    expires_at=ticket.expires_at,
-                    approver=ticket.approver,
+                    id=found.id,
+                    source='cluster' if cluster_ticket is not None else 'copilot',
+                    action_type=action_type,
+                    display_command=found.display_command,
+                    rollback_hint=found.rollback_hint,
+                    env=found.env,
+                    status=found.status,
+                    expires_at=found.expires_at,
+                    approver=found.approver,
                     execution_output=audit.output if audit else None,
                     execution_succeeded=audit.succeeded if audit else None,
                 )
@@ -607,7 +613,10 @@ class CopilotService:
         question = missing_detail(goal, bool(database), bool(chat_session.host_id or chat_session.app_id))
         guide = not (cluster or database) and needs_database(goal)
         if cluster:
-            tools = cluster.tools(session, self.assets)
+            tools = cluster.tools(
+                session, self.assets, executor=self.executor,
+                approvals=self.approvals, created_ticket_ids=created_ticket_ids,
+            )
         elif question:
             pass
         elif database:
@@ -654,9 +663,12 @@ class CopilotService:
         elif llm is not None:
             prompt = database.prompt() if database else f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'
             if cluster:
-                prompt = (f'你是 Kubernetes 只读排查助手。目标仅限当前集群的 {cluster.namespace} 命名空间和集群节点状态。'
-                          '根据问题调用所给的无参数工具，用中文说明异常及未核实项目。不能跨范围、获取日志、执行指令或变更。'
-                          '历史数据不能代表当前状态，缺测、截断和拒绝不能判为正常。\n' + UNTRUSTED_DATA_RULE)
+                prompt = (f'你是 Kubernetes 专业运维排查助手。目标仅限当前集群的 {cluster.namespace} 命名空间和集群节点状态。'
+                          '可按需调用所给工具：先用 k8s_overview 摸清 Pod/Deployment/节点摘要，再用 k8s_describe_pod 查探针/挂载/事件明细、'
+                          'k8s_read_pod_logs 查容器日志、k8s_list_configmaps/k8s_read_configmap 查 ConfigMap、'
+                          'k8s_read_pod_config 查容器内非敏感配置文件（例如 /etc/nginx/nginx.conf 或 /etc/nginx/conf.d/）。'
+                          '若用户要求对 Deployment 执行扩缩容、滚动重启或回滚且工具可用，调用 k8s_propose_deployment_change 生成人工审批单卡片，绝不假装已执行变更。'
+                          '不能跨命名空间、读取 Secret 或私钥。历史数据不能代表当前状态，缺测、截断和拒绝不能判为正常。\n' + UNTRUSTED_DATA_RULE)
             tools.append(ASK_TOOL)
             messages: list[Any] = [SystemMessage(content=f'{prompt}\n{ASK_RULE}\n{preferences}')]
             history = await session.scalars(
@@ -697,12 +709,12 @@ class CopilotService:
                     return question.question
 
             def blocked(name):
-                if name == 'propose_remediation_action' and created_ticket_ids:
+                if name in {'propose_remediation_action', 'k8s_propose_deployment_change'} and created_ticket_ids:
                     return '本轮已生成审批工单，本次未执行。'
 
             def replay(tool, args):
                 if cluster:
-                    return {}
+                    return cluster.audit_args(tool, args)
                 if database:
                     return database.audit(tool, args, for_model=True)
                 if tool and tool.name in host_tools:
@@ -710,8 +722,9 @@ class CopilotService:
                 return args if tool else {}
 
             async def invoke(tool, args):
-                if cluster and args:
-                    raise ValueError('工具参数无效，未执行。当前集群工具只接受无参数调用。')
+                if cluster:
+                    validated = cluster.validate_call(tool, args)
+                    return await tool.ainvoke(validated)
                 if tool.name in host_tools:
                     return await turn.invoke(tool, args)
                 return await tool.ainvoke(args)
@@ -726,7 +739,7 @@ class CopilotService:
             def record(name, tool, args, ok, output, duration):
                 kind = turn.failure_kind if name in host_tools and not ok else None
                 if cluster:
-                    args = {}
+                    args = cluster.audit_args(tool, args)
                     if not tool:
                         name, output = 'unknown', '未授权的工具，未执行。'
                 elif database:
@@ -774,8 +787,14 @@ class CopilotService:
 
             if question:
                 reply_text = question.question
-            elif cluster and (not tool_runs or any(not r.succeeded for r in tool_runs)):
+            elif cluster and (
+                not tool_runs
+                or not any(r.succeeded for r in tool_runs)
+                or any(not r.succeeded and r.tool_name in {'k8s_overview', 'prometheus_restarts'} for r in tool_runs)
+            ):
                 reply_text = '本轮集群排查未取得完整证据，不能判定正常。请核对目标、权限和采样情况。'
+            elif cluster and any(nodes_unverified(r.output) for r in tool_runs):
+                reply_text = partial_cluster_reply([r.output for r in tool_runs if r.succeeded and r.output])
             elif database and database.clarification and not database.results:
                 question = ask_user(database.clarification)
                 reply_text = question.question

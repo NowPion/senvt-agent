@@ -47,6 +47,7 @@ export interface ChatLink {
   hostId: string;
   clusterId?: string;
   namespace?: string;
+  invalidClusterLink?: boolean;
   prompt: string;
   fresh: boolean;
 }
@@ -60,7 +61,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const databaseKey = ref('');
   const clusterId = ref<string | null>(null);
   const namespace = ref<string | null>(null);
-  const clusterMode = computed(() => !!clusterId.value || !!namespace.value);
+  const clusterMode = computed(() => !!clusterId.value || !!namespace.value || !!link.invalidClusterLink);
   const clusterError = ref('');
   const clusterName = ref('');
   const investigate = ref(false);
@@ -81,13 +82,6 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const databases = computed<DatabaseOption[]>(() => profiles.value.flatMap(profile =>
     investigate.value && profile.engine === 'redis' ? [{ ...profile, key: profile.id }] : databaseOptions(profile)));
   const databaseNotice = ref('');
-  watch(() => clusterMode.value, value => {
-    if (value) {
-      hostId.value = null;
-      appId.value = null;
-      databaseKey.value = '';
-    }
-  }, { flush: 'sync' });
   watch(databaseKey, value => { if (value) databaseNotice.value = ''; });
   watch(investigate, () => {
     if (databaseKey.value) databaseNotice.value = '切换排查模式后，已清空只读数据库选择；如需查库请重新在顶部选择。';
@@ -108,18 +102,39 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const sending = ref(false);
   const deciding = ref('');
   const busy = computed(() => loading.value || sending.value || !!deciding.value);
-  // The send API only updates non-null bindings. Clearing a binding, or changing
-  // a cluster, requires a fresh session so the server cannot reuse the old target.
-  const requiresNewSession = computed(() => !!active.value && (
-    (!!active.value.host_id && !hostId.value) || (!!active.value.app_id && !appId.value) ||
-    (!!active.value.cluster_id && (clusterId.value !== active.value.cluster_id || namespace.value !== active.value.namespace))
+  const requiresNewSession = computed(() => !clusterMode.value && !!active.value && (
+    (!!active.value.host_id && !hostId.value) || (!!active.value.app_id && !appId.value)
   ));
   let selection = 0;
   let listVersion = 0;
   let disposed = false;
   let createdId = '';
 
-  // Initial loading is independent of the chat. A pre-send check belongs to one selection only.
+  function sameCluster(row: CopilotSessionRead) {
+    return (row.cluster_id ?? null) === clusterId.value && (row.namespace ?? null) === namespace.value &&
+      (!clusterMode.value || (!row.app_id && !row.host_id));
+  }
+
+  // Resolve only the selected ID. Never default to another cluster, namespace, or a host conversation.
+  async function checkCluster(version: number) {
+    const id = clusterId.value;
+    const ns = namespace.value;
+    if (!id || !ns || hostId.value || appId.value || link.invalidClusterLink) {
+      clusterError.value = '集群目标不完整或有冲突，请从集群总览重新进入。';
+      return false;
+    }
+    const clusters = await api.listK8sClusters().catch(() => null);
+    if (version !== selection || id !== clusterId.value || ns !== namespace.value) return false;
+    const cluster = clusters?.find(item => item.id === id);
+    if (!cluster?.allowed_namespaces.includes(ns)) {
+      clusterError.value = '无法确认集群和命名空间，请从集群总览重新选择。';
+      return false;
+    }
+    clusterName.value = cluster.name;
+    clusterError.value = '';
+    return true;
+  }
+
   async function loadDatabases(version?: number) {
     if (version === undefined) databaseState.value = 'loading';
     const available = await api.listDatabases().catch(() => null);
@@ -159,10 +174,17 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       const detail = await api.getCopilotSession(id);
       if (version !== selection) return;
       if (detail.id !== id) throw new Error('对话不匹配，请重新选择。');
+      if (active.value?.id === id && !sameCluster(detail)) throw new Error('集群目标不匹配，请重新选择。');
       const live = sync && active.value?.id === id ? active.value.messages : [];
       active.value = { ...detail, messages: sessionMessages(detail, live) };
       hostId.value = detail.host_id;
       appId.value = detail.app_id;
+      clusterId.value = detail.cluster_id ?? null;
+      namespace.value = detail.namespace ?? null;
+      if (clusterMode.value && !sync) {
+        if (link.prompt || link.hostId) draft.value = '';
+        await checkCluster(version);
+      }
     } catch (err) {
       if (version !== selection) return;
       failedId.value = id;
@@ -180,28 +202,39 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     deciding.value = failedId.value = error.value = draft.value = '';
     investigate.value = false;
     hostId.value = appId.value = null;
+    clusterId.value = namespace.value = null;
+    clusterName.value = clusterError.value = '';
     databaseKey.value = '';
     databaseNotice.value = '';
   }
 
   void loadDatabases();
   const initialList = loadList();
-  watch([() => link.sessionId, () => link.hostId, () => link.clusterId, () => link.namespace, () => link.prompt, () => link.fresh], async ([id, host, linkedCluster, linkedNamespace, prompt, fresh]) => {
-    // A just-created session is already loaded. Replacing its draft URL must not resend it.
-    if (id && id === createdId && active.value?.id === id && !host && !prompt) {
+  watch([() => link.sessionId, () => link.hostId, () => link.clusterId, () => link.namespace,
+    () => link.prompt, () => link.fresh, () => link.invalidClusterLink],
+  async ([id, host, linkedCluster, linkedNamespace, prompt, fresh, invalid]) => {
+    // Replacing a just-created draft URL must not reset or resend the in-flight question.
+    if (id && id === createdId && active.value?.id === id && !host && !prompt && !invalid && !linkedCluster && !linkedNamespace) {
       createdId = '';
       return;
     }
     createdId = '';
     reset();
-    if (id) {
+    if (invalid) {
+      clusterError.value = '集群入口目标冲突或不完整，请从集群总览重新进入。';
+    } else if (linkedCluster || linkedNamespace) {
+      clusterId.value = linkedCluster || null;
+      namespace.value = linkedNamespace || null;
+      const version = selection;
+      loading.value = true;
+      try { await checkCluster(version); }
+      finally { if (version === selection) loading.value = false; }
+    } else if (id) {
       draft.value = prompt;
       await open(id);
     } else if (host || prompt || fresh) {
       hostId.value = host || null;
-      clusterId.value = linkedCluster || null;
-      namespace.value = linkedNamespace || null;
-      draft.value = clusterMode.value ? '' : prompt;
+      draft.value = prompt;
     } else {
       const version = selection;
       loading.value = true;
@@ -286,17 +319,21 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
 
   async function send(resumeId?: string, localScan = false) {
     const text = draft.value.trim();
-    if (!text || busy.value || failedId.value) return;
+    if (!text || busy.value || failedId.value || clusterError.value || link.invalidClusterLink) return;
     const version = selection;
-    const target = clusterMode.value
-      ? { cluster_id: clusterId.value, namespace: namespace.value, host_id: null, app_id: null }
-      : { host_id: hostId.value || null, app_id: appId.value || null };
     const key = databaseKey.value;
     const selected = selectedDatabase.value;
+    const scoped = clusterMode.value;
+    if (scoped && (localScan || key || hostId.value || appId.value || !clusterId.value || !namespace.value)) return;
+    const target = scoped
+      ? { cluster_id: clusterId.value, namespace: namespace.value! }
+      : { host_id: hostId.value || null, app_id: appId.value || null };
     databaseNotice.value = '';
     sending.value = true;
     error.value = '';
     try {
+      if (scoped && !(await checkCluster(version))) return;
+      if (version !== selection) return;
       if (key) {
         await loadDatabases(version);
         if (version !== selection) return;
@@ -309,6 +346,10 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       if (!active.value || requiresNewSession.value) {
         const created = await api.createCopilotSession({ title: '新运维对话', ...target });
         if (version !== selection) return;
+        if (!sameCluster(created)) {
+          clusterError.value = '会话目标响应不匹配，未发送问题。请从集群总览重新进入。';
+          return;
+        }
         active.value = { ...created, messages: [] };
         createdId = created.id;
         navigate(created.id, true);
@@ -322,8 +363,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       if (requestId) track(id, requestId);
       const answer = await api.sendCopilotMessage(id, {
         ...(requestId && { request_id: requestId }),
-        content: text, ...target,
-        ...(!clusterMode.value && selected && { database_id: selected.id }),
+        content: text, ...target, ...(selected && { database_id: selected.id }),
         ...(localScan ? { mode: 'project' as const } : investigate.value && { mode: 'investigate' as const }),
         ...(resumeId && { resume_id: resumeId }),
         ...(style.value !== 'default' && { style: style.value }),
@@ -357,8 +397,23 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     const version = selection;
     deciding.value = ticket.id;
     error.value = '';
+    const isCluster = clusterMode.value || ticket.source === 'cluster';
     try {
-      if (approve) {
+      if (isCluster) {
+        if (approve) {
+          const result = await api.approveClusterTicket(ticket.id, 'operator');
+          if (version !== selection) return;
+          ticket.status = 'APPROVED';
+          ticket.approver = 'operator';
+          ticket.execution_succeeded = result.execution_state === 'ready' || result.execution_state === 'submitted';
+          ticket.execution_output = result.output;
+        } else {
+          await api.rejectClusterTicket(ticket.id, '操作员已取消执行', 'operator');
+          if (version !== selection) return;
+          ticket.status = 'REJECTED';
+          ticket.approver = 'operator';
+        }
+      } else if (approve) {
         const result = await api.approveCopilotTicket(id, ticket.id, 'operator');
         if (version !== selection) return;
         ticket.status = 'APPROVED';
@@ -388,7 +443,8 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   }
 
   return {
-    sessions, active, draft, hostId, appId, clusterId, namespace, clusterName, clusterMode, clusterError, investigate, style, remember, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
+    sessions, active, draft, hostId, appId, clusterId, namespace, clusterName, clusterMode, clusterError,
+    investigate, style, remember, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
     listError, error, listing, loading, failedId, deleting, sending, deciding,
     busy, requiresNewSession, loadList, open, newChat, remove, send, decide, progress, stopping, stopInvestigation,
   };

@@ -12,21 +12,12 @@ import AppIcon from '../../shared/AppIcon.vue';
 
 const props = defineProps<ChatLink>();
 const emit = defineEmits<{ select: [id: string, replace?: boolean] }>();
-const { apps, hosts, clusters, errors, load, loading: loadingTargets } = useTargets(true);
+const { apps, hosts, errors, load, loading: loadingTargets } = useTargets(false);
 const {
   sessions, active, draft, hostId, appId, clusterId, namespace, clusterName, clusterMode, clusterError, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
   listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession, investigate,
   loadList, open, newChat, remove, send, decide, style, remember, progress, stopping, stopInvestigation,
 } = useConversation(props, (id, replace) => emit('select', id, replace));
-watch([clusters, clusterId], () => {
-  const selected = clusters.value.find(item => item.id === clusterId.value);
-  clusterName.value = selected?.name ?? '';
-  if (clusterId.value && (!selected || !namespace.value || !selected.allowed_namespaces.includes(namespace.value))) {
-    clusterError.value = '集群或命名空间不可用，请从集群总览重新选择。';
-  } else {
-    clusterError.value = '';
-  }
-}, { immediate: true });
 const containerName = computed(() => {
   const app = apps.value.find(item => item.id === appId.value);
   if (app?.target_type === 'docker_compose' && app.healthcheck_url?.startsWith('docker://')) {
@@ -60,6 +51,10 @@ const prompts = [
   { icon: 'apps', label: '分析容器运行状态，列出潜在风险和优化建议' },
   { icon: 'logs', label: '查看应用进程与最近的错误日志' },
   latest,
+] as const;
+const clusterPrompts = [
+  { icon: 'apps', label: '检查异常 Pod、容器原因和 Deployment 副本' },
+  { icon: 'chart', label: '联合检查节点、事件和容器重启增量' },
 ] as const;
 const databasePrompts = [latest, { icon: 'chart', label: '统计 orders 表中 status 为 pending 的记录数' }] as const;
 const historyOpen = ref(true);
@@ -117,10 +112,11 @@ function chooseApp(id: string | null) {
 const targetChanged = computed(() => active.value && (
   active.value.host_id !== (hostId.value || null) || active.value.app_id !== (appId.value || null)
 ));
-const unavailable = computed(() => (!active.value || requiresNewSession.value) && (
-  (!!hostId.value && !hosts.value.some((item) => item.id === hostId.value)) ||
-  (!!appId.value && !apps.value.some((item) => item.id === appId.value))
-));
+const unavailable = computed(() => clusterMode.value ? !!clusterError.value || !clusterName.value :
+  (!active.value || requiresNewSession.value) && (
+    (!!hostId.value && !hosts.value.some((item) => item.id === hostId.value)) ||
+    (!!appId.value && !apps.value.some((item) => item.id === appId.value))
+  ));
 
 const quality = computed(() => {
   const replies = active.value?.messages.filter(m => m.role === 'assistant') ?? [];
@@ -135,7 +131,7 @@ const quality = computed(() => {
 });
 const latestTask = computed(() => active.value?.messages.at(-1));
 const needsDatabaseReminder = computed(() => {
-  if (selectedDatabase.value || investigate.value) return '';
+  if (clusterMode.value || selectedDatabase.value || investigate.value) return '';
   const latest = latestTask.value;
   if (latest?.role !== 'assistant') return '';
   if (latest.clarification && latest.memory_target?.database) {
@@ -153,14 +149,14 @@ function focusDatabasePicker() {
   input?.focus();
 }
 function inspectProject() {
-  if (busy.value || databaseKey.value || draft.value || targetChanged.value) return;
+  if (busy.value || databaseKey.value || draft.value || targetChanged.value || clusterMode.value) return;
   draft.value = '分析本机 senvt-agent 项目源码';
   void send(undefined, true);
 }
 
 function resumeTask() {
   const item = latestTask.value;
-  if (!item?.task || busy.value || targetChanged.value) return;
+  if (!item?.task || busy.value || targetChanged.value || unavailable.value) return;
   if (!investigate.value && databaseKey.value) return;
   investigate.value = true;
   draft.value = '继续排查';
@@ -201,6 +197,7 @@ function submit(event?: KeyboardEvent) {
           <div v-for="session in sessions" :key="session.id" class="session" :class="{ selected: active?.id === session.id }">
             <button class="min-w-0 flex-1 px-4 py-3 text-left" :aria-current="active?.id === session.id" :disabled="deleting === session.id" @click="select(session.id)">
               <span class="block truncate font-medium" :title="session.title">{{ session.title }}</span>
+              <span v-if="session.namespace" class="muted block truncate text-xs">集群 {{ session.cluster_id?.slice(0, 8) || '已移除' }} · {{ session.namespace }}</span>
               <time class="muted mt-1 block text-xs">{{ localTime(session.updated_at) }}</time>
             </button>
             <el-popconfirm title="删除这段对话及其消息？以这段对话为来源的长期记忆也会一并删除。" width="248" confirm-button-text="删除" cancel-button-text="保留" @confirm="remove(session.id)">
@@ -239,7 +236,7 @@ function submit(event?: KeyboardEvent) {
           </label>
           <label>关联应用
             <el-select :model-value="appId" :disabled="busy" clearable filterable placeholder="不关联应用" aria-label="关联应用" @change="chooseApp">
-              <el-option v-for="application in apps" :key="application.id" :value="application.id" :label="`${application.name} (${application.env})`" />
+              <el-option v-for="application in apps.filter(item => !item.cluster_id)" :key="application.id" :value="application.id" :label="`${application.name} (${application.env})`" />
             </el-select>
           </label>
           <div class="database-target min-w-0 sm:col-span-2 xl:col-span-1">
@@ -261,7 +258,16 @@ function submit(event?: KeyboardEvent) {
             </div>
           </div>
         </div>
-        <p v-if="investigate" id="database-scope" class="muted text-sm" role="status">
+        <div v-if="clusterMode" class="space-y-2">
+          <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            <strong>只读集群 {{ clusterName || (loading ? '核对中…' : '未确认') }}</strong>
+            <span v-if="clusterId && namespace && !invalidClusterLink">命名空间 <strong>{{ namespace }}</strong></span>
+            <a href="/k8s" class="text-[var(--accent)] hover:underline">从集群总览切换目标</a>
+          </div>
+          <p v-if="clusterError" role="alert" class="text-[var(--danger)]">{{ clusterError }}</p>
+          <p v-else class="muted text-sm" role="status">支持排查当前命名空间的 Pod 详情/日志、ConfigMap 与容器内非敏感配置文件；Deployment 扩缩容、滚动重启和回滚均通过审批单执行。</p>
+        </div>
+        <p v-else-if="investigate" id="database-scope" class="muted text-sm" role="status">
           综合排查会结合所选主机、应用和数据库并行取证。仅检查状态、指标和表结构等摘要，不读取业务行或 Redis 键值，不执行变更。
         </p>
         <p v-else-if="selectedDatabase" id="database-scope" class="muted text-sm" role="status">
@@ -269,19 +275,19 @@ function submit(event?: KeyboardEvent) {
           明细仅在本页临时显示。清除数据库后恢复主机和应用工具。
         </p>
         <p v-else-if="databaseState === 'ready' && !databases.length" class="muted text-sm">请在数据库管理中为 MySQL 或 PostgreSQL 连接填写默认库名，或点击“同步库名”。</p>
-        <p v-if="!selectedDatabase && databaseNotice" data-testid="database-reset-notice" role="status" class="text-sm text-[var(--warning)]">{{ databaseNotice }}</p>
+        <p v-if="!clusterMode && !selectedDatabase && databaseNotice" data-testid="database-reset-notice" role="status" class="text-sm text-[var(--warning)]">{{ databaseNotice }}</p>
         <p v-if="requiresNewSession" class="muted text-sm">目标绑定已变更，发送时会新建对话，原对话保留在历史记录中。</p>
         <p v-else-if="targetChanged" class="muted text-sm">目标变更将在发送后生效。历史审批仍对应原目标，请先核对。</p>
-        <p v-if="unavailable && !loadingTargets" role="alert" class="text-[var(--danger)]">目标不可用，请重新选择主机或应用。</p>
-        <div v-if="errors.length" role="alert" class="text-[var(--danger)]">{{ errors.join('；') }} <el-button :loading="loadingTargets" @click="load">重试</el-button></div>
+        <p v-if="!clusterMode && unavailable && !loadingTargets" role="alert" class="text-[var(--danger)]">目标不可用，请重新选择主机或应用。</p>
+        <div v-if="!clusterMode && errors.length" role="alert" class="text-[var(--danger)]">{{ errors.join('；') }} <el-button :loading="loadingTargets" @click="load">重试</el-button></div>
       </div>
       <div ref="scrollArea" class="messages space-y-5 p-4">
         <p v-if="loading && !active" class="empty-state" role="status">正在加载对话…</p>
         <div v-else-if="!active?.messages.length && !failedId && !sending" class="suggestions">
           <AppIcon name="copilot" />
-          <h3>{{ selectedDatabase ? '选择查询问题，按实际表名和字段编辑后发送' : '选择巡检问题，编辑后发送' }}</h3>
+          <h3>{{ clusterMode ? '选择集群只读排查问题' : selectedDatabase ? '选择查询问题，按实际表名和字段编辑后发送' : '选择巡检问题，编辑后发送' }}</h3>
           <div class="grid w-full gap-3 sm:grid-cols-2">
-            <button v-for="prompt in selectedDatabase ? databasePrompts : prompts" :key="prompt.label" class="prompt" @click="draft = prompt.label">
+            <button v-for="prompt in clusterMode ? clusterPrompts : selectedDatabase ? databasePrompts : prompts" :key="prompt.label" class="prompt" @click="draft = prompt.label">
               <AppIcon :name="prompt.icon" />{{ prompt.label }}
             </button>
           </div>
@@ -289,7 +295,7 @@ function submit(event?: KeyboardEvent) {
         <CopilotMessage v-for="message in active?.messages" :key="message.id" :message="message" :now="now"
           :aria-current="message.id === reviewTarget ? 'true' : undefined" :tabindex="message.id === reviewTarget ? -1 : undefined"
           :current="message.id === active?.messages.at(-1)?.id && !(selectedDatabase && !investigate && message.memory_target?.database === false)"
-          :busy="busy || !!failedId || !!targetChanged || !!deleting"
+          :busy="busy || !!failedId || !!targetChanged || !!deleting || unavailable"
           :deciding="deciding" @decide="decide" @answer="answerQuestion" @feedback="message.feedback = $event"
           @remember="memory = { source: $event }" @reference="memory = { referenceId: $event }" />
         <p v-if="reviewId && !reviewTarget && !loading && !failedId" role="status" class="muted text-sm">未找到指定回复，可在当前对话中查看其他消息。</p>
@@ -314,8 +320,8 @@ function submit(event?: KeyboardEvent) {
           <button type="button" class="mode" aria-label="综合排查" :aria-pressed="investigate" :disabled="busy"
             @click="investigate = !investigate">综合排查</button>
           <button v-if="latestTask?.task && ['partial', 'paused', 'running'].includes(latestTask.task.status)" type="button" class="mode" aria-label="继续排查"
-            :disabled="busy || !!targetChanged || (!investigate && !!databaseKey)" @click="resumeTask">继续排查</button>
-          <button type="button" class="mode" aria-label="本机项目分析" title="离线扫描当前 senvt-agent 源码，不访问远程主机"
+            :disabled="busy || unavailable || !!targetChanged || (!investigate && !!databaseKey)" @click="resumeTask">继续排查</button>
+          <button v-if="!clusterMode" type="button" class="mode" aria-label="本机项目分析" title="离线扫描当前 senvt-agent 源码，不访问远程主机"
             :disabled="busy || !!databaseKey || !!draft || !!targetChanged || !!latestTask?.clarification" @click="inspectProject">本机项目分析</button>
           <details class="muted text-xs">
             <summary class="cursor-pointer">回答偏好</summary>

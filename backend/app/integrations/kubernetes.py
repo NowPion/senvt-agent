@@ -11,6 +11,7 @@ from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
 from kubernetes_asyncio import client
+from kubernetes_asyncio.stream import WsApiClient
 
 
 def inline_kubeconfig(raw: str) -> dict:
@@ -152,7 +153,7 @@ def pem_descriptor(encoded):
 
 
 @asynccontextmanager
-async def kube_api(raw: str):
+async def _kube_client(raw: str, client_cls):
     config = inline_kubeconfig(raw)
     cluster = config['clusters'][0]['cluster']
     user = config['users'][0]['user']
@@ -165,6 +166,18 @@ async def kube_api(raw: str):
                                ('cert_file', user.get('client-certificate-data')), ('key_file', user.get('client-key-data'))]:
             if encoded:
                 setattr(cfg, field, stack.enter_context(pem_descriptor(encoded)))
-        async with client.ApiClient(cfg) as api:
+        async with client_cls(cfg) as api:
             stack.close()  # All TLS material is loaded by the constructor.
             yield api
+
+
+@asynccontextmanager
+async def kube_api(raw: str):
+    async with _kube_client(raw, client.ApiClient) as api:
+        yield api
+
+
+@asynccontextmanager
+async def kube_ws_api(raw: str):
+    async with _kube_client(raw, WsApiClient) as api:
+        yield api

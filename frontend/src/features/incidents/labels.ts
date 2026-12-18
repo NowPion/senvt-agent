@@ -28,9 +28,13 @@ const toolNames: Record<string, string> = {
   host_dmesg_journal_logs: '内核日志与 OOM', host_network_ports: '网络监听端口检查', ssh_readonly_exec: '执行只读命令',
   propose_remediation_action: '提出变更申请', prom_get_active_alerts: 'Prometheus 活跃告警', prom_query_instant: 'Prometheus 即时指标',
   k8s_get_resource: 'K8s 资源状态', k8s_get_pod_logs: 'K8s Pod 日志', SpecialistEvidence: '只读巡检汇总', readonly_inspect: '只读巡检',
+  k8s_overview: 'K8s 命名空间总览', k8s_describe_pod: 'K8s Pod 详情与事件', k8s_read_pod_logs: 'K8s Pod 日志',
+  k8s_list_configmaps: 'K8s ConfigMap 列表', k8s_read_configmap: '读取 K8s ConfigMap',
+  k8s_read_pod_config: '读取容器内配置文件', k8s_deployment_history: 'K8s 历史版本列表',
+  k8s_propose_deployment_change: '发起 K8s 变更审批', prometheus_restarts: 'Prometheus 容器重启增量',
   app_rollback_release: '应用版本回滚', docker_restart_container: '重启 Docker 容器', host_systemctl_restart: '重启系统服务',
   host_clean_log_dir: '清理过期日志目录', host_custom_command: '执行受控运维命令', k8s_rollout_restart: '重启 K8s 工作负载',
-  k8s_scale_deployment: '调整 K8s 副本数',
+  k8s_scale_deployment: '调整 K8s 副本数', k8s_rollback_replicaset: '回滚 K8s 历史版本',
 };
 
 export function toolLabel(name: string) {
