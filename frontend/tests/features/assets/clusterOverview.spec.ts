@@ -219,4 +219,46 @@ describe('Kubernetes 只读总览', () => {
     expect(page.get('[role="dialog"]').text()).toContain('开发集群');
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
+
+  it('独立 Pod 日志窗口支持从 Pod 行一键拉取、关键词筛选并在刷新总览后清空', async () => {
+    const { page, fetcher, read } = await render();
+    fetcher.mockResolvedValueOnce(Response.json({
+      ...snapshot,
+      pods: {
+        status: 'ok',
+        items: [{
+          ...snapshot.pods.items[0],
+          containers: [{ name: 'web', ready: true, init: false, restarts: 0, reason: null, previous_reason: null, exit_code: null }],
+        }],
+      },
+    }));
+    await read();
+    const logPanel = page.get('[data-section="pod-log-window"]');
+    expect(logPanel.text()).toContain('Pod 日志窗口');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    fetcher.mockResolvedValueOnce(Response.json({
+      lines: ['2026-12-18T15:00:00Z INFO server listening on :80', '2026-12-18T15:00:01Z ERROR upstream timeout'],
+      truncated: false,
+    }));
+    await page.get('[aria-label="在日志窗口查看 web-1"]').trigger('click');
+    await flushPromises();
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher.mock.calls[2][0]).toBe(`${base}/alpha/pod-logs`);
+    expect(JSON.parse(String(fetcher.mock.calls[2][1]?.body))).toMatchObject({
+      namespace: 'orders', pod: 'web-1', container: 'web', previous: false, tail: 100,
+    });
+    expect(logPanel.text()).toContain('server listening on :80');
+    expect(logPanel.text()).toContain('upstream timeout');
+
+    await logPanel.get('[aria-label="搜索窗口日志"]').setValue('timeout');
+    await flushPromises();
+    expect(logPanel.text()).toContain('upstream timeout');
+    expect(logPanel.text()).not.toContain('server listening on :80');
+    expect(fetcher).toHaveBeenCalledTimes(3);
+
+    fetcher.mockResolvedValueOnce(Response.json(snapshot));
+    await read();
+    expect(page.get('[data-section="pod-log-window"]').text()).not.toContain('upstream timeout');
+  });
 });

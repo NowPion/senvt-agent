@@ -28,8 +28,8 @@ const messages: Record<Exclude<ResourceStatus, 'ok' | 'truncated'>, string> = {
 </template>
 
 <style scoped>
-.resource { align-self: start; }
+.resource { display: flex; flex-direction: column; min-width: 0; }
 .summary { font-size: .875rem; font-weight: 580; }
 .notice { padding: 8px 18px; font-size: .8125rem; color: var(--warning); background: var(--warning-soft); }
-.content { max-height: 380px; overflow: auto; scrollbar-width: thin; }
+.content { flex: 1 1 auto; max-height: 440px; overflow: auto; scrollbar-width: thin; }
 </style>

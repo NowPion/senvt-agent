@@ -5,6 +5,7 @@ import { api } from '../app/api';
 import ClusterSection from '../features/assets/ClusterSection.vue';
 import ClusterNetwork from '../features/assets/ClusterNetwork.vue';
 import ClusterInspection from '../features/assets/ClusterInspection.vue';
+import ClusterLogWindow from '../features/assets/ClusterLogWindow.vue';
 import PodDetail from '../features/assets/PodDetail.vue';
 import DiagnosticTokenDialog from '../features/assets/DiagnosticTokenDialog.vue';
 import DeploymentChange from '../features/approvals/DeploymentChange.vue';
@@ -45,6 +46,10 @@ function toggleInspection() {
 }
 const openPod = ref('');
 const openDeployment = ref('');
+const logWindow = ref<InstanceType<typeof ClusterLogWindow>>();
+function openPodLogWindow(podName: string) {
+  void logWindow.value?.openForPod(podName);
+}
 function clear() {
   openPod.value = '';
   openDeployment.value = '';
@@ -159,7 +164,7 @@ function readiness(rows: { ready: boolean | null }[]) {
           <span>诊断身份认证失败，请核对凭据及有效期。</span>
           <el-button v-if="selected.can_update_token" @click="updating = true">更新诊断令牌</el-button>
         </div>
-        <div class="sections">
+        <div class="overview-top">
           <ClusterSection data-section="nodes" title="集群节点" :status="snapshot.nodes.status" :empty="!snapshot.nodes.items.length"
             :summary="readiness(snapshot.nodes.items)" scope="需要集群级 list nodes 权限，命名空间授权不包含此项">
             <table aria-label="节点状态">
@@ -169,17 +174,31 @@ function readiness(rows: { ready: boolean | null }[]) {
               </tr></tbody>
             </table>
           </ClusterSection>
+          <ClusterSection data-section="events" :namespace="namespace" title="事件" :status="snapshot.events.status" :empty="snapshot.events.total === 0"
+            :summary="`共 ${snapshot.events.total ?? '—'} 条`">
+            <div class="events"><strong :class="{ warning: snapshot.events.warnings }">{{ snapshot.events.warnings ?? '—' }}</strong>
+              <div>Warning 事件<p class="muted text-xs">按事件条目统计，不累加重复次数。</p></div>
+            </div>
+          </ClusterSection>
+        </div>
+        <div class="workloads-stack">
           <ClusterSection data-section="pods" :namespace="namespace" title="Pod" :status="snapshot.pods.status" :empty="!snapshot.pods.items.length"
             :summary="readiness(snapshot.pods.items)">
             <table aria-label="Pod 状态">
-              <thead><tr><th>名称</th><th>阶段</th><th>就绪</th><th>重启</th></tr></thead>
+              <thead><tr><th>名称</th><th>阶段</th><th>就绪</th><th>重启</th><th>操作</th></tr></thead>
               <tbody><template v-for="pod in snapshot.pods.items" :key="pod.name">
                 <tr>
                   <td><button class="resource-link" :aria-label="`查看 Pod ${pod.name}`" :aria-expanded="openPod === pod.name"
                     @click="openPod = openPod === pod.name ? '' : pod.name">{{ pod.name }}</button></td>
-                  <td>{{ pod.phase }}</td><td :data-ready="pod.ready">{{ readyLabel(pod.ready) }}</td><td>{{ pod.restarts ?? '—' }}</td>
+                  <td>{{ pod.phase }}</td>
+                  <td :data-ready="pod.ready">{{ readyLabel(pod.ready) }}</td>
+                  <td>{{ pod.restarts ?? '—' }}</td>
+                  <td>
+                    <button type="button" class="log-jump" :aria-label="`在日志窗口查看 ${pod.name}`"
+                      @click="openPodLogWindow(pod.name)">日志</button>
+                  </td>
                 </tr>
-                <tr v-if="openPod === pod.name"><td colspan="4" class="detail">
+                <tr v-if="openPod === pod.name"><td colspan="5" class="detail">
                   <PodDetail :cluster-id="snapshot.cluster_id" :namespace="snapshot.namespace" :pod="pod" />
                 </td></tr>
               </template></tbody>
@@ -205,12 +224,8 @@ function readiness(rows: { ready: boolean | null }[]) {
               </template></tbody>
             </table>
           </ClusterSection>
-          <ClusterSection data-section="events" :namespace="namespace" title="事件" :status="snapshot.events.status" :empty="snapshot.events.total === 0"
-            :summary="`共 ${snapshot.events.total ?? '—'} 条`">
-            <div class="events"><strong :class="{ warning: snapshot.events.warnings }">{{ snapshot.events.warnings ?? '—' }}</strong>
-              <div>Warning 事件<p class="muted text-xs">按事件条目统计，不累加重复次数。</p></div>
-            </div>
-          </ClusterSection>
+          <ClusterLogWindow ref="logWindow" :cluster-id="snapshot.cluster_id" :namespace="snapshot.namespace"
+            :pods="snapshot.pods.items" />
         </div>
         <ClusterNetwork :cluster-id="snapshot.cluster_id" :namespace="snapshot.namespace" />
       </div>
@@ -232,7 +247,7 @@ function readiness(rows: { ready: boolean | null }[]) {
 .actions, .control-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
 .control-actions .el-button { margin: 0; flex: 1; }
 .manage { color: var(--accent); font-weight: 550; font-size: .875rem; }
-.controls, .sections { display: grid; gap: 16px; }
+.controls, .overview-top, .workloads-stack { display: grid; gap: 16px; }
 .controls { padding: 18px 20px; margin-bottom: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; }
 .controls label { min-width: 0; display: grid; gap: 6px; color: var(--muted); font-size: .8125rem; }
 .controls .el-select { min-width: 0; }
@@ -240,22 +255,34 @@ function readiness(rows: { ready: boolean | null }[]) {
 .stamp, .notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .stamp { color: var(--muted); padding-inline: 4px; font-size: .8125rem; overflow-wrap: anywhere; }
 .notice { border-radius: var(--control-radius); padding: 12px 16px; background: var(--warning-soft); color: var(--warning); }
-.sections { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); align-items: start; }
+.overview-top { grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); align-items: stretch; }
+.workloads-stack { grid-template-columns: minmax(0, 1fr); }
 table { width: 100%; font-size: .875rem; text-align: left; }
-th, td { padding: 12px 8px; white-space: nowrap; }
+th, td { padding: 12px 10px; white-space: nowrap; }
 th { font-size: .8125rem; font-weight: 500; background: var(--soft); color: var(--muted); position: sticky; top: 0; }
 th:first-child, td:first-child { padding-left: 18px; width: 100%; overflow-wrap: anywhere; white-space: normal; }
 th:last-child, td:last-child { padding-right: 18px; text-align: right; }
 tr + tr { border-top: 1px solid var(--line); }
 .resource-link { color: var(--accent); cursor: pointer; text-align: left; overflow-wrap: anywhere; font-weight: 550; }
 .resource-link:hover, .resource-link[aria-expanded=true] { text-decoration: underline; }
+.log-jump {
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  background: var(--soft);
+  color: var(--accent);
+  font-size: .8rem;
+  font-weight: 550;
+  cursor: pointer;
+}
+.log-jump:hover { border-color: var(--accent); }
 td.detail:last-child { background: var(--soft); text-align: left; white-space: normal; }
 .detail > p { line-height: 1.8; }
 [data-ready="true"] { color: var(--success); }
 [data-ready="false"], .warning { color: var(--warning); }
-.events { display: flex; align-items: center; gap: 16px; padding: 18px 20px; }
-.events strong { font-size: 2rem; }
-@media (max-width: 1100px) { .sections { grid-template-columns: minmax(0, 1fr); } }
+.events { display: flex; align-items: center; gap: 16px; padding: 20px 22px; height: 100%; }
+.events strong { font-size: 2.25rem; }
+@media (max-width: 960px) { .overview-top { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 660px) {
   .controls { grid-template-columns: minmax(0, 1fr); padding: 16px; gap: 12px; }
   table { font-size: .8125rem; }
