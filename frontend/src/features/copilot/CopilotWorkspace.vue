@@ -14,7 +14,7 @@ const props = defineProps<ChatLink>();
 const emit = defineEmits<{ select: [id: string, replace?: boolean] }>();
 const { apps, hosts, errors, load, loading: loadingTargets } = useTargets(false);
 const {
-  sessions, active, draft, hostId, appId, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
+  sessions, active, draft, hostId, appId, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
   listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession, investigate,
   loadList, open, newChat, remove, send, decide, style, remember, progress, stopping, stopInvestigation,
 } = useConversation(props, (id, replace) => emit('select', id, replace));
@@ -125,6 +125,24 @@ const quality = computed(() => {
   };
 });
 const latestTask = computed(() => active.value?.messages.at(-1));
+const needsDatabaseReminder = computed(() => {
+  if (selectedDatabase.value || investigate.value) return '';
+  const latest = latestTask.value;
+  if (latest?.role !== 'assistant') return '';
+  if (latest.clarification && latest.memory_target?.database) {
+    return '上一条追问来自只读数据库，当前未选择数据库；请先在顶部「只读数据库」重新选择目标库后再回复。';
+  }
+  const text = latest.clarification?.question || latest.content;
+  if (/未选择只读数据库|没有可用的只读数据库|需要先选择只读数据库/.test(text)) {
+    return '当前未选择只读数据库，继续发送或点击追问选项仍无法查表；请先在顶部「只读数据库」中选择目标库。';
+  }
+  return '';
+});
+function focusDatabasePicker() {
+  const input = document.getElementById('copilot-database');
+  input?.scrollIntoView?.({ block: 'nearest' });
+  input?.focus();
+}
 function inspectProject() {
   if (busy.value || databaseKey.value || draft.value || targetChanged.value) return;
   draft.value = '分析本机 senvt-agent 项目源码';
@@ -242,6 +260,7 @@ function submit(event?: KeyboardEvent) {
           明细仅在本页临时显示。清除数据库后恢复主机和应用工具。
         </p>
         <p v-else-if="databaseState === 'ready' && !databases.length" class="muted text-sm">请在数据库管理中为 MySQL 或 PostgreSQL 连接填写默认库名，或点击“同步库名”。</p>
+        <p v-if="!selectedDatabase && databaseNotice" data-testid="database-reset-notice" role="status" class="text-sm text-[var(--warning)]">{{ databaseNotice }}</p>
         <p v-if="requiresNewSession" class="muted text-sm">目标绑定已变更，发送时会新建对话，原对话保留在历史记录中。</p>
         <p v-else-if="targetChanged" class="muted text-sm">目标变更将在发送后生效。历史审批仍对应原目标，请先核对。</p>
         <p v-if="unavailable && !loadingTargets" role="alert" class="text-[var(--danger)]">目标不可用，请重新选择主机或应用。</p>
@@ -260,7 +279,8 @@ function submit(event?: KeyboardEvent) {
         </div>
         <CopilotMessage v-for="message in active?.messages" :key="message.id" :message="message" :now="now"
           :aria-current="message.id === reviewTarget ? 'true' : undefined" :tabindex="message.id === reviewTarget ? -1 : undefined"
-          :current="message.id === active?.messages.at(-1)?.id" :busy="busy || !!failedId || !!targetChanged || !!deleting"
+          :current="message.id === active?.messages.at(-1)?.id && !(selectedDatabase && !investigate && message.memory_target?.database === false)"
+          :busy="busy || !!failedId || !!targetChanged || !!deleting"
           :deciding="deciding" @decide="decide" @answer="answerQuestion" @feedback="message.feedback = $event"
           @remember="memory = { source: $event }" @reference="memory = { referenceId: $event }" />
         <p v-if="reviewId && !reviewTarget && !loading && !failedId" role="status" class="muted text-sm">未找到指定回复，可在当前对话中查看其他消息。</p>
@@ -302,6 +322,11 @@ function submit(event?: KeyboardEvent) {
           </details>
           <button type="button" class="mode" aria-label="管理记忆" aria-haspopup="dialog" :disabled="busy || !!deleting"
             @click="memory = {}">管理记忆</button>
+        </div>
+        <div v-if="needsDatabaseReminder" data-testid="composer-database-reminder" role="status"
+          class="flex flex-wrap items-center justify-between gap-2 text-sm text-[var(--warning)]">
+          <span>{{ needsDatabaseReminder }}</span>
+          <button v-if="databases.length" type="button" class="text-[var(--accent)] hover:underline" @click="focusDatabasePicker">去顶部选库</button>
         </div>
         <div class="flex items-center gap-2">
           <el-input v-model="draft" data-testid="copilot-input" placeholder="输入问题或指令" aria-label="消息内容" :disabled="busy || !!failedId" @keydown.enter="submit" />

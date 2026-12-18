@@ -656,3 +656,13 @@ async def test_remote_client_cannot_read_copilot_data_or_invoke_database(chat, o
         assert (await remote.post(path + '/messages', json={'database_id': profile, 'content': '列出表'})).status_code == 403
         assert (await remote.get(path)).status_code == 403
     assert not model.requests
+
+
+def test_database_prompt_explains_inline_transient_table_location():
+    from types import SimpleNamespace
+    from app.copilot.database import DatabaseTurn
+
+    profile = SimpleNamespace(name='dong-mysql', engine='mysql', database='sip_terminal')
+    prompt = DatabaseTurn(SimpleNamespace(profile=profile)).prompt()
+    assert '本条回复下方' in prompt and '刷新' in prompt
+    assert '控制台单独展示' not in prompt

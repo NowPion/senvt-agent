@@ -73,10 +73,18 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const profiles = shallowRef<DatabaseProfile[]>([]);
   const databases = computed<DatabaseOption[]>(() => profiles.value.flatMap(profile =>
     investigate.value && profile.engine === 'redis' ? [{ ...profile, key: profile.id }] : databaseOptions(profile)));
-  watch(investigate, () => { databaseKey.value = ''; }, { flush: 'sync' });
+  const databaseNotice = ref('');
+  watch(databaseKey, value => { if (value) databaseNotice.value = ''; });
+  watch(investigate, () => {
+    if (databaseKey.value) databaseNotice.value = '切换排查模式后，已清空只读数据库选择；如需查库请重新在顶部选择。';
+    databaseKey.value = '';
+  }, { flush: 'sync' });
   const selectedDatabase = computed(() => databases.value.find(item => item.key === databaseKey.value));
   const databaseState = ref<'loading' | 'ready' | 'failed'>('loading');
-  watch([() => hostId.value || null, () => appId.value || null], () => { databaseKey.value = ''; }, { flush: 'sync' });
+  watch([() => hostId.value || null, () => appId.value || null], () => {
+    if (databaseKey.value) databaseNotice.value = '切换目标主机或关联应用后，已清空只读数据库选择；如需查表请重新在顶部选择。';
+    databaseKey.value = '';
+  }, { flush: 'sync' });
   const listError = ref('');
   const error = ref('');
   const listing = ref(false);
@@ -123,7 +131,12 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   async function open(id: string, sync = false) {
     const version = ++selection;
     if (!sync) {
+      const manualRefresh = active.value?.id === id;
+      const hadDatabase = !!databaseKey.value;
+      const hadResults = manualRefresh && !!active.value?.messages.some(message => !!message.query_results?.length);
       databaseKey.value = '';
+      databaseNotice.value = manualRefresh && (hadDatabase || hadResults)
+        ? '刷新对话不会保留只读数据库选择和查询明细；如需继续查表，请重新在顶部选择。' : '';
       if (active.value) active.value.messages = sessionMessages(active.value);
     }
     loading.value = true;
@@ -154,6 +167,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     investigate.value = false;
     hostId.value = appId.value = null;
     databaseKey.value = '';
+    databaseNotice.value = '';
   }
 
   void loadDatabases();
@@ -261,6 +275,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     const target = { host_id: hostId.value || null, app_id: appId.value || null };
     const key = databaseKey.value;
     const selected = selectedDatabase.value;
+    databaseNotice.value = '';
     sending.value = true;
     error.value = '';
     try {
@@ -282,7 +297,9 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       }
       const id = active.value.id;
       const latest = active.value.messages.at(-1);
-      const tracking = !localScan && (investigate.value || latest?.clarification || /综合排查|联合诊断|多维排查|全面排查/.test(text));
+      const answerClarification = !localScan && !!latest?.clarification
+        && !(selected && !investigate.value && latest.memory_target?.database === false);
+      const tracking = !localScan && (investigate.value || answerClarification || /综合排查|联合诊断|多维排查|全面排查/.test(text));
       const requestId = tracking ? globalThis.crypto?.randomUUID?.() : undefined;
       if (requestId) track(id, requestId);
       const answer = await api.sendCopilotMessage(id, {
@@ -292,7 +309,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
         ...(resumeId && { resume_id: resumeId }),
         ...(style.value !== 'default' && { style: style.value }),
         ...(remember.value && { remember: true }),
-        ...(!localScan && latest?.clarification && { clarification_id: latest.id }),
+        ...(answerClarification && { clarification_id: latest.id }),
         ...(selected?.available_databases && { database_name: selected.database }),
       });
       if (version !== selection) return;
@@ -352,7 +369,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   }
 
   return {
-    sessions, active, draft, hostId, appId, investigate, style, remember, databaseKey, databases, selectedDatabase, databaseState, loadDatabases,
+    sessions, active, draft, hostId, appId, investigate, style, remember, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
     listError, error, listing, loading, failedId, deleting, sending, deciding,
     busy, requiresNewSession, loadList, open, newChat, remove, send, decide, progress, stopping, stopInvestigation,
   };

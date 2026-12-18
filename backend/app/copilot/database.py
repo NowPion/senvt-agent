@@ -188,7 +188,7 @@ class DatabaseTurn:
 只问有哪些表时，使用一次空搜索。搜索按名称过滤，不是翻页。more 为真时说明范围，不能用反复搜索猜测总数。
 明确要用户信息时查用户实体表，不沿用订单表。只说 user_id 的信息且可能指订单或用户资料时，先询问要哪一种。
 多个 ID 按提问顺序分别等值查询。question_id_position 是匹配本轮提问的第几个 ID，从 1 开始。每个条件只查一次，0 行也是有效结果。
-以本轮工具结果为准。行明细由控制台单独展示，你只会收到摘要。简要说明实际结果，避免逐项复述参数、工具名和未要求的统计，不编造记录或把返回行数当成总量。
+以本轮工具结果为准。行明细会直接显示在本条回复下方的结果表中（仅当前页面临时可见，刷新后不保留），你只会收到摘要。简要说明实际结果并提示用户查看下方结果表，避免逐项复述参数、工具名和未要求的统计，不编造记录或把返回行数当成总量。
 无需查看主机或容器文件，不执行变更。若用户需要其他库，请提示切换只读数据库。'''
 
     def tools(self, question: str = '') -> list[BaseTool]:
@@ -247,7 +247,7 @@ class DatabaseTurn:
             tool('database_list_tables', query.Search, '在当前选定库中按名称片段列出普通表，返回 schema_name 与 table。'),
             tool('database_describe_table', query.Table, '查看指定表可读取、排序和筛选的字段及数据类型。'),
             *([] if no_total else [tool('database_count_rows', query.Count, '统计单表总数或符合一个条件的行数，condition.value 是字符串。')]),
-            tool('database_query_rows', Rows, '按 order 字段排序，默认降序取最新 10 行。最多 10 列、20 行，可选单个筛选条件。明细仅在界面显示。'),
+            tool('database_query_rows', Rows, '按 order 字段排序，默认降序取最新 10 行。最多 10 列、20 行，可选单个筛选条件。明细仅在当前回复下方临时显示。'),
         ]
 
     def audit(self, tool: BaseTool | None, args: dict[str, Any], *, for_model: bool = False) -> dict[str, Any]:
