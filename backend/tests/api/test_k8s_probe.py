@@ -398,6 +398,13 @@ async def test_network_projects_ports_and_ingress_backends_independently(console
     peer.pages[services, ''] = (403, {})
     second = (await http.post(endpoint, json={'namespace': 'orders'})).json()
     assert second['services']['status'] == 'forbidden' and second['ingresses']['status'] == 'ok'
+    peer.pages[services, ''] = page('Service', {'metadata': meta('headless'), 'spec': {'type': 'ClusterIP', 'ports': None}})
+    peer.pages[ingresses, ''] = 200, {'kind': 'IngressList', 'apiVersion': 'networking.k8s.io/v1', 'items': [
+        {'metadata': meta('empty-in'), 'spec': {'defaultBackend': None, 'rules': [{'host': 'hidden', 'http': None}, {'http': {'paths': None}}]}}]}
+    nullable = await http.post(endpoint, json={'namespace': 'orders'})
+    assert nullable.status_code == 200
+    assert nullable.json()['services']['items'] == [{'name': 'headless', 'type': 'ClusterIP', 'ports': []}]
+    assert nullable.json()['ingresses']['items'] == [{'name': 'empty-in', 'backends': []}]
 
 
 async def test_pod_logs_require_target_membership_and_never_follow_or_echo(console, peer):
@@ -422,6 +429,9 @@ async def test_pod_logs_require_target_membership_and_never_follow_or_echo(conso
     assert auth == 'Bearer demo-reader' and request.startswith(f'GET {path}?'.encode())
     assert params['container'] == ['web'] and params['previous'] == ['true'] and params['tailLines'] == ['20']
     assert 'follow' not in params and int(params['limitBytes'][0]) <= 65536
+    peer.pages[path, ''] = 200, b'2026-01-02T08:00:00.123456789+08:00 local offset\n'
+    offset = await http.post(endpoint, json=body)
+    assert offset.status_code == 200 and 'local offset' in offset.text
     for status, data in [(307, b'hidden'), (403, b'hidden'), (200, b'hidden' * 16000)]:
         peer.pages[path, ''] = status, data
         result = await http.post(endpoint, json=body)

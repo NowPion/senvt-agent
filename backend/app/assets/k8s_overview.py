@@ -141,24 +141,34 @@ def container_states(item) -> list[ContainerState]:
 def _network_item(kind, name, spec):
     if kind == 'Service':
         ports = []
-        for entry in spec.get('ports', []):
+        for entry in spec.get('ports') or []:
             number, protocol = entry['port'], entry.get('protocol', 'TCP')
             if type(number) is not int or not 1 <= number <= 65535 or protocol not in {'TCP', 'UDP', 'SCTP'}:
                 raise ValueError('Invalid service port')
             ports.append(f'{number}/{protocol}')
         return ServiceState(name=name, type=spec.get('type', 'ClusterIP'), ports=ports)
-    backends = [spec['defaultBackend']] if 'defaultBackend' in spec else []
-    for rule in spec.get('rules', []):
-        backends.extend(path['backend'] for path in rule.get('http', {}).get('paths', []))
+    default_backend = spec.get('defaultBackend')
+    backends = [default_backend] if isinstance(default_backend, dict) else []
+    for rule in spec.get('rules') or []:
+        if not isinstance(rule, dict):
+            continue
+        http = rule.get('http') or {}
+        for path in http.get('paths') or []:
+            if isinstance(path, dict) and isinstance(path.get('backend'), dict):
+                backends.append(path['backend'])
     targets = []
     for backend in backends:
         service = backend.get('service')
-        if not service:
+        if not isinstance(service, dict):
             continue
-        port = service['port'].get('name') or service['port'].get('number')
-        if not re.fullmatch(r'[a-z0-9][-a-z0-9]{0,62}', service['name']) or not re.fullmatch(r'[a-z0-9-]{1,63}', str(port)):
+        port_spec = service.get('port') or {}
+        port = port_spec.get('name') or port_spec.get('number')
+        svc_name = service.get('name')
+        if not isinstance(svc_name, str) or port is None:
             raise ValueError('Invalid ingress backend')
-        targets.append(f"{service['name']}:{port}")
+        if not re.fullmatch(r'[a-z0-9][-a-z0-9]{0,62}', svc_name) or not re.fullmatch(r'[a-z0-9-]{1,63}', str(port)):
+            raise ValueError('Invalid ingress backend')
+        targets.append(f'{svc_name}:{port}')
     return IngressState(name=name, backends=list(dict.fromkeys(targets)))
 
 

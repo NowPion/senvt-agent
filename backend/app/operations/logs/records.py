@@ -13,6 +13,7 @@ _ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 _CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
 _HEADERS = re.compile(r'''(?i)\b(?:authorization|(?:set-)?cookie|passphrase|x-auth-token)\b["']?\s*[:=].*''')
 _LEVEL = re.compile(r'\b(fatal|panic|critical|err(?:or)?|warn(?:ing)?|info|trace|debug)\b', re.I)
+_RFC3339 = re.compile(r'^(?P<head>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(?P<frac>\d{1,9}))?(?P<tz>Z|[+-]\d{2}:\d{2})$')
 _PRIORITY = ('error', 'error', 'error', 'error', 'warn', 'info', 'info', 'debug')
 
 
@@ -67,10 +68,13 @@ def docker_entry(raw: str) -> tuple[str, str, str] | None:
     # With --timestamps, application records on both stdout and stderr have a
     # Docker timestamp. Never surface unstructured SSH / Docker diagnostics.
     stamp, _, text = raw.partition(' ')
-    if not stamp.endswith('Z') or 'T' not in stamp or len(stamp) > 35:
+    parsed = _RFC3339.fullmatch(stamp)
+    if not parsed:
         return None
+    frac = parsed['frac']
+    normalized = f"{parsed['head']}.{frac[:6]}{parsed['tz']}" if frac else f"{parsed['head']}{parsed['tz']}"
     try:
-        when = datetime.fromisoformat(stamp)
+        when = datetime.fromisoformat(normalized)
     except ValueError:
         return None
     match = _LEVEL.search(text)
