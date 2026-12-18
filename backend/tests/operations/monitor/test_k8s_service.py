@@ -18,7 +18,7 @@ from app.operations.monitor import k8s_service as monitor
 from app.operations.monitor.k8s_models import K8sMonitorSample, K8sMonitorTarget
 
 
-def overview(cluster_id, namespace='orders', *, bad=False, restarts=0, status='ok', missing=False):
+def overview(cluster_id, namespace='orders', *, bad=False, restarts=0, status='ok', nodes_status='ok', missing=False):
     ready = None if missing else not bad
     return ClusterOverview(
         cluster_id=cluster_id, namespace=namespace, checked_at=utcnow(),
@@ -28,7 +28,7 @@ def overview(cluster_id, namespace='orders', *, bad=False, restarts=0, status='o
         ]},
         deployments={'status': 'ok', 'items': [{'name': 'web', 'desired': 2,
                                                 'ready': None if missing else (1 if bad else 2)}]},
-        nodes={'status': 'ok', 'items': [{'name': 'worker', 'ready': ready}]},
+        nodes={'status': nodes_status, 'items': [{'name': 'worker', 'ready': ready}] if nodes_status == 'ok' else []},
         events={'status': 'ok', 'total': 0, 'warnings': 0},
     )
 
@@ -58,6 +58,38 @@ def test_incomplete_or_unobserved_deployment_is_not_a_healthy_measurement():
     data.pods.items[0].phase = 'Failed'
     data.pods.items[0].ready = None
     assert monitor.project(data, {}).snapshot['pod_anomaly'] == 1
+    empty = ClusterOverview(
+        cluster_id=data.cluster_id, namespace='orders', checked_at=utcnow(),
+        pods={'status': 'ok', 'items': [{'name': 'job', 'phase': 'Succeeded', 'ready': False, 'restarts': 0}]},
+        deployments={'status': 'ok', 'items': []}, nodes={'status': 'ok', 'items': [{'name': 'w', 'ready': True}]},
+        events={'status': 'ok', 'total': 0, 'warnings': 0},
+    )
+    assert monitor.project(empty, {}).snapshot['pod_restart_growth'] == 0
+    assert monitor.project(empty, {'api': 2}).snapshot['pod_restart_growth'] is None
+
+
+async def test_optional_node_denial_does_not_fire_collection_or_block_namespace_recovery(rig, db_session):
+    await monitor.configure(db_session, rig.cluster, 'orders', True)
+    await tick(rig, bad=True, nodes_status='forbidden')
+    await tick(rig, bad=True, nodes_status='forbidden')
+    active = await incidents(rig)
+    assert set(active) == {f'{rig.cluster}:orders:pod_anomaly', f'{rig.cluster}:orders:deployment_replicas'}
+    await tick(rig, bad=False, nodes_status='forbidden')
+    await tick(rig, bad=False, nodes_status='forbidden')
+    resolved = await incidents(rig)
+    assert set(resolved) == set(active)
+    assert all(row.state == IncidentState.RESOLVED for row in resolved.values())
+    # Real node permission loss still prevents an active node_not_ready alert from falsely resolving.
+    await tick(rig, bad=True, nodes_status='ok')
+    await tick(rig, bad=True, nodes_status='ok')
+    node_key = f'{rig.cluster}:orders:node_not_ready'
+    assert (await incidents(rig))[node_key].state == IncidentState.ESCALATED
+    await tick(rig, bad=False, nodes_status='forbidden')
+    await tick(rig, bad=False, nodes_status='forbidden')
+    after = await incidents(rig)
+    assert after[node_key].state == IncidentState.ESCALATED
+    assert after[f'{rig.cluster}:orders:pod_anomaly'].state == IncidentState.RESOLVED
+    assert f'{rig.cluster}:orders:collection' not in after
 
 
 @pytest.fixture

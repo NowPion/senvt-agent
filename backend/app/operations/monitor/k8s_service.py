@@ -84,7 +84,7 @@ def project(data: ClusterOverview, previous: dict[str, int]) -> K8sMonitorSample
                   else p.restarts > previous[p.name] for p in running]
         if set(previous) - {p.name for p in running}:
             growth.append(None)
-        snapshot['pod_restart_growth'] = _count(growth) if growth else None
+        snapshot['pod_restart_growth'] = _count(growth) if growth else 0
     if deployments == 'ok':
         short = [None if d.desired is None or d.ready is None or d.observed is False else d.ready < d.desired
                  for d in data.deployments.items]
@@ -197,9 +197,19 @@ async def _signal(session: AsyncSession, sample: K8sMonitorSample, cluster: Asse
     states = {state.rule: state for state in await session.scalars(select(K8sMonitorAlertState).where(
         K8sMonitorAlertState.cluster_id == sample.cluster_id, K8sMonitorAlertState.namespace == sample.namespace,
     ))}
+    # Cluster-level nodes permission is optional for namespace-scoped diagnostic readers.
+    nodes_optional_gap = (
+        sample.status == 'partial'
+        and sample.error is None
+        and sample.pods_status == 'ok'
+        and sample.deployments_status == 'ok'
+        and sample.events_status == 'ok'
+        and sample.nodes_status in {'forbidden', 'unconfirmed'}
+    )
+    collection_failed = sample.status != 'ok' and not nodes_optional_gap
     for rule, label in {**RULES, 'collection': '集群采集异常'}.items():
-        count = int(sample.status != 'ok') if rule == 'collection' else sample.snapshot[rule]
-        if rule != 'collection' and sample.status != 'ok' and not count:
+        count = int(collection_failed) if rule == 'collection' else sample.snapshot[rule]
+        if rule != 'collection' and collection_failed and not count:
             count = None
         state = states.get(rule)
         if state is None:

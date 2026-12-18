@@ -122,6 +122,50 @@ describe('Kubernetes 只读总览', () => {
     expect(page.text()).not.toContain('shop:80');
   });
 
+  it('巡检面板只读取历史，手动采样不打开定时巡检，启用需确认', async () => {
+    const { page, fetcher } = await render();
+    const path = '/api/v1/monitor/k8s/alpha/orders';
+    const scope = { cluster_id: 'alpha', namespace: 'orders' };
+    const config = { ...scope, enabled: false, interval_seconds: 60, next_due: null, running: false };
+    fetcher.mockResolvedValueOnce(Response.json({ ...config, samples: [] }));
+    await page.get('[aria-label="集群巡检"]').trigger('click');
+    await flushPromises();
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([base, path]);
+    expect(page.text()).toContain('定时巡检未启用');
+    fetcher.mockResolvedValueOnce(Response.json({ ...scope, sampled_at: snapshot.checked_at, manual: true, status: 'partial',
+      pods_status: 'ok', deployments_status: 'ok', nodes_status: 'forbidden', events_status: 'ok',
+      snapshot: { pod_anomaly: 2, deployment_replicas: 1, node_not_ready: null, pod_restart_growth: null } }));
+    await page.get('[aria-label="立即巡检"]').trigger('click');
+    await flushPromises();
+    expect(fetcher.mock.calls[2][0]).toBe(`${path}/sample`);
+    expect(fetcher.mock.calls[2][1]?.method).toBe('POST');
+    expect(page.text()).toContain('节点未授权');
+    expect(page.get('[aria-label="巡检记录"]').text()).toContain('—');
+    await page.get('[aria-label="启用定时巡检"]').trigger('click');
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    fetcher.mockResolvedValueOnce(Response.json({ ...config, enabled: true }));
+    await page.get('[aria-label="确认启用"]').trigger('click');
+    await flushPromises();
+    expect(fetcher.mock.calls[3]).toMatchObject([path, { method: 'PUT', body: '{"enabled":true}' }]);
+    expect(page.text()).toContain('每 60 秒');
+  });
+
+  it('告警链接只读目标历史，目标切换会取消请求且不误启巡检', async () => {
+    const { page, router, fetcher } = await render();
+    let deliver!: (value: Response) => void;
+    fetcher.mockReturnValueOnce(new Promise(resolve => { deliver = resolve; }));
+    await router.push('/k8s?clusterId=alpha&namespace=orders&panel=monitor');
+    await flushPromises();
+    expect(fetcher.mock.calls[1][0]).toBe('/api/v1/monitor/k8s/alpha/orders');
+    await router.push('/k8s?clusterId=beta&namespace=stage');
+    await flushPromises();
+    expect(fetcher.mock.calls[1][1]?.signal?.aborted).toBe(true);
+    deliver(Response.json({ enabled: true, interval_seconds: 123, samples: [] }));
+    await flushPromises();
+    expect(page.text()).not.toContain('每 123 秒');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
   it('切换目标后隔离迟到结果，刷新失败不会留下旧数据', async () => {
     const { page, fetcher, router, read } = await render();
     let deliver!: (value: Response) => void;

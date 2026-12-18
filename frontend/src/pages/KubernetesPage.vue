@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { api } from '../app/api';
 import ClusterSection from '../features/assets/ClusterSection.vue';
 import ClusterNetwork from '../features/assets/ClusterNetwork.vue';
+import ClusterInspection from '../features/assets/ClusterInspection.vue';
 import PodDetail from '../features/assets/PodDetail.vue';
 import DiagnosticTokenDialog from '../features/assets/DiagnosticTokenDialog.vue';
 import type { ClusterOverview, K8sClusterRead } from '../features/assets/types';
@@ -35,6 +36,12 @@ const authenticationFailed = computed(() => {
   return s && [s.pods, s.deployments, s.events, s.nodes].some(section => section.status === 'unauthenticated');
 });
 
+const inspect = computed(() => route.query.panel === 'monitor' && !!route.query.clusterId && !!route.query.namespace);
+function toggleInspection() {
+  if (!selected.value || !namespace.value) return;
+  void router.replace({ name: 'k8s', query: { clusterId: selected.value.id, namespace: namespace.value,
+    panel: inspect.value ? undefined : 'monitor' } });
+}
 const openPod = ref('');
 const openDeployment = ref('');
 function clear() {
@@ -128,10 +135,17 @@ function readiness(rows: { ready: boolean | null }[]) {
             <el-option v-for="ns in selected?.allowed_namespaces" :key="ns" :value="ns" :label="ns" />
           </el-select>
         </label>
-        <el-button type="primary" aria-label="读取总览" :disabled="!selected || !namespace || !!pending" :loading="!!pending" @click="read">
-          {{ pending ? '读取中' : snapshot || error ? '重新读取' : '读取总览' }}
-        </el-button>
+        <div class="control-actions">
+          <el-button type="primary" aria-label="读取总览" :disabled="!selected || !namespace || !!pending" :loading="!!pending" @click="read">
+            {{ pending ? '读取中' : snapshot || error ? '重新读取' : '读取总览' }}
+          </el-button>
+          <el-button aria-label="集群巡检" :aria-expanded="inspect" :disabled="!selected || !namespace" @click="toggleInspection">
+            {{ inspect ? '收起巡检' : '集群巡检' }}
+          </el-button>
+        </div>
       </div>
+      <ClusterInspection v-if="inspect && selected && namespace" :key="`${selected.id}/${namespace}`"
+        :cluster-id="selected.id" :name="selected.name" :namespace="namespace" />
       <p v-if="!selected || !namespace" class="panel empty-state" role="alert">链接中的集群或命名空间不可用，请重新选择。</p>
       <p v-else-if="pending" class="panel empty-state" role="status">正在读取 {{ selected.name }} 的 {{ namespace }} 命名空间…</p>
       <p v-else-if="error" class="panel empty-state" role="alert">{{ error }}</p>
@@ -213,6 +227,8 @@ function readiness(rows: { ready: boolean | null }[]) {
 </template>
 
 <style scoped>
+.actions, .control-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.control-actions .el-button { margin: 0; flex: 1; }
 .manage { color: var(--accent); font-weight: 550; font-size: .875rem; }
 .controls, .sections { display: grid; gap: 16px; }
 .controls { padding: 18px 20px; margin-bottom: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; }
