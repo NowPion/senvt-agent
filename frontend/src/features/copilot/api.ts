@@ -27,6 +27,7 @@ export const copilotApi = {
     host_id?: string | null;
     app_id?: string | null;
     cluster_id?: string | null;
+    namespace?: string | null;
   }) => request<CopilotSessionRead>('/api/v1/copilot/sessions', { method: 'POST', body: JSON.stringify(payload) }),
   getCopilotSession: (sessionId: string) => request<CopilotSessionDetailRead>(`/api/v1/copilot/sessions/${sessionId}`),
   updateCopilotFeedback: (sessionId: string, messageId: string, payload: { feedback: FeedbackValue }) =>
@@ -45,6 +46,8 @@ export const copilotApi = {
     content: string;
     host_id?: string | null;
     app_id?: string | null;
+    cluster_id?: string | null;
+    namespace?: string;
     database_id?: string;
     database_name?: string;
     clarification_id?: string;

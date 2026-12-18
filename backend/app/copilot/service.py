@@ -32,7 +32,7 @@ from app.copilot.clarification import (
     ASK_RULE, ASK_TOOL, Clarification, ask_user, interruption, missing_detail, pending_context, resume_question, saved_question,
 )
 from app.copilot.database import DATABASE_GUIDE, DatabaseTurn, QueryResult, ambiguous_user_followup, needs_database
-from app.copilot.kubernetes import ClusterScope, IncompleteOverview, diagnostic_error, validate_namespace
+from app.copilot.kubernetes import ClusterScope, diagnostic_error, validate_namespace
 from app.copilot.models import CopilotClusterTarget, CopilotEvaluation, CopilotMessage, CopilotSession
 from app.db import required, utcnow
 from app.deployments.models import Application
@@ -711,7 +711,7 @@ class CopilotService:
 
             async def invoke(tool, args):
                 if cluster and args:
-                    raise IncompleteOverview('工具参数无效，未执行。当前集群工具只接受无参数调用。')
+                    raise ValueError('工具参数无效，未执行。当前集群工具只接受无参数调用。')
                 if tool.name in host_tools:
                     return await turn.invoke(tool, args)
                 return await tool.ainvoke(args)

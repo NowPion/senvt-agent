@@ -172,7 +172,7 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
                     observe(name if tool else 'unknown', success, detail, duration)
 
                 async def invoke(tool, args):
-                    if step.role == 'k8s' and args:
+                    if step.role in {'k8s', 'prometheus'} and args:
                         raise ValueError('集群只读工具不接受模型参数')
                     return await tool.ainvoke(args)
 

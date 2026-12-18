@@ -101,9 +101,11 @@ function readiness(rows: { ready: boolean | null }[]) {
         <h1>Kubernetes 总览</h1>
         <p>用诊断身份按需读取一次，不自动刷新。</p>
       </div>
-        <RouterLink v-if="selected && namespace" class="manage" :aria-label="`在运维助手中排查 ${selected.name} ${namespace}`"
-          :to="{ name: 'workbench', query: { mode: 'copilot', new: '1', clusterId: selected.id, namespace } }">在运维助手中排查</RouterLink>
+      <div class="actions">
+        <RouterLink v-if="selected && namespace" class="manage" aria-label="在运维助手中排查"
+          :to="{ path: '/workbench', query: { mode: 'copilot', new: '1', clusterId: selected.id, namespace } }">在运维助手中排查</RouterLink>
         <RouterLink class="manage" to="/assets?tab=k8s">管理集群</RouterLink>
+      </div>
     </header>
     <div v-if="loading" class="panel empty-state" role="status">正在加载集群列表…</div>
     <div v-else-if="listError" class="panel empty-state space-y-3" role="alert">

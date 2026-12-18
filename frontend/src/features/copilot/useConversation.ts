@@ -45,6 +45,8 @@ export interface ChatLink {
   sessionId: string;
   messageId?: string;
   hostId: string;
+  clusterId?: string;
+  namespace?: string;
   prompt: string;
   fresh: boolean;
 }
@@ -56,6 +58,11 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const hostId = ref<string | null>(null);
   const appId = ref<string | null>(null);
   const databaseKey = ref('');
+  const clusterId = ref<string | null>(null);
+  const namespace = ref<string | null>(null);
+  const clusterMode = computed(() => !!clusterId.value || !!namespace.value);
+  const clusterError = ref('');
+  const clusterName = ref('');
   const investigate = ref(false);
   const style = ref<'brief' | 'detailed' | 'default'>('default');
   const remember = ref(false);
@@ -74,6 +81,13 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const databases = computed<DatabaseOption[]>(() => profiles.value.flatMap(profile =>
     investigate.value && profile.engine === 'redis' ? [{ ...profile, key: profile.id }] : databaseOptions(profile)));
   const databaseNotice = ref('');
+  watch(() => clusterMode.value, value => {
+    if (value) {
+      hostId.value = null;
+      appId.value = null;
+      databaseKey.value = '';
+    }
+  }, { flush: 'sync' });
   watch(databaseKey, value => { if (value) databaseNotice.value = ''; });
   watch(investigate, () => {
     if (databaseKey.value) databaseNotice.value = '切换排查模式后，已清空只读数据库选择；如需查库请重新在顶部选择。';
@@ -98,7 +112,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   // a cluster, requires a fresh session so the server cannot reuse the old target.
   const requiresNewSession = computed(() => !!active.value && (
     (!!active.value.host_id && !hostId.value) || (!!active.value.app_id && !appId.value) ||
-    (!!active.value.cluster_id && appId.value !== active.value.app_id)
+    (!!active.value.cluster_id && (clusterId.value !== active.value.cluster_id || namespace.value !== active.value.namespace))
   ));
   let selection = 0;
   let listVersion = 0;
@@ -272,7 +286,9 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     const text = draft.value.trim();
     if (!text || busy.value || failedId.value) return;
     const version = selection;
-    const target = { host_id: hostId.value || null, app_id: appId.value || null };
+    const target = clusterMode.value
+      ? { cluster_id: clusterId.value, namespace: namespace.value, host_id: null, app_id: null }
+      : { host_id: hostId.value || null, app_id: appId.value || null };
     const key = databaseKey.value;
     const selected = selectedDatabase.value;
     databaseNotice.value = '';
@@ -304,7 +320,8 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       if (requestId) track(id, requestId);
       const answer = await api.sendCopilotMessage(id, {
         ...(requestId && { request_id: requestId }),
-        content: text, ...target, ...(selected && { database_id: selected.id }),
+        content: text, ...target,
+        ...(!clusterMode.value && selected && { database_id: selected.id }),
         ...(localScan ? { mode: 'project' as const } : investigate.value && { mode: 'investigate' as const }),
         ...(resumeId && { resume_id: resumeId }),
         ...(style.value !== 'default' && { style: style.value }),
@@ -369,7 +386,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   }
 
   return {
-    sessions, active, draft, hostId, appId, investigate, style, remember, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
+    sessions, active, draft, hostId, appId, clusterId, namespace, clusterName, clusterMode, clusterError, investigate, style, remember, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
     listError, error, listing, loading, failedId, deleting, sending, deciding,
     busy, requiresNewSession, loadList, open, newChat, remove, send, decide, progress, stopping, stopInvestigation,
   };

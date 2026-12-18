@@ -236,6 +236,10 @@ async def test_prometheus_is_cluster_bound_namespace_filtered_and_numeric_only(c
     assert chat['tool_runs'][0]['succeeded'] and '7' in chat['tool_runs'][0]['output']
     c.model.args = {'query': 'private-promql'}
     assert not (await ask(c, path))['tool_runs'][0]['succeeded'] and len(c.prometheus) == 2
+    c.model.roles = ['prometheus']
+    c.model.args = {'namespace': 'blue'}
+    rejected = await ask(c, path, mode='investigate')
+    assert rejected['task']['status'] == 'partial' and len(c.prometheus) == 2
     c.model.args = {}
     for status, samples in [(302, c.samples), (403, c.samples), (200, []), (200, [{'metric': {}, 'value': [1, 'NaN']}])]:
         c.status, c.samples = status, samples
