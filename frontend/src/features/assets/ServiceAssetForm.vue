@@ -33,7 +33,7 @@ const valid = computed(() => {
 const summary = computed(() => {
   switch (props.kind) {
     case 'registries': return `${name.value} · ${registry.url} · ${registry.username}`;
-    case 'k8s': return `${name.value} · ${cluster.env.toUpperCase()} · ${namespaces.value.join(', ')} · ${cluster.executor ? '含执行凭证' : '仅诊断'}`;
+    case 'k8s': return `${name.value} · ${cluster.env.toUpperCase()} · ${namespaces.value.join(', ')} · ${cluster.executor.trim() ? '含执行凭据' : '仅诊断'}`;
     case 'prom': return `${name.value} · ${source.url}`;
     case 'webhooks': return `${name.value} · ${providers[webhook.provider]}`;
   }
@@ -49,7 +49,7 @@ async function save() {
     case 'k8s':
       await api.createK8sCluster({
         name: label, env: cluster.env, allowed_namespaces: namespaces.value,
-        diagnostic_kubeconfig: cluster.diagnostic, executor_kubeconfig: cluster.executor || null,
+        diagnostic_kubeconfig: cluster.diagnostic, executor_kubeconfig: cluster.executor.trim() || null,
       });
       cluster.diagnostic = '';
       cluster.executor = '';
@@ -88,9 +88,11 @@ async function save() {
       <el-form-item label="只读诊断 Kubeconfig" required>
         <el-input v-model="cluster.diagnostic" type="textarea" :rows="4" :spellcheck="false" autocomplete="off" />
       </el-form-item>
+      <p class="muted text-xs mb-3">请用 RBAC 限制诊断账号的权限，不要使用 K3s 管理员配置。填写后端可达、证书匹配的 HTTPS 地址，使用内嵌 CA 和令牌或客户端证书。</p>
       <el-form-item label="执行 Kubeconfig（可选）">
         <el-input v-model="cluster.executor" type="textarea" :rows="4" :spellcheck="false" autocomplete="off" />
       </el-form-item>
+      <p class="muted text-xs mb-4">留空时禁止发布和执行变更。保存不会自动连接，请在列表中检查连接与权限。</p>
     </template>
     <template v-else-if="kind === 'prom'">
       <el-form-item label="数据源地址" required><el-input v-model="source.url" /></el-form-item>

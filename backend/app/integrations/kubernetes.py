@@ -7,22 +7,45 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import yaml
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from kubernetes_asyncio import client
 
 
 def inline_kubeconfig(raw: str) -> dict:
-    config = yaml.safe_load(raw)
+    try:
+        return _current_context(yaml.safe_load(raw))
+    except (TypeError, ValueError, LookupError, AttributeError, RecursionError, yaml.YAMLError, UnsupportedAlgorithm):
+        # YAML and certificate errors can contain credential material.
+        raise ValueError('Invalid or unsupported inline Kubernetes configuration') from None
+
+
+def _current_context(config: dict) -> dict:
     def entry(section, key, name):
         return next((item[key] for item in config[section] if item['name'] == name), {})
     ctx = entry('contexts', 'context', config['current-context'])
     cluster = entry('clusters', 'cluster', ctx['cluster'])
     user = entry('users', 'user', ctx['user'])
-    if urlsplit(cluster['server']).scheme != 'https' or cluster.get('insecure-skip-tls-verify'):
-        raise ValueError('Kubernetes API requires verified TLS')
+    endpoint = urlsplit(cluster['server'])
+    if (endpoint.scheme != 'https' or not endpoint.hostname or endpoint.port == 0 or endpoint.username is not None
+            or endpoint.fragment or endpoint.query or cluster.get('insecure-skip-tls-verify')):
+        raise ValueError('Kubernetes API requires verified HTTPS without embedded credentials')
     if set(user) - {'token', 'client-certificate-data', 'client-key-data'} or 'certificate-authority' in cluster:
         raise ValueError('Supply inline token or certificate credentials')
-    if not user.get('token') and not (user.get('client-certificate-data') and user.get('client-key-data')):
-        raise ValueError('Missing Kubernetes credentials')
+    if 'token' in user and (not isinstance(user['token'], str) or not user['token'] or any(c.isspace() for c in user['token'])):
+        raise ValueError('Invalid Kubernetes token')
+    if 'tls-server-name' in cluster:
+        name = cluster['tls-server-name']
+        if not isinstance(name, str) or not name or any(c.isspace() for c in name):
+            raise ValueError('Invalid TLS server name')
+    if 'certificate-authority-data' in cluster:
+        if not base64.b64decode(cluster['certificate-authority-data'], validate=True):
+            raise ValueError('Empty CA data')
+    if 'token' not in user or 'client-certificate-data' in user or 'client-key-data' in user:
+        if not base64.b64decode(user['client-certificate-data'], validate=True):
+            raise ValueError('Empty client certificate')
+        # Reject encrypted keys before OpenSSL can request a password on stdin.
+        load_pem_private_key(base64.b64decode(user['client-key-data'], validate=True), password=None)
     return {'apiVersion': 'v1', 'kind': 'Config', 'current-context': 'managed',
             'contexts': [{'name': 'managed', 'context': {'cluster': 'managed', 'user': 'managed'}}],
             'clusters': [{'name': 'managed', 'cluster': {k: v for k, v in cluster.items() if k in {'server', 'certificate-authority-data', 'tls-server-name'}}}],

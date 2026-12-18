@@ -328,6 +328,59 @@
         }
       }
     },
+    "/api/v1/assets/k8s-clusters/{cluster_id}/probe": {
+      "post": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Probe K8S Cluster",
+        "operationId": "probe_k8s_cluster_api_v1_assets_k8s_clusters__cluster_id__probe_post",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProbeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeReport"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/assets/k8s-clusters/{cluster_id}": {
       "delete": {
         "tags": [
@@ -2345,6 +2398,10 @@
             "format": "uuid",
             "title": "Id"
           },
+          "executor_configured": {
+            "type": "boolean",
+            "title": "Executor Configured"
+          },
           "secret_masked": {
             "type": "string",
             "const": "******",
@@ -2357,7 +2414,8 @@
         "required": [
           "name",
           "env",
-          "id"
+          "id",
+          "executor_configured"
         ],
         "title": "K8sClusterRead"
       },
@@ -2897,6 +2955,82 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "AccessCheck": {
+        "properties": {
+          "verb": {
+            "type": "string",
+            "enum": [
+              "list",
+              "get",
+              "delete",
+              "create",
+              "patch"
+            ],
+            "title": "Verb"
+          },
+          "resource": {
+            "type": "string",
+            "title": "Resource"
+          },
+          "allowed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "verb",
+          "resource",
+          "allowed"
+        ],
+        "title": "AccessCheck"
+      },
+      "ProbeRequest": {
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$",
+            "title": "Namespace"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "namespace"
+        ],
+        "title": "ProbeRequest"
+      },
+      "ProbeReport": {
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$",
+            "title": "Namespace"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/AccessCheck"
+            },
+            "type": "array",
+            "title": "Checks"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "namespace",
+          "checks"
+        ],
+        "title": "ProbeReport"
       }
     }
   }

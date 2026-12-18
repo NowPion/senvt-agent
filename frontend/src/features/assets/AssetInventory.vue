@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef } from 'vue';
 import { api } from '../../app/api';
 import { categories, type AssetKind, type useAssets } from './useAssets';
+import ClusterProbe from './ClusterProbe.vue';
 import type { HostRead, RegistryRead, K8sClusterRead, DatasourceRead, AlertWebhookRead } from './types';
 
 type Asset = HostRead | RegistryRead | K8sClusterRead | DatasourceRead | AlertWebhookRead;
@@ -22,6 +23,7 @@ const rows = computed<Asset[]>(() => {
 const actionNames = { probe: '连通探测', test: '发送测试通知', remove: '删除' };
 type Action = keyof typeof actionNames;
 const pending = shallowRef<{ row: Asset; action: Action }>();
+const checking = shallowRef<K8sClusterRead>();
 const working = ref(false);
 const result = ref('');
 const failed = ref(false);
@@ -96,6 +98,9 @@ async function apply() {
             <h3 class="text-sm font-semibold">{{ row.name }}</h3>
             <el-tag v-if="'env' in row" size="small" type="info">{{ row.env.toUpperCase() }}</el-tag>
             <el-tag v-if="'ip' in row" size="small" effect="plain" type="info">{{ row.host_key_fingerprint ? '已记录指纹' : '待探测' }}</el-tag>
+            <el-tag v-if="'allowed_namespaces' in row" size="small" effect="plain" type="info">
+              {{ row.executor_configured ? '已配执行凭据' : '仅诊断' }}
+            </el-tag>
             <el-tag v-if="'provider' in row" size="small" effect="plain" type="info">{{ row.enabled ? '已启用' : '未启用' }}</el-tag>
           </div>
           <p v-if="'ip' in row" class="muted mono text-xs">{{ row.username }}@{{ row.ip }}:{{ row.port }}</p>
@@ -113,11 +118,13 @@ async function apply() {
             <a class="text-[var(--accent)] mr-1" :href="`/hosts?hostId=${encodeURIComponent(row.id)}`">主机运维</a>
             <el-button :disabled="working" @click="pending = { action: 'probe', row }">连通探测</el-button>
           </template>
+          <el-button v-if="'allowed_namespaces' in row" :disabled="working" aria-haspopup="dialog" @click="checking = row">检查连接与权限</el-button>
           <el-button v-if="'provider' in row" :disabled="working" @click="pending = { action: 'test', row }">发送测试</el-button>
           <el-button text type="danger" :disabled="working" @click="pending = { action: 'remove', row }">删除</el-button>
         </div>
       </article>
     </template>
+    <ClusterProbe v-if="checking" :key="checking.id" :cluster="checking" @close="checking = undefined" />
     <el-dialog v-if="pending" :model-value="true" :title="`确认${actionNames[pending.action]}`" width="min(440px, 94vw)"
       :show-close="!working" :close-on-click-modal="false" :close-on-press-escape="!working" @close="pending = undefined">
       <p class="mb-2 break-all">{{ title }} · <strong>{{ pending.row.name }}</strong>

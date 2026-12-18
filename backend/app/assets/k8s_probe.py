@@ -1,0 +1,89 @@
+"""Ask only about the authenticated principal's permissions, never touch workloads."""
+import asyncio
+import json
+from typing import Literal
+
+from app.assets.schemas import DTO, Namespace
+from app.integrations.kubernetes import kube_api
+
+
+class ProbeRequest(DTO):
+    namespace: Namespace
+
+
+class AccessCheck(DTO):
+    verb: Literal['list', 'get', 'delete', 'create', 'patch']
+    resource: str
+    allowed: bool | None
+
+
+class ProbeReport(DTO):
+    namespace: Namespace
+    checks: list[AccessCheck]
+
+
+class ReviewFailed(Exception):
+    pass
+
+
+_CHECKS = (
+    ('list', 'pods'), ('get', 'pods/log'), ('list', 'events'), ('list', 'deployments'),
+    ('delete', 'pods'), ('create', 'pods/exec'), ('patch', 'deployments'), ('patch', 'deployments/scale'),
+)
+_TIMEOUT = 12
+_REVIEW = '/apis/authorization.k8s.io/v1/selfsubjectaccessreviews'
+
+
+def _decision(review: dict) -> bool | None:
+    if (not isinstance(review, dict) or review.get('kind') != 'SelfSubjectAccessReview'
+            or review.get('apiVersion') != 'authorization.k8s.io/v1'):
+        raise ReviewFailed('Kubernetes API 未返回有效的权限自查结果')
+    status = review.get('status')
+    if not isinstance(status, dict) or status.get('evaluationError'):
+        return None
+    allowed = status.get('allowed')
+    if not isinstance(allowed, bool) or (allowed and status.get('denied')):
+        return None
+    return allowed
+
+
+async def _review(api, namespace, verb, target):
+    resource, _, subresource = target.partition('/')
+    attributes = {'namespace': namespace, 'verb': verb, 'resource': resource,
+                  'group': 'apps' if resource == 'deployments' else ''}
+    if subresource:
+        attributes['subresource'] = subresource
+    body = {'apiVersion': 'authorization.k8s.io/v1', 'kind': 'SelfSubjectAccessReview',
+            'spec': {'resourceAttributes': attributes}}
+    # Use the client's verified TLS session directly: disallow redirects and never log the raw response.
+    cfg = api.configuration
+    headers = {'Accept': 'application/json', 'Accept-Encoding': 'identity'}
+    await api.update_params_for_auth(headers, [], ['BearerToken'])
+    async with api.rest_client.pool_manager.post(
+        cfg.host.rstrip('/') + _REVIEW, json=body, headers=headers, allow_redirects=False,
+        server_hostname=cfg.tls_server_name, auto_decompress=False,
+    ) as response:
+        if response.status == 401:
+            raise ReviewFailed('集群已响应，但诊断身份认证失败，请检查凭据及有效期')
+        if response.status == 403:
+            raise ReviewFailed('集群已响应，但拒绝权限自查，请核对诊断身份的 SelfSubjectAccessReview 权限')
+        if response.status not in {200, 201}:
+            raise ReviewFailed('Kubernetes API 未接受权限自查，请核对服务地址与集群状态')
+        payload = bytearray()
+        async for chunk in response.content.iter_chunked(8192):
+            if len(payload) + len(chunk) > 65536:
+                raise ReviewFailed('Kubernetes API 权限自查响应过大')
+            payload.extend(chunk)
+        try:
+            return _decision(json.loads(payload))
+        except (ValueError, RecursionError):
+            raise ReviewFailed('Kubernetes API 未返回有效的权限自查结果') from None
+
+
+async def probe_access(raw: str, namespace: str) -> ProbeReport:
+    checks = []
+    async with asyncio.timeout(_TIMEOUT), kube_api(raw) as api:
+        for verb, resource in _CHECKS:
+            allowed = await _review(api, namespace, verb, resource)
+            checks.append(AccessCheck(verb=verb, resource=resource, allowed=allowed))
+    return ProbeReport(namespace=namespace, checks=checks)

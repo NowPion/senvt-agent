@@ -12,7 +12,19 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from kubernetes_asyncio import client
 import pytest
 
-from app.integrations.kubernetes import kube_api, pem_descriptor
+from app.integrations.kubernetes import inline_kubeconfig, kube_api, pem_descriptor
+
+
+def test_unsupported_encrypted_client_key_is_rejected_without_openssl_prompt():
+    cert, _ = identity()
+    key = ec.generate_private_key(ec.SECP256R1())
+    for fmt in (serialization.PrivateFormat.PKCS8, serialization.PrivateFormat.TraditionalOpenSSL):
+        encrypted = key.private_bytes(serialization.Encoding.PEM, fmt, serialization.BestAvailableEncryption(os.urandom(16)))
+        config = kubeconfig({'server': 'https://cluster.test'}, {
+            'client-certificate-data': encoded(cert), 'client-key-data': encoded(encrypted),
+        })
+        with pytest.raises(ValueError):
+            inline_kubeconfig(config)
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows named pipe')

@@ -36,7 +36,19 @@ export interface K8sClusterRead {
   name: string;
   env: EnvironmentType;
   allowed_namespaces: string[];
+  executor_configured: boolean;
   secret_masked: '******';
+}
+
+export interface ClusterAccessCheck {
+  verb: 'get' | 'list' | 'create' | 'delete' | 'patch';
+  resource: string;
+  allowed: boolean | null;
+}
+
+export interface ClusterProbeReport {
+  namespace: string;
+  checks: ClusterAccessCheck[];
 }
 
 export interface DatasourceRead {
