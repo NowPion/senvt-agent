@@ -14,6 +14,7 @@ describe('运维人员保存的链接', () => {
     ['/alerts?tab=deliveries', 'alerts', 'tab', 'deliveries'],
     ['/projects?appId=orders', 'projects', 'appId', 'orders'],
     ['/assets?tab=webhooks', 'assets', 'tab', 'webhooks'],
+    ['/k8s?clusterId=local&namespace=orders', 'k8s', 'clusterId', 'local'],
     ['/databases?connectionId=orders', 'databases', 'connectionId', 'orders'],
     ['/automation?incidentId=case-a', 'automation', 'incidentId', 'case-a'],
     ['/workbench?mode=incidents&incidentId=case-a', 'workbench', 'incidentId', 'case-a'],

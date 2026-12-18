@@ -125,6 +125,7 @@ async function apply() {
             <a class="text-[var(--accent)] mr-1" :href="`/hosts?hostId=${encodeURIComponent(row.id)}`">主机运维</a>
             <el-button :disabled="working" @click="pending = { action: 'probe', row }">连通探测</el-button>
           </template>
+          <a v-if="'allowed_namespaces' in row" class="text-[var(--accent)] mr-1" :href="`/k8s?clusterId=${encodeURIComponent(row.id)}`">查看总览</a>
           <el-button v-if="'allowed_namespaces' in row" :disabled="working" aria-haspopup="dialog" @click="checking = row">检查连接与权限</el-button>
           <el-button v-if="'allowed_namespaces' in row && row.can_update_token" :disabled="working" aria-haspopup="dialog"
             @click="updating = row; result = ''">更新诊断令牌</el-button>

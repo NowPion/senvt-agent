@@ -7,6 +7,7 @@ from fastapi.routing import APIRoute
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_container, get_session
+from app.assets.k8s_overview import ClusterOverview, read_overview
 from app.assets.k8s_probe import ProbeReport, ProbeRequest, ReviewFailed, probe_access
 from app.assets.models import AssetK8sCluster
 from app.integrations.kubernetes import kubeconfig_credentials
@@ -176,6 +177,35 @@ async def update_k8s_diagnostic_token(
         raise HTTPException(502, '未能确认令牌更新结果，请检查集群连接与权限') from None
 
 
+async def _diagnostic_config(session, container, cluster_id, namespace):
+    cluster = await session.get(AssetK8sCluster, cluster_id)
+    if cluster is None:
+        raise HTTPException(404, '集群不存在，请刷新列表')
+    if namespace not in cluster.allowed_namespaces:
+        raise HTTPException(403, '该命名空间不在集群允许范围内')
+    try:
+        return await container.asset_service.get_decrypted_k8s_kubeconfig(session, cluster_id, for_write=False)
+    except (ValueError, LookupError):
+        raise HTTPException(400, '无法读取诊断凭据，请核对本机密钥及集群配置') from None
+
+
+@cluster_router.post('/k8s-clusters/{cluster_id}/overview')
+async def k8s_overview(
+    cluster_id: UUID,
+    body: ProbeRequest,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+) -> ClusterOverview:
+    raw = await _diagnostic_config(session, container, cluster_id, body.namespace)
+    await session.rollback()
+    try:
+        return await read_overview(raw, cluster_id, body.namespace)
+    except (ValueError, ssl.SSLError):
+        raise HTTPException(400, '无法加载诊断身份，请核对 Kubeconfig 与证书') from None
+    except Exception:
+        raise HTTPException(502, '无法读取集群总览，请检查集群连接') from None
+
+
 @cluster_router.post('/k8s-clusters/{cluster_id}/probe')
 async def probe_k8s_cluster(
     cluster_id: UUID,
@@ -183,15 +213,7 @@ async def probe_k8s_cluster(
     session: AsyncSession = Depends(get_session),
     container: AppContainer = Depends(get_container),
 ) -> ProbeReport:
-    cluster = await session.get(AssetK8sCluster, cluster_id)
-    if cluster is None:
-        raise HTTPException(404, '集群不存在，请刷新列表')
-    if body.namespace not in cluster.allowed_namespaces:
-        raise HTTPException(403, '该命名空间不在集群允许范围内')
-    try:
-        raw = await container.asset_service.get_decrypted_k8s_kubeconfig(session, cluster_id, for_write=False)
-    except (ValueError, LookupError):
-        raise HTTPException(400, '无法读取诊断凭据，请核对本机密钥及集群配置') from None
+    raw = await _diagnostic_config(session, container, cluster_id, body.namespace)
     try:
         return await probe_access(raw, body.namespace)
     except ReviewFailed as exc:

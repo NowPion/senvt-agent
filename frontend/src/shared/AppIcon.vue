@@ -40,6 +40,7 @@ const icons = {
   system,
   inspections,
   hosts,
+  k8s: projects,
   assets,
   approvals,
   copilot,

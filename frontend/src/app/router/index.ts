@@ -16,6 +16,7 @@ export const routes: RouteRecordRaw[] = [
   { path: '/databases', name: 'databases', component: () => import('../../pages/DatabasesPage.vue'), meta: { title: '数据库管理' } },
   { path: '/automation', name: 'automation', component: () => import('../../pages/AutomationPage.vue'), meta: { title: 'AI 自动化' } },
   { path: '/hosts', name: 'hosts', component: () => import('../../pages/HostDashboardPage.vue'), meta: { title: '主机与容器' } },
+  { path: '/k8s', name: 'k8s', component: () => import('../../pages/KubernetesPage.vue'), meta: { title: 'Kubernetes 总览' } },
   { path: '/assets', name: 'assets', component: () => import('../../pages/AssetsPage.vue'), meta: { title: '基础设施' } },
   { path: '/approvals', name: 'approvals', component: () => import('../../pages/ApprovalsAuditPage.vue'), meta: { title: '审批与审计' } },
   { path: '/:unknown(.*)*', redirect: '/' },

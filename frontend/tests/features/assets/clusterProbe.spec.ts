@@ -46,6 +46,7 @@ describe('Kubernetes 集群检查', () => {
     const { page, fetcher, click } = await render();
     const rows = page.findAll('article');
     expect(rows[0].text()).toContain('仅诊断');
+    expect(rows[0].get('a').attributes('href')).toBe('/k8s?clusterId=local');
     expect(rows[1].text()).toContain('已配执行凭据');
     expect(page.text()).toContain('不会自动连接');
     await click('检查连接与权限');

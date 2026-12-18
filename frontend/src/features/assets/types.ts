@@ -52,6 +52,23 @@ export interface ClusterProbeReport {
   checks: ClusterAccessCheck[];
 }
 
+export type ResourceStatus = 'ok' | 'truncated' | 'forbidden' | 'unconfirmed' | 'unauthenticated' | 'timeout' | 'failed' | 'tls_failed';
+
+interface ResourceList<T> {
+  status: ResourceStatus;
+  items: T[];
+}
+
+export interface ClusterOverview {
+  cluster_id: string;
+  namespace: string;
+  checked_at: string;
+  pods: ResourceList<{ name: string; phase: string; ready: boolean | null; restarts: number | null }>;
+  deployments: ResourceList<{ name: string; desired: number | null; ready: number | null }>;
+  nodes: ResourceList<{ name: string; ready: boolean | null }>;
+  events: { status: ResourceStatus; total: number | null; warnings: number | null };
+}
+
 export interface DatasourceRead {
   id: string;
   name: string;

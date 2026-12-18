@@ -1,0 +1,113 @@
+import { flushPromises, mount } from '@vue/test-utils';
+import { createMemoryHistory, createRouter } from 'vue-router';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import ElementPlus from 'element-plus';
+import { routes } from '../../../src/app/router';
+
+const base = '/api/v1/assets/k8s-clusters';
+const clusters = [
+  { id: 'alpha', name: '开发集群', env: 'dev', allowed_namespaces: ['default', 'orders'], can_update_token: true },
+  { id: 'beta', name: '预演集群', env: 'staging', allowed_namespaces: ['stage'], can_update_token: false },
+];
+const snapshot = {
+  cluster_id: 'alpha', namespace: 'orders', checked_at: '2026-12-18T07:22:11Z',
+  pods: { status: 'ok', items: [{ name: 'web-1', ready: true, phase: 'Running', restarts: 2 },
+    { name: 'web-2', ready: false, phase: 'Pending', restarts: null }] },
+  deployments: { status: 'ok', items: [{ name: 'web-api', desired: 3, ready: 2 }] },
+  nodes: { status: 'forbidden', items: [] }, events: { status: 'ok', total: 4, warnings: 1 },
+};
+
+async function render(path = '/k8s?clusterId=alpha&namespace=orders', rows = clusters) {
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(rows));
+  vi.stubGlobal('fetch', fetcher);
+  const route = routes.find(r => r.name === 'k8s');
+  if (!route || typeof route.component !== 'function') throw new Error('缺少 Kubernetes 总览页面');
+  const component = (await (route.component as () => Promise<{ default: object }>)()).default;
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/k8s', name: 'k8s', component }, { path: '/assets', name: 'assets', component: {} },
+  ] });
+  await router.push(path);
+  const page = mount(component, { attachTo: document.body, global: { plugins: [router, ElementPlus] } });
+  onTestFinished(() => page.unmount());
+  await flushPromises();
+  const read = async () => {
+    await page.get('button[aria-label="读取总览"]').trigger('click');
+    await flushPromises();
+  };
+  return { page, router, fetcher, read };
+}
+afterEach(() => vi.unstubAllGlobals());
+
+describe('Kubernetes 只读总览', () => {
+  it('打开深链只加载资产，显式读取后展示各分项和缺失状态', async () => {
+    const { page, fetcher, read } = await render();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(page.text()).toContain('尚未读取');
+    fetcher.mockResolvedValueOnce(Response.json(snapshot));
+    await read();
+    expect(fetcher.mock.calls[1][0]).toBe(`${base}/alpha/overview`);
+    expect(fetcher.mock.calls[1][1]).toMatchObject({ method: 'POST', body: JSON.stringify({ namespace: 'orders' }) });
+    expect(page.get('time').attributes('datetime')).toBe(snapshot.checked_at);
+    expect(page.text()).toContain('web-1');
+    expect(page.text()).toContain('Pending');
+    expect(page.text()).toContain('web-api');
+    expect(page.text()).toContain('2 / 3');
+    expect(page.get('[data-section="nodes"]').text()).toContain('未授权');
+    expect(page.get('[data-section="nodes"]').text()).not.toContain('0 / 0');
+    expect(page.text()).not.toContain('null');
+  });
+
+  it('切换目标后隔离迟到结果，刷新失败不会留下旧数据', async () => {
+    const { page, fetcher, router, read } = await render();
+    let deliver!: (value: Response) => void;
+    fetcher.mockReturnValueOnce(new Promise(resolve => { deliver = resolve; }));
+    await read();
+    const signal = fetcher.mock.calls[1][1]?.signal;
+    await router.push('/k8s?clusterId=beta&namespace=stage');
+    await flushPromises();
+    expect(signal?.aborted).toBe(true);
+    deliver(Response.json(snapshot));
+    await flushPromises();
+    expect(page.text()).not.toContain('web-1');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    fetcher.mockResolvedValueOnce(Response.json({ ...snapshot, cluster_id: 'beta', namespace: 'stage',
+      nodes: { status: 'ok', items: [{ name: 'worker-a', ready: true }] } }));
+    await read();
+    expect(page.text()).toContain('worker-a');
+    fetcher.mockResolvedValueOnce(Response.json(snapshot));
+    await read();
+    expect(page.text()).not.toContain('worker-a');
+    expect(page.text()).not.toContain('web-1');
+    expect(page.find('[role="alert"]').exists()).toBe(true);
+  });
+
+  it.each(['/k8s?clusterId=deleted', '/k8s?clusterId=alpha&namespace=forbidden', '/k8s?namespace=default'])('%s 不回退到其他目标', async path => {
+    const { page, fetcher } = await render(path);
+    expect(page.text()).toContain('请重新选择');
+    expect(page.get('button[aria-label="读取总览"]').attributes('disabled')).toBeDefined();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('没有集群时指向基础设施，不发起远程请求', async () => {
+    const { page, fetcher } = await render('/k8s', []);
+    expect(page.find('a[href="/assets?tab=k8s"]').exists()).toBe(true);
+    expect(page.text()).toContain('尚未接入');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('区分空列表、截断、超时和失效令牌，不自动更新凭据', async () => {
+    const { page, fetcher, read } = await render();
+    fetcher.mockResolvedValueOnce(Response.json({ ...snapshot, pods: { ...snapshot.pods, status: 'truncated' },
+      deployments: { status: 'ok', items: [] }, events: { status: 'timeout', total: null, warnings: null },
+      nodes: { status: 'unauthenticated', items: [] } }));
+    await read();
+    expect(page.get('[data-section="pods"]').text()).toContain('部分');
+    expect(page.get('[data-section="deployments"]').text()).toContain('暂无');
+    expect(page.text()).toContain('超时');
+    expect(page.text()).toContain('认证失败');
+    await page.findAll('button').find(b => b.text() === '更新诊断令牌')!.trigger('click');
+    await flushPromises();
+    expect(page.get('[role="dialog"]').text()).toContain('开发集群');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+});

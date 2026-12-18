@@ -26,6 +26,14 @@ class ReviewFailed(Exception):
     pass
 
 
+class AuthenticationFailed(ReviewFailed):
+    pass
+
+
+class AccessDenied(ReviewFailed):
+    pass
+
+
 _CHECKS = (
     ('list', 'pods'), ('get', 'pods/log'), ('list', 'events'), ('list', 'deployments'),
     ('delete', 'pods'), ('create', 'pods/exec'), ('patch', 'deployments'), ('patch', 'deployments/scale'),
@@ -47,37 +55,45 @@ def _decision(review: dict) -> bool | None:
     return allowed
 
 
-async def _review(api, namespace, verb, target):
+async def review_access(api, namespace: str | None, verb: str, target: str) -> bool | None:
     resource, _, subresource = target.partition('/')
-    attributes = {'namespace': namespace, 'verb': verb, 'resource': resource,
-                  'group': 'apps' if resource == 'deployments' else ''}
+    attributes = {'verb': verb, 'resource': resource, 'group': 'apps' if resource == 'deployments' else ''}
+    if namespace is not None:
+        attributes['namespace'] = namespace
     if subresource:
         attributes['subresource'] = subresource
     body = {'apiVersion': 'authorization.k8s.io/v1', 'kind': 'SelfSubjectAccessReview',
             'spec': {'resourceAttributes': attributes}}
-    # Use the client's verified TLS session directly: disallow redirects and never log the raw response.
+    return _decision(await bounded_json(api, _REVIEW, review=body))
+
+
+async def bounded_json(api, path, *, review=None, params=None, limit=65536):
+    # The only non-GET request this transport accepts is an access self-review.
+    if review is not None and path != _REVIEW:
+        raise ValueError('Not a self-review')
     cfg = api.configuration
     headers = {'Accept': 'application/json', 'Accept-Encoding': 'identity'}
     await api.update_params_for_auth(headers, [], ['BearerToken'])
-    async with api.rest_client.pool_manager.post(
-        cfg.host.rstrip('/') + _REVIEW, json=body, headers=headers, allow_redirects=False,
+    async with api.rest_client.pool_manager.request(
+        'POST' if review is not None else 'GET', cfg.host.rstrip('/') + path,
+        json=review, params=params, headers=headers, allow_redirects=False,
         server_hostname=cfg.tls_server_name, auto_decompress=False,
     ) as response:
         if response.status == 401:
-            raise ReviewFailed('集群已响应，但诊断身份认证失败，请检查凭据及有效期')
+            raise AuthenticationFailed('集群已响应，但诊断身份认证失败，请检查凭据及有效期')
         if response.status == 403:
-            raise ReviewFailed('集群已响应，但拒绝权限自查，请核对诊断身份的 SelfSubjectAccessReview 权限')
-        if response.status not in {200, 201}:
-            raise ReviewFailed('Kubernetes API 未接受权限自查，请核对服务地址与集群状态')
+            raise AccessDenied('集群已响应，但拒绝权限自查，请核对诊断身份的 SelfSubjectAccessReview 权限')
+        if response.status != 200 and not (response.status == 201 and review is not None):
+            raise ReviewFailed('Kubernetes API 未接受请求，请核对服务地址与集群状态')
         payload = bytearray()
         async for chunk in response.content.iter_chunked(8192):
-            if len(payload) + len(chunk) > 65536:
-                raise ReviewFailed('Kubernetes API 权限自查响应过大')
+            if len(payload) + len(chunk) > limit:
+                raise ReviewFailed('Kubernetes API 响应过大')
             payload.extend(chunk)
         try:
-            return _decision(json.loads(payload))
+            return json.loads(payload)
         except (ValueError, RecursionError):
-            raise ReviewFailed('Kubernetes API 未返回有效的权限自查结果') from None
+            raise ReviewFailed('Kubernetes API 未返回有效的响应') from None
 
 
 async def check_replacement(raw: str, namespaces: list[str]) -> None:
@@ -85,7 +101,7 @@ async def check_replacement(raw: str, namespaces: list[str]) -> None:
     async with asyncio.timeout(_TIMEOUT), kube_api(raw) as api:
         for namespace in dict.fromkeys(namespaces):
             for verb, resource in _CHECKS:
-                allowed = await _review(api, namespace, verb, resource)
+                allowed = await review_access(api, namespace, verb, resource)
                 if allowed is None:
                     raise ValueError('Cannot verify permissions')
                 if verb in {'list', 'get'}:
@@ -99,6 +115,6 @@ async def probe_access(raw: str, namespace: str) -> ProbeReport:
     checks = []
     async with asyncio.timeout(_TIMEOUT), kube_api(raw) as api:
         for verb, resource in _CHECKS:
-            allowed = await _review(api, namespace, verb, resource)
+            allowed = await review_access(api, namespace, verb, resource)
             checks.append(AccessCheck(verb=verb, resource=resource, allowed=allowed))
     return ProbeReport(namespace=namespace, checks=checks)

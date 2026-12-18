@@ -64,6 +64,13 @@ it('opens Agent evaluation from More and selects the independent page', async ()
     expect(more.attributes('aria-expanded')).toBe('false');
     expect(link.attributes('aria-current')).toBe('page');
     expect(document.title).toContain('Agent 评估');
+    await more.trigger('click');
+    const cluster = wrapper.get('#more-pages a[href="/k8s"]');
+    await cluster.trigger('click');
+    await flushPromises();
+    expect(more.attributes('aria-expanded')).toBe('false');
+    expect(cluster.attributes('aria-current')).toBe('page');
+    expect(document.title).toContain('Kubernetes 总览');
   } finally {
     wrapper.unmount();
     document.title = originalTitle;

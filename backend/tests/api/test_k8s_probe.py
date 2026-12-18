@@ -52,7 +52,7 @@ async def peer():
     with pem_descriptor(encoded) as certfile, pem_descriptor(b64encode(key_data)) as keyfile:
         context.load_cert_chain(certfile, keyfile)
     state = SimpleNamespace(requests=[], code=201, statuses={}, ready=asyncio.Event(), payload=None,
-                            cert=cert, key=key_data, started=asyncio.Event())
+                            cert=cert, key=key_data, started=asyncio.Event(), pages={}, stalled=None)
     state.ready.set()
 
     async def serve(reader, writer):
@@ -64,6 +64,21 @@ async def peer():
             while (line := await reader.readline()) not in (b'\r\n', b''):
                 key, value = line.decode().split(':', 1)
                 headers[key.lower()] = value.strip()
+            if request.startswith(b'GET '):
+                from urllib.parse import parse_qs, urlsplit
+                parsed = urlsplit(request.split()[1].decode())
+                params = parse_qs(parsed.query)
+                state.requests.append((request, headers.get('authorization'), params))
+                if state.stalled == parsed.path:
+                    await reader.read()
+                    return
+                code, payload = state.pages.get((parsed.path, params.get('continue', [''])[0]), (404, {}))
+                writer.write(f'HTTP/1.1 {code} Result\r\nContent-Type: application/json\r\nConnection: close\r\n'.encode())
+                if code == 307:
+                    writer.write(b'Location: /wrong\r\n')
+                writer.write(b'\r\n' + (payload if isinstance(payload, bytes) else json.dumps(payload).encode()))
+                await writer.drain()
+                return
             body = json.loads(await reader.readexactly(int(headers['content-length'])))
             state.requests.append((request, headers.get('authorization'), body))
             state.started.set()
@@ -288,6 +303,132 @@ async def test_update_failure_preserves_old_credential(console, peer, case, db_s
     peer.code = 201
     assert (await http.post(probe, json={'namespace': 'default'})).status_code == 200
     assert {r[1] for r in peer.requests} == {'Bearer demo-reader'}
+
+
+PODS = '/api/v1/namespaces/orders/pods'
+DEPLOYMENTS = '/apis/apps/v1/namespaces/orders/deployments'
+EVENTS = '/api/v1/namespaces/orders/events'
+NODES = '/api/v1/nodes'
+
+
+def page(kind, *items, cursor=''):
+    return 200, {'apiVersion': 'apps/v1' if kind == 'Deployment' else 'v1', 'kind': kind + 'List',
+                 'metadata': {'continue': cursor}, 'items': list(items)}
+
+
+def meta(name):
+    return {'name': name, 'namespace': 'orders', 'annotations': {'extra': 'not-for-browser'}}
+
+
+async def test_overview_limited_to_diagnostic_namespace_and_minimum_public_fields(console, peer):
+    http, _ = console
+    endpoint = (await register(http, peer)).removesuffix('probe') + 'overview'
+    peer.statuses['nodes'] = {'allowed': False}
+    peer.pages = {
+        (PODS, ''): page('Pod', {'metadata': meta('api-1'), 'spec': {'containers': [{'env': ['not-for-browser']}]},
+            'status': {'phase': 'Running', 'conditions': [{'type': 'Ready', 'status': 'True'}], 'podIP': '192.0.2.9',
+                       'containerStatuses': [{'restartCount': 2}, {'restartCount': 1}], 'initContainerStatuses': [{'restartCount': 1}]}},
+            cursor='next+/='),
+        (PODS, 'next+/='): page('Pod', {'metadata': meta('api-2'), 'status': {'phase': 'Pending'}}),
+        (DEPLOYMENTS, ''): page('Deployment', {'metadata': meta('api'), 'spec': {'replicas': 2}, 'status': {'readyReplicas': 1}},
+                                {'metadata': meta('off'), 'spec': {'replicas': 0}, 'status': {'observedGeneration': 1}}),
+        (EVENTS, ''): page('Event', {'metadata': meta('alert'), 'type': 'Warning', 'count': 15, 'message': 'not-for-browser'},
+                          {'metadata': meta('pull'), 'type': 'Normal', 'message': 'not-for-browser'}),
+    }
+    result = await http.post(endpoint, json={'namespace': 'orders'})
+    assert result.status_code == 200 and result.headers['cache-control'] == 'no-store'
+    report = result.json()
+    assert report['cluster_id'] == endpoint.split('/')[-2] and report['namespace'] == 'orders' and report['checked_at']
+    assert report['pods'] == {'status': 'ok', 'items': [
+        {'name': 'api-1', 'phase': 'Running', 'ready': True, 'restarts': 4},
+        {'name': 'api-2', 'phase': 'Pending', 'ready': None, 'restarts': None}]}
+    assert report['deployments']['items'] == [{'name': 'api', 'desired': 2, 'ready': 1}, {'name': 'off', 'desired': 0, 'ready': 0}]
+    assert report['events'] == {'status': 'ok', 'total': 2, 'warnings': 1}
+    assert report['nodes'] == {'status': 'forbidden', 'items': []}
+    assert all(v not in result.text for v in ('192.0.2.9', 'not-for-browser', 'demo-reader', 'k3s.test', 'demo-executor', 'next+'))
+    assert len(peer.requests) == 5
+    for request, identity, body in peer.requests:
+        assert identity == 'Bearer demo-reader'
+        if request.startswith(b'POST '):
+            assert request.split()[1] == b'/apis/authorization.k8s.io/v1/selfsubjectaccessreviews'
+            assert body['spec']['resourceAttributes'] == {'group': '', 'resource': 'nodes', 'verb': 'list'}
+        else:
+            assert request.split()[0] == b'GET' and request.split()[1].split(b'?')[0].decode() in {PODS, DEPLOYMENTS, EVENTS}
+            assert int(body['limit'][0]) <= 100 and body.keys() <= {'limit', 'continue'}
+
+
+async def test_overview_never_falls_back_to_other_targets(console, peer):
+    http, _ = console
+    endpoint = (await register(http, peer)).removesuffix('probe') + 'overview'
+    body = {'namespace': 'orders'}
+    assert (await http.get(endpoint)).status_code == 405
+    assert (await http.post(endpoint, json=body, headers={'host': 'other.test'})).status_code == 403
+    assert (await http.post(endpoint, json={'namespace': 'kube-system'})).status_code == 403
+    assert (await http.post(f'{BASE}/{uuid4()}/overview', json=body)).status_code == 404
+    result = await http.post(endpoint, json=body | {'url': 'do-not-echo'})
+    assert result.status_code == 422 and 'do-not-echo' not in result.text and not peer.requests
+
+
+async def test_overview_allows_nodes_only_when_confirmed_and_isolates_errors(console, peer):
+    http, _ = console
+    endpoint = (await register(http, peer)).removesuffix('probe') + 'overview'
+    peer.pages = {(PODS, ''): (403, {'message': 'not-for-browser'}), (DEPLOYMENTS, ''): page('Deployment'),
+                  (EVENTS, ''): (307, {}), (NODES, ''): page('Node', {'metadata': {'name': 'demo'},
+                    'status': {'addresses': ['192.0.2.9'], 'conditions': [{'type': 'Ready', 'status': 'False'}]}})}
+    response = await http.post(endpoint, json={'namespace': 'orders'})
+    assert response.status_code == 200
+    data = response.json()
+    assert data['pods']['status'] == 'forbidden' and data['deployments'] == {'status': 'ok', 'items': []}
+    assert data['events'] == {'status': 'failed', 'warnings': None, 'total': None}
+    assert data['nodes'] == {'status': 'ok', 'items': [{'name': 'demo', 'ready': False}]}
+    assert '192.0.2.9' not in response.text and not any(b'/wrong' in q[0] for q in peer.requests)
+    peer.requests.clear()
+    peer.statuses['nodes'] = {'allowed': True, 'evaluationError': 'do-not-echo'}
+    peer.pages[PODS, ''] = page('Pod', {'metadata': {'name': 'private-pod', 'namespace': 'other'}})
+    response = await http.post(endpoint, json={'namespace': 'orders'})
+    assert response.json()['nodes']['status'] == 'unconfirmed' and not any(b'GET /api/v1/nodes' in q[0] for q in peer.requests)
+    assert response.json()['pods']['status'] == 'failed' and 'private-pod' not in response.text
+
+
+async def test_overview_denied_self_review_does_not_assert_node_denial_or_double_count_pages(console, peer):
+    http, _ = console
+    endpoint = (await register(http, peer)).removesuffix('probe') + 'overview'
+    peer.code = 403
+    peer.pages = {
+        (PODS, ''): page('Pod', {'metadata': meta('web')}, cursor='first'),
+        (PODS, 'first'): page('Pod', {'metadata': meta('web')}, cursor='first'),
+        (EVENTS, ''): page('Event', {'metadata': meta('warn-1'), 'type': 'Warning'}, cursor='a'),
+        (EVENTS, 'a'): page('Event', {'metadata': meta('warn-2'), 'type': 'Warning'}, cursor='b'),
+        (EVENTS, 'b'): page('Event', {'metadata': meta('warn-1'), 'type': 'Warning'}, cursor='a'),
+        (DEPLOYMENTS, ''): page('Deployment'),
+    }
+    result = await http.post(endpoint, json={'namespace': 'orders'})
+    data = result.json()
+    assert data['nodes']['status'] == 'unconfirmed' and not any(b'GET /api/v1/nodes' in r[0] for r in peer.requests)
+    assert data['pods']['status'] == 'truncated' and len(data['pods']['items']) == 1
+    assert data['events'] == {'total': 2, 'warnings': 2, 'status': 'truncated'}
+    assert len([r for r in peer.requests if EVENTS.encode() in r[0]]) == 3
+
+
+async def test_overview_time_size_pagination_and_auth_limits(console, peer, monkeypatch):
+    http, _ = console
+    endpoint = (await register(http, peer)).removesuffix('probe') + 'overview'
+    peer.code = 401
+    peer.pages = {(path, ''): (401, {}) for path in (PODS, DEPLOYMENTS, EVENTS)}
+    result = await http.post(endpoint, json={'namespace': 'orders'})
+    assert result.status_code == 200 and all(result.json()[k]['status'] == 'unauthenticated' for k in ('pods', 'events', 'deployments', 'nodes'))
+    from app.assets import k8s_overview
+    monkeypatch.setattr(k8s_overview, '_TIMEOUT', 0.6)
+    peer.code = 201
+    peer.stalled = DEPLOYMENTS
+    peer.pages = {(PODS, str(i) if i else ''): page('Pod', {'metadata': meta(f'web-{i}')}, cursor=str(i + 1)) for i in range(10)}
+    peer.pages[EVENTS, ''] = (200, b'x' * (2 * 1024 * 1024 + 1))
+    peer.pages[NODES, ''] = page('Node')
+    result = await http.post(endpoint, json={'namespace': 'orders'})
+    data = result.json()
+    assert data['pods']['status'] == 'truncated' and len(data['pods']['items']) == 4
+    assert data['deployments']['status'] == 'timeout' and data['events']['status'] == 'failed'
+    assert data['nodes'] == {'status': 'ok', 'items': []}
 
 
 def test_cluster_validation_errors_document_sanitized_detail(console):

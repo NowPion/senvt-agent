@@ -27,6 +27,7 @@ const sections = [
     { name: 'evaluation', label: 'Agent 评估', short: '评估', to: '/evaluation' },
     { name: 'inspections', label: '巡检中心', short: '巡检', to: '/inspections' },
     { name: 'hosts', label: '主机与容器', short: '主机', to: '/hosts' },
+    { name: 'k8s', label: 'Kubernetes 总览', short: 'K8s', to: '/k8s' },
     { name: 'projects', label: 'Compose 与文件', short: '项目', to: '/projects' },
     { name: 'assets', label: '基础设施', short: '资产', to: '/assets' },
     { name: 'approvals', label: '审批与审计', short: '审批', to: '/approvals' },

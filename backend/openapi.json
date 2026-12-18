@@ -1388,6 +1388,59 @@
           }
         }
       }
+    },
+    "/api/v1/assets/k8s-clusters/{cluster_id}/overview": {
+      "post": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "K8S Overview",
+        "operationId": "k8s_overview_api_v1_assets_k8s_clusters__cluster_id__overview_post",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProbeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterOverview"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterValidationError"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3121,6 +3174,300 @@
           "token"
         ],
         "title": "K8sDiagnosticUpdate"
+      },
+      "ClusterOverview": {
+        "properties": {
+          "cluster_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Cluster Id"
+          },
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$",
+            "title": "Namespace"
+          },
+          "checked_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Checked At"
+          },
+          "pods": {
+            "$ref": "#/components/schemas/ResourceList_PodState_"
+          },
+          "deployments": {
+            "$ref": "#/components/schemas/ResourceList_DeploymentState_"
+          },
+          "nodes": {
+            "$ref": "#/components/schemas/ResourceList_NodeState_"
+          },
+          "events": {
+            "$ref": "#/components/schemas/EventCounts"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "cluster_id",
+          "namespace",
+          "checked_at",
+          "pods",
+          "deployments",
+          "nodes",
+          "events"
+        ],
+        "title": "ClusterOverview"
+      },
+      "DeploymentState": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "desired": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Desired"
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ready"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "desired",
+          "ready"
+        ],
+        "title": "DeploymentState"
+      },
+      "EventCounts": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "truncated",
+              "forbidden",
+              "unconfirmed",
+              "unauthenticated",
+              "timeout",
+              "failed",
+              "tls_failed"
+            ],
+            "title": "Status"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total"
+          },
+          "warnings": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warnings"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "status",
+          "total",
+          "warnings"
+        ],
+        "title": "EventCounts"
+      },
+      "NodeState": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ready"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "ready"
+        ],
+        "title": "NodeState"
+      },
+      "PodState": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "phase": {
+            "type": "string",
+            "title": "Phase"
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ready"
+          },
+          "restarts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restarts"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "phase",
+          "ready",
+          "restarts"
+        ],
+        "title": "PodState"
+      },
+      "ResourceList_DeploymentState_": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "truncated",
+              "forbidden",
+              "unconfirmed",
+              "unauthenticated",
+              "timeout",
+              "failed",
+              "tls_failed"
+            ],
+            "title": "Status"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DeploymentState"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "status",
+          "items"
+        ],
+        "title": "ResourceList[DeploymentState]"
+      },
+      "ResourceList_NodeState_": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "truncated",
+              "forbidden",
+              "unconfirmed",
+              "unauthenticated",
+              "timeout",
+              "failed",
+              "tls_failed"
+            ],
+            "title": "Status"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NodeState"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "status",
+          "items"
+        ],
+        "title": "ResourceList[NodeState]"
+      },
+      "ResourceList_PodState_": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "truncated",
+              "forbidden",
+              "unconfirmed",
+              "unauthenticated",
+              "timeout",
+              "failed",
+              "tls_failed"
+            ],
+            "title": "Status"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PodState"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "status",
+          "items"
+        ],
+        "title": "ResourceList[PodState]"
       }
     }
   }

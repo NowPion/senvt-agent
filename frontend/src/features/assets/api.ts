@@ -1,5 +1,5 @@
 import { request, requestVoid } from '../../shared/api/http';
-import type { AlertWebhookRead, ClusterProbeReport, DatasourceRead, HostCapabilities, HostRead, K8sClusterRead, RegistryRead } from './types';
+import type { AlertWebhookRead, ClusterOverview, ClusterProbeReport, DatasourceRead, HostCapabilities, HostRead, K8sClusterRead, RegistryRead } from './types';
 
 export const assetsApi = {
   listHosts: () => request<HostRead[]>('/api/v1/assets/hosts'),
@@ -15,6 +15,10 @@ export const assetsApi = {
   listK8sClusters: () => request<K8sClusterRead[]>('/api/v1/assets/k8s-clusters'),
   createK8sCluster: (payload: Record<string, unknown>) =>
     request<K8sClusterRead>('/api/v1/assets/k8s-clusters', { method: 'POST', body: JSON.stringify(payload) }),
+  readClusterOverview: (clusterId: string, namespace: string, signal: AbortSignal) =>
+    request<ClusterOverview>(`/api/v1/assets/k8s-clusters/${encodeURIComponent(clusterId)}/overview`, {
+      method: 'POST', body: JSON.stringify({ namespace }), signal,
+    }),
   updateDiagnosticToken: (clusterId: string, token: string, signal: AbortSignal) =>
     request<K8sClusterRead>(`/api/v1/assets/k8s-clusters/${encodeURIComponent(clusterId)}/diagnostic-token`, {
       method: 'PUT', body: JSON.stringify({ token }), signal,
