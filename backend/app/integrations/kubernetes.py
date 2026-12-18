@@ -7,12 +7,37 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import yaml
+from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
-from cryptography.hazmat.primitives.serialization import load_pem_private_key
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
 from kubernetes_asyncio import client
 
 
 def inline_kubeconfig(raw: str) -> dict:
+    return _parse(raw)[0]
+
+
+def kubeconfig_credentials(raw: str) -> set[str | bytes]:
+    """Validate the certificate bundles locally and compare keys independent of PEM formatting."""
+    config, public_key = _parse(raw)
+    cluster = config['clusters'][0]['cluster']
+    user = config['users'][0]['user']
+    try:
+        if 'certificate-authority-data' in cluster:
+            x509.load_pem_x509_certificates(base64.b64decode(cluster['certificate-authority-data'], validate=True))
+        if public_key is not None:
+            chain = x509.load_pem_x509_certificates(base64.b64decode(user['client-certificate-data'], validate=True))
+            if chain[0].public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo) != public_key:
+                raise ValueError('Client certificate and private key do not match')
+    except (ValueError, UnsupportedAlgorithm, IndexError):
+        raise ValueError('Invalid Kubernetes certificate or mismatched key') from None
+    credentials = {user['token']} if 'token' in user else set()
+    if public_key is not None:
+        credentials.add(public_key)
+    return credentials
+
+
+def _parse(raw: str) -> tuple[dict, bytes | None]:
     try:
         return _current_context(yaml.safe_load(raw))
     except (TypeError, ValueError, LookupError, AttributeError, RecursionError, yaml.YAMLError, UnsupportedAlgorithm):
@@ -20,7 +45,7 @@ def inline_kubeconfig(raw: str) -> dict:
         raise ValueError('Invalid or unsupported inline Kubernetes configuration') from None
 
 
-def _current_context(config: dict) -> dict:
+def _current_context(config: dict) -> tuple[dict, bytes | None]:
     def entry(section, key, name):
         return next((item[key] for item in config[section] if item['name'] == name), {})
     ctx = entry('contexts', 'context', config['current-context'])
@@ -41,15 +66,18 @@ def _current_context(config: dict) -> dict:
     if 'certificate-authority-data' in cluster:
         if not base64.b64decode(cluster['certificate-authority-data'], validate=True):
             raise ValueError('Empty CA data')
+    public_key = None
     if 'token' not in user or 'client-certificate-data' in user or 'client-key-data' in user:
         if not base64.b64decode(user['client-certificate-data'], validate=True):
             raise ValueError('Empty client certificate')
         # Reject encrypted keys before OpenSSL can request a password on stdin.
-        load_pem_private_key(base64.b64decode(user['client-key-data'], validate=True), password=None)
+        key = load_pem_private_key(base64.b64decode(user['client-key-data'], validate=True), password=None)
+        public_key = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    selected = {k: v for k, v in cluster.items() if k in {'server', 'certificate-authority-data', 'tls-server-name'}}
     return {'apiVersion': 'v1', 'kind': 'Config', 'current-context': 'managed',
             'contexts': [{'name': 'managed', 'context': {'cluster': 'managed', 'user': 'managed'}}],
-            'clusters': [{'name': 'managed', 'cluster': {k: v for k, v in cluster.items() if k in {'server', 'certificate-authority-data', 'tls-server-name'}}}],
-            'users': [{'name': 'managed', 'user': user}]}
+            'clusters': [{'name': 'managed', 'cluster': selected}],
+            'users': [{'name': 'managed', 'user': user}]}, public_key
 
 
 @contextmanager

@@ -9,10 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_container, get_session
 from app.assets.k8s_probe import ProbeReport, ProbeRequest, ReviewFailed, probe_access
 from app.assets.models import AssetK8sCluster
-from app.integrations.kubernetes import inline_kubeconfig
+from app.integrations.kubernetes import kubeconfig_credentials
 from app.runtime.container import AppContainer
 from app.runtime.local_console import _allowed
 from app.assets.schemas import (
+    ClusterValidationError,
     DatasourceCreate,
     DatasourceRead,
     HostCapabilities,
@@ -129,7 +130,7 @@ class ClusterRoute(APIRoute):
         return local
 
 
-cluster_router = APIRouter(route_class=ClusterRoute)
+cluster_router = APIRouter(route_class=ClusterRoute, responses={422: {'model': ClusterValidationError}})
 
 
 @cluster_router.post('/k8s-clusters', response_model=K8sClusterRead, status_code=status.HTTP_201_CREATED)
@@ -139,12 +140,11 @@ async def create_k8s_cluster(
     container: AppContainer = Depends(get_container),
 ):
     try:
-        diagnostic = inline_kubeconfig(body.diagnostic_kubeconfig.get_secret_value())['users'][0]['user']
-        executor = (inline_kubeconfig(body.executor_kubeconfig.get_secret_value())['users'][0]['user']
-                    if body.executor_kubeconfig else {})
+        diagnostic = kubeconfig_credentials(body.diagnostic_kubeconfig.get_secret_value())
+        executor = kubeconfig_credentials(body.executor_kubeconfig.get_secret_value()) if body.executor_kubeconfig else set()
     except ValueError:
-        raise HTTPException(422, '请检查 Kubeconfig 的当前上下文、HTTPS 地址和内嵌凭据，不支持跳过 TLS 校验') from None
-    if any(field in diagnostic and diagnostic[field] == executor.get(field) for field in ('token', 'client-key-data')):
+        raise HTTPException(422, '请检查 Kubeconfig 当前上下文、HTTPS 地址、内嵌证书与私钥匹配情况，不支持跳过 TLS 校验') from None
+    if diagnostic & executor:
         raise HTTPException(422, '诊断与执行不能使用相同凭据，只需诊断时请留空执行 Kubeconfig')
     return await container.asset_service.create_k8s_cluster(session, body)
 

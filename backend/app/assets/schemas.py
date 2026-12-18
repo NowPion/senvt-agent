@@ -67,6 +67,10 @@ class K8sBase(DTO):
     allowed_namespaces: list[Namespace] = Field(default_factory=lambda: ['default'], min_length=1)
 
 
+class ClusterValidationError(DTO):
+    detail: str
+
+
 class K8sClusterCreate(K8sBase):
     diagnostic_kubeconfig: SecretStr
     executor_kubeconfig: SecretStr | None = None

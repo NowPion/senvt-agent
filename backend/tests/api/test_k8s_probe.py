@@ -51,7 +51,8 @@ async def peer():
     key_data = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
     with pem_descriptor(encoded) as certfile, pem_descriptor(b64encode(key_data)) as keyfile:
         context.load_cert_chain(certfile, keyfile)
-    state = SimpleNamespace(requests=[], code=201, statuses={}, ready=asyncio.Event(), payload=None)
+    state = SimpleNamespace(requests=[], code=201, statuses={}, ready=asyncio.Event(), payload=None,
+                            cert=cert, key=key_data)
     state.ready.set()
 
     async def serve(reader, writer):
@@ -193,6 +194,51 @@ async def test_invalid_stored_config_and_untrusted_certificate_do_not_reveal_dat
         result = await http.post(f'{BASE}/{cluster.id}/probe', json={'namespace': 'default'})
         assert result.status_code in {400, 502} and detail in result.json()['detail']
         assert 'do-not-echo' not in result.text and 'wrong.test' not in result.text
+    assert not peer.requests
+
+
+def test_cluster_validation_errors_document_sanitized_detail(console):
+    _, app = console
+    spec = app.openapi()
+    for path in (BASE, BASE + '/{cluster_id}/probe'):
+        schema = spec['paths'][path]['post']['responses']['422']['content']['application/json']['schema']
+        if '$ref' in schema:
+            schema = spec['components']['schemas'][schema['$ref'].split('/')[-1]]
+        assert schema['properties']['detail']['type'] == 'string'
+
+
+def mtls(peer, cert, key):
+    from base64 import b64encode
+
+    data = json.loads(peer.config)
+    data['users'][0]['user'] = {'client-certificate-data': b64encode(cert).decode(),
+                                'client-key-data': b64encode(key).decode()}
+    return json.dumps(data)
+
+
+@pytest.mark.parametrize('bad', ['ca', 'cert', 'mismatch', 'same-key'])
+async def test_registration_validates_certificates_offline_and_compares_keys_by_identity(console, peer, bad):
+    from base64 import b64encode
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    http, _ = console
+    good = mtls(peer, peer.cert, peer.key)
+    body = {'name': 'demo', 'env': 'dev', 'diagnostic_kubeconfig': good}
+    if bad == 'ca':
+        body['diagnostic_kubeconfig'] = config(**{'certificate-authority-data': b64encode(b'not-a-certificate').decode()})
+    elif bad == 'cert':
+        body['diagnostic_kubeconfig'] = mtls(peer, b'not-a-certificate', peer.key)
+    elif bad == 'mismatch':
+        other = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        body['executor_kubeconfig'] = mtls(peer, peer.cert, other)
+    else:
+        body['executor_kubeconfig'] = mtls(peer, peer.cert, peer.key.replace(b'\n', b'\r\n'))
+    result = await http.post(BASE, json=body)
+    assert result.status_code == 422 and 'client-key-data' not in result.text
+    assert (await http.get(BASE)).json() == []
+    assert (await http.post(BASE, json={'name': 'valid', 'env': 'dev', 'diagnostic_kubeconfig': good})).status_code == 201
     assert not peer.requests
 
 
