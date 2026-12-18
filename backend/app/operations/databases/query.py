@@ -15,7 +15,9 @@ from .ssh import DatabaseSSHRoute
 
 
 _NAME = r'^[\p{L}_][\p{L}\p{N}_$]{0,63}$'
+_SCHEMA_NAME = r'^[\p{L}\p{N}_][\p{L}\p{N}_$-]{0,63}$'
 Name = Annotated[str, Field(pattern=_NAME)]
+SchemaName = Annotated[str, Field(pattern=_SCHEMA_NAME)]
 _SENSITIVE = re.compile(r'passw|passwd|pwd|secret|credential|token|cookie|session|auth|encrypted|private|api_?key|'
                         r'access_?key|signing|salt|hash|mobile|phone|email|身份证|密码|密钥|令牌|手机|邮箱', re.I)
 _OPS = {'eq': '=', 'ne': '<>', 'gt': '>', 'lt': '<', 'ge': '>=', 'le': '<='}
@@ -35,7 +37,7 @@ class Search(Request):
 
 
 class Table(Request):
-    schema_name: Name
+    schema_name: SchemaName
     table: Name
 
 
@@ -87,7 +89,7 @@ _MY_KEYS = """SELECT INDEX_NAME AS name, INDEX_NAME='PRIMARY' AS pk, NON_UNIQUE=
     ORDER BY pk DESC, INDEX_NAME, SEQ_IN_INDEX LIMIT 512"""
 
 
-_DATABASE_NAMES = TypeAdapter(list[OnErrorOmit[Name]])
+_DATABASE_NAMES = TypeAdapter(list[OnErrorOmit[SchemaName]])
 _MY_SYSTEM_DATABASES = {'mysql', 'information_schema', 'performance_schema', 'sys'}
 
 

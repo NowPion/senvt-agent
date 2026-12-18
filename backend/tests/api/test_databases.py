@@ -93,6 +93,59 @@ async def test_postgres_catalog_uses_connection_names_not_sql_identifier_rules(c
     assert (await client.get(BASE)).json() == [synced.json()]
 
 
+async def test_mysql_catalog_and_queries_allow_hyphenated_database_names_safely(client, monkeypatch):
+    from contextlib import asynccontextmanager
+    from app.operations.databases import query as db_query
+
+    executed = []
+
+    class FakeCursor:
+        async def execute(self, sql, args=None):
+            executed.append((sql, args))
+
+        async def fetchall(self):
+            sql = executed[-1][0]
+            if 'SCHEMATA' in sql:
+                return [
+                    {'name': 'ry-vue'},
+                    {'name': 'xxl_job'},
+                    {'name': 'sys'},
+                    {'name': 'bad`name'},
+                    {'name': 'bad;drop'},
+                    {'name': 'token=secret-value'},
+                ]
+            if 'information_schema.COLUMNS' in sql:
+                return [{'name': 'id', 'kind': 'int'}, {'name': 'name', 'kind': 'varchar'}]
+            if 'information_schema.STATISTICS' in sql:
+                return [{'name': 'PRIMARY', 'pk': 1, 'is_unique': 1, 'col': 'id'}]
+            if 'COUNT(*)' in sql:
+                return [{'total': 7}]
+            return []
+
+    @asynccontextmanager
+    async def connect(profile, password, *, ssh=None):
+        yield FakeCursor()
+
+    monkeypatch.setattr(mysql, 'connect', connect)
+    profile = (await client.post(BASE, json=dict(CONNECTION, engine='mysql', port=3306, database='ry-vue', tls=False))).json()
+    synced = await client.post(f"{BASE}/{profile['id']}/sync-databases")
+    assert synced.status_code == 200
+    assert synced.json()['available_databases'] == ['ry-vue', 'xxl_job']
+    assert 'secret-value' not in synced.text
+
+    counted = await db_query.read(
+        DatabaseConnection(engine='mysql', database='ry-vue'), '',
+        db_query.Count(schema_name='ry-vue', table='sys_user'),
+    )
+    assert counted == {'count': 7}
+    assert any('FROM `ry-vue`.`sys_user`' in sql for sql, _ in executed)
+
+    with pytest.raises(Exception):
+        db_query.Table(schema_name='ry`vue', table='sys_user')
+    with pytest.raises(Exception):
+        db_query.Table(schema_name='ry-vue', table='bad-table')
+
+
 async def test_postgres_on_isolated_test_database(client, db_session):
     url = make_url(Settings().test_database_url.get_secret_value())
     schema, pid, _ = (await db_session.execute(text("SELECT current_schema(), pg_backend_pid(), 'private-literal'"))).one()
