@@ -37,7 +37,11 @@ export function handoverText(data: Overview, env: string) {
     lines.push('', '待审批（按到期时间）');
     const titles = new Map(issues.map(issue => [issue.id, issue.title]));
     for (const ticket of tickets) {
-      const source = ticket.source === 'copilot' ? '运维对话' : titles.get(ticket.incident_id) ?? '审批中心';
+      const source = ticket.source === 'copilot'
+        ? '运维对话'
+        : ticket.source === 'cluster'
+          ? '集群变更'
+          : (ticket.incident_id ? titles.get(ticket.incident_id) : undefined) ?? '审批中心';
       lines.push(`- [${ticket.env.toUpperCase()}] ${line(source)} · ${localTime(ticket.expires_at)} 到期 · ${ticket.id.slice(0, 8)}`);
     }
   }

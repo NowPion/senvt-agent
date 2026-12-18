@@ -41,8 +41,8 @@ class TicketSummaryRead(BaseModel):
     target: str | None = None
     incident_title: str | None = None
     id: UUID
-    incident_id: UUID
-    action_type: RemediationActionType
+    incident_id: UUID | None
+    action_type: str
     display_command: str
     payload_sha256: str
     rollback_hint: str

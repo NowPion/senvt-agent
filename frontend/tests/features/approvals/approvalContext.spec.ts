@@ -64,4 +64,61 @@ describe('审批工作台', () => {
       expect(approve).not.toHaveBeenCalled();
     } finally { wrapper.unmount(); }
   });
+
+  it('routes cluster approvals through cluster endpoints and keeps the confirmation open across polls', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const clusterTicket = {
+      ...ticket,
+      id: 'cluster-ticket-1',
+      incident_id: null,
+      source: 'cluster' as const,
+      target: '集群 stage',
+      incident_title: null,
+      display_command: 'orders/Deployment/web · 扩缩容 2 → 4 副本',
+      action_type: 'k8s_scale_deployment',
+      baseline_fingerprint: 'fp-123',
+      expires_at: '2026-01-01T01:00:00Z',
+    };
+    vi.setSystemTime(new Date(clusterTicket.created_at));
+    vi.spyOn(api, 'listApprovals').mockResolvedValue([clusterTicket]);
+    vi.spyOn(api, 'listAuditLogs').mockResolvedValue([]);
+    const approveIncident = vi.spyOn(api, 'approveTicket');
+    const approveCluster = vi.spyOn(api, 'approveClusterTicket').mockResolvedValue({
+      ticket_id: clusterTicket.id, status: 'APPROVED', execution_state: 'ready', output: '变更已提交，复检确认 Deployment 已就绪。',
+    });
+    const rejectCluster = vi.spyOn(api, 'rejectClusterTicket').mockResolvedValue({ ticket_id: clusterTicket.id, status: 'REJECTED' });
+    const escalateCluster = vi.spyOn(api, 'escalateClusterTicket').mockResolvedValue({ ticket_id: clusterTicket.id, status: 'ESCALATED' });
+    const router = createRouter({ history: createMemoryHistory(), routes });
+    await router.push('/approvals');
+    const wrapper = mount(ApprovalsAuditPage, { global: { plugins: [router, ElementPlus] } });
+    try {
+      await flushPromises();
+      expect(wrapper.text()).toContain('集群 stage');
+      expect(wrapper.text()).toContain('查看集群');
+      expect(wrapper.text()).not.toContain('查看故障');
+      await wrapper.get('[data-testid="review-approve"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.get('[role="dialog"]').text()).not.toContain('故障 null');
+      await vi.advanceTimersByTimeAsync(15000);
+      await flushPromises();
+      expect(wrapper.find('[data-testid="submit-decision"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="submit-decision"]').trigger('click');
+      await flushPromises();
+      expect(approveCluster).toHaveBeenCalledWith(clusterTicket.id);
+      expect(approveIncident).not.toHaveBeenCalled();
+
+      await wrapper.get('[data-testid="review-reject"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('textarea').setValue('先观察副本健康');
+      await wrapper.get('[data-testid="submit-decision"]').trigger('click');
+      await flushPromises();
+      expect(rejectCluster).toHaveBeenCalledWith(clusterTicket.id, '先观察副本健康');
+
+      await wrapper.get('[data-testid="review-escalate"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-testid="submit-decision"]').trigger('click');
+      await flushPromises();
+      expect(escalateCluster).toHaveBeenCalledWith(clusterTicket.id);
+    } finally { wrapper.unmount(); }
+  });
 });

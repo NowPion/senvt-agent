@@ -2,18 +2,19 @@ from datetime import datetime, timedelta
 import hashlib
 import hmac
 import json
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import desc, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.approvals.models import ApprovalTicket, TicketStatus
+from app.approvals.models import ApprovalTicket, ClusterApprovalTicket, TicketStatus
 from app.assets.models import EnvironmentType
 from app.db import required, utcnow
 from app.gateway.policy import PolicyEngine, RemediationActionType, RiskLevel
 from app.incidents.models import AgentRunTrace, Incident, IncidentState
+from app.security.vault import scrub_sensitive_text
 
 
 class TicketConflictError(RuntimeError):
@@ -37,6 +38,20 @@ class StructuredActionPayload(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     display_command: str
     rollback_hint: str = ''
+
+
+class DeploymentAction(StructuredActionPayload):
+    # This catalog is not exposed to the incident planner or Copilot.
+    action_type: Literal['k8s_scale_deployment', 'k8s_rollout_restart', 'k8s_rollback_replicaset']
+    cluster_id: UUID
+    app_id: None = None
+    host_id: None = None
+    impact: str
+    env: EnvironmentType
+
+    @property
+    def fingerprint(self) -> str:
+        return canonical_payload_sha256(self.model_dump(mode='json'))
 
 
 class OneTimeExecutionToken(BaseModel):
@@ -70,6 +85,10 @@ class ApprovalService:
         baseline_fingerprint: str,
         ttl_minutes: int = 30,
     ) -> ApprovalTicket:
+        if action.cluster_id and action.action_type in {
+            RemediationActionType.K8S_SCALE_DEPLOYMENT, RemediationActionType.K8S_ROLLOUT_RESTART,
+        }:
+            raise PermissionError('请从集群总览预览并提交 Deployment 变更')
         decision = PolicyEngine.classify_tool_call(action.action_type, action.params, env=env)
         if decision.risk == RiskLevel.L3_FORBIDDEN:
             raise PermissionError(f'Forbidden action cannot be queued for approval: {decision.reason}')
@@ -93,6 +112,17 @@ class ApprovalService:
         await session.refresh(ticket)
         return ticket
 
+    async def create_cluster_ticket(self, session: AsyncSession, action: DeploymentAction) -> ClusterApprovalTicket:
+        ticket = ClusterApprovalTicket(
+            cluster_id=action.cluster_id, action_type=action.action_type, action_payload=action.model_dump(mode='json'),
+            payload_sha256=action.fingerprint, baseline_fingerprint=action.fingerprint, env=action.env,
+            display_command=action.display_command, rollback_hint=action.rollback_hint,
+            status=TicketStatus.PENDING, expires_at=utcnow() + timedelta(minutes=30),
+        )
+        session.add(ticket)
+        await session.commit()
+        return ticket
+
     async def get_ticket(self, session: AsyncSession, ticket_id: UUID) -> ApprovalTicket:
         return await required(session, ApprovalTicket, ticket_id)
 
@@ -106,6 +136,9 @@ class ApprovalService:
 
     async def expire_pending(self, session: AsyncSession) -> None:
         now = utcnow()
+        await session.execute(update(ClusterApprovalTicket).where(
+            ClusterApprovalTicket.status == TicketStatus.PENDING, ClusterApprovalTicket.expires_at <= now,
+        ).values(status=TicketStatus.EXPIRED, decided_at=now))
         # The resolution path also locks incident before ticket. Expire in that order.
         awaiting = select(ApprovalTicket.incident_id).where(
             ApprovalTicket.status == TicketStatus.PENDING, ApprovalTicket.expires_at <= now,
@@ -130,144 +163,80 @@ class ApprovalService:
             ) for key in affected)
         await session.commit()
 
-    async def approve_ticket(
-        self,
-        session: AsyncSession,
-        ticket_id: UUID,
-        approver: str,
-    ) -> OneTimeExecutionToken:
+    async def _decide(self, session: AsyncSession, ticket_id: UUID, actor: str, status: TicketStatus,
+                      *, cluster: bool, **fields) -> ApprovalTicket | ClusterApprovalTicket:
+        # Never fall back to a different source when an id is missing.
+        model = ClusterApprovalTicket if cluster else ApprovalTicket
         now = utcnow()
-        jti = uuid4().hex
-        result = await session.execute(
-            update(ApprovalTicket)
-            .where(
-                ApprovalTicket.id == ticket_id,
-                ApprovalTicket.status == TicketStatus.PENDING,
-                ApprovalTicket.expires_at > now,
-            )
-            .values(
-                status=TicketStatus.APPROVED,
-                approver=approver,
-                decided_at=now,
-                token_jti=jti,
-            )
-        )
+        result = await session.execute(update(model).where(
+            model.id == ticket_id, model.status == TicketStatus.PENDING, model.expires_at > now,
+        ).values(status=status, approver=actor, decided_at=now, **fields))
         if result.rowcount != 1:
-            await required(session, ApprovalTicket, ticket_id)
-            # Release this owner's lock before scanning other expired tickets in deterministic order.
+            await required(session, model, ticket_id)
             await session.commit()
-            await self.expire_pending(session)
+            if status == TicketStatus.APPROVED:
+                await self.expire_pending(session)
             raise TicketConflictError(f'Ticket {ticket_id} is no longer PENDING or has expired')
-
         await session.commit()
-        ticket = await required(session, ApprovalTicket, ticket_id)
-        token_exp = now + timedelta(minutes=5)
+        return await required(session, model, ticket_id)
+
+    async def approve_ticket(self, session: AsyncSession, ticket_id: UUID, approver: str,
+                             *, cluster: bool = False) -> OneTimeExecutionToken:
+        jti = ('cluster-' if cluster else '') + uuid4().hex
+        ticket = await self._decide(session, ticket_id, approver, TicketStatus.APPROVED, cluster=cluster, token_jti=jti)
+        token_exp = min(utcnow() + timedelta(minutes=5), ticket.expires_at)
         sig = self._sign(jti, ticket.id, ticket.payload_sha256, token_exp)
-        return OneTimeExecutionToken(
-            jti=jti,
-            ticket_id=ticket.id,
-            payload_sha256=ticket.payload_sha256,
-            expires_at=token_exp,
-            signature=sig,
-        )
+        return OneTimeExecutionToken(jti=jti, ticket_id=ticket.id, payload_sha256=ticket.payload_sha256,
+                                     expires_at=token_exp, signature=sig)
 
-    async def reject_ticket(
-        self,
-        session: AsyncSession,
-        ticket_id: UUID,
-        approver: str,
-        guidance: str,
-    ) -> ApprovalTicket:
-        now = utcnow()
-        result = await session.execute(
-            update(ApprovalTicket)
-            .where(
-                ApprovalTicket.id == ticket_id,
-                ApprovalTicket.status == TicketStatus.PENDING,
-                ApprovalTicket.expires_at > now,
-            )
-            .values(
-                status=TicketStatus.REJECTED,
-                approver=approver,
-                decided_at=now,
-                rejection_guidance=guidance,
-            )
-        )
-        if result.rowcount != 1:
-            await required(session, ApprovalTicket, ticket_id)
-            await session.commit()
-            raise TicketConflictError(f'Ticket {ticket_id} cannot be rejected because it is not PENDING')
-        await session.commit()
-        return await required(session, ApprovalTicket, ticket_id)
+    async def reject_ticket(self, session: AsyncSession, ticket_id: UUID, approver: str, guidance: str,
+                            *, cluster: bool = False) -> ApprovalTicket | ClusterApprovalTicket:
+        return await self._decide(session, ticket_id, approver, TicketStatus.REJECTED,
+                                  cluster=cluster, rejection_guidance=guidance)
 
-    async def escalate_ticket(
-        self,
-        session: AsyncSession,
-        ticket_id: UUID,
-        operator: str,
-    ) -> ApprovalTicket:
-        now = utcnow()
-        result = await session.execute(
-            update(ApprovalTicket)
-            .where(
-                ApprovalTicket.id == ticket_id,
-                ApprovalTicket.status == TicketStatus.PENDING,
-                ApprovalTicket.expires_at > now,
-            )
-            .values(
-                status=TicketStatus.ESCALATED,
-                approver=operator,
-                decided_at=now,
-                rejection_guidance='Escalated to human operator',
-            )
-        )
-        if result.rowcount != 1:
-            await required(session, ApprovalTicket, ticket_id)
-            await session.commit()
-            raise TicketConflictError(f'Ticket {ticket_id} cannot be escalated because it is no longer PENDING')
-        await session.commit()
-        return await required(session, ApprovalTicket, ticket_id)
+    async def escalate_ticket(self, session: AsyncSession, ticket_id: UUID, operator: str,
+                              *, cluster: bool = False) -> ApprovalTicket | ClusterApprovalTicket:
+        return await self._decide(session, ticket_id, operator, TicketStatus.ESCALATED,
+                                  cluster=cluster, rejection_guidance='Escalated to human operator')
 
     async def verify_and_consume_token(
-        self,
-        session: AsyncSession,
-        ticket_id: UUID,
-        token: OneTimeExecutionToken,
-    ) -> ApprovalTicket:
+        self, session: AsyncSession, ticket_id: UUID, token: OneTimeExecutionToken, *, cluster: bool = False,
+    ) -> ApprovalTicket | ClusterApprovalTicket:
         now = utcnow()
-        if token.ticket_id != ticket_id or token.expires_at <= now:
+        if token.ticket_id != ticket_id or token.expires_at <= now or token.jti.startswith('cluster-') != cluster:
             raise TokenVerificationError('Execution token is expired or bound to a different ticket')
-
         expected_sig = self._sign(token.jti, token.ticket_id, token.payload_sha256, token.expires_at)
         if not hmac.compare_digest(expected_sig, token.signature):
             raise TokenVerificationError('Execution token HMAC signature mismatch')
 
-        ticket = await required(session, ApprovalTicket, ticket_id)
-        # The incident row serializes recovery and the one-time execution decision. Chat tickets have no incident.
-        owner = (await session.execute(select(Incident.state, Incident.source, Incident.dedup_key).where(
-            Incident.id == ticket.incident_id,
-        ).with_for_update())).one_or_none()
-        if owner and (owner.state == IncidentState.RESOLVED or (
-                owner.source == 'health_probe' and ':retired:' in (owner.dedup_key or ''))):
-            raise TokenVerificationError('故障已恢复或原探针已变更，取消尚未执行的操作')
+        model = ClusterApprovalTicket if cluster else ApprovalTicket
+        ticket = await session.get(model, ticket_id, populate_existing=True, with_for_update=cluster)
+        if ticket is None:
+            raise TokenVerificationError('Execution ticket not found')
+        if cluster:
+            payload = ticket.action_payload
+            if (str(ticket.cluster_id) != payload.get('cluster_id') or ticket.env != payload.get('env')
+                    or ticket.action_type != payload.get('action_type') or ticket.display_command != payload.get('display_command')
+                    or ticket.rollback_hint != payload.get('rollback_hint') or ticket.baseline_fingerprint != token.payload_sha256):
+                raise TokenVerificationError('集群工单基线或目标已改变，拒绝执行')
+        else:
+            # The incident row serializes recovery and execution. Chat tickets have no incident.
+            owner = (await session.execute(select(Incident.state, Incident.source, Incident.dedup_key).where(
+                Incident.id == ticket.incident_id,
+            ).with_for_update())).one_or_none()
+            if owner and (owner.state == IncidentState.RESOLVED or (
+                    owner.source == 'health_probe' and ':retired:' in (owner.dedup_key or ''))):
+                raise TokenVerificationError('故障已恢复或原探针已变更，取消尚未执行的操作')
         computed_hash = canonical_payload_sha256(ticket.action_payload)
         if computed_hash != ticket.payload_sha256 or computed_hash != token.payload_sha256:
             raise TokenVerificationError('Ticket payload hash tampered after approval')
 
-        result = await session.execute(
-            update(ApprovalTicket)
-            .where(
-                ApprovalTicket.id == ticket_id,
-                ApprovalTicket.status == TicketStatus.APPROVED,
-                ApprovalTicket.token_jti == token.jti,
-                ApprovalTicket.token_consumed_at.is_(None),
-            )
-            .values(token_consumed_at=now)
-        )
+        result = await session.execute(update(model).where(
+            model.id == ticket_id, model.status == TicketStatus.APPROVED, model.token_jti == token.jti,
+            model.token_consumed_at.is_(None), model.expires_at > now, model.payload_sha256 == computed_hash,
+        ).values(token_consumed_at=now))
         if result.rowcount != 1:
             await session.commit()
             raise TokenVerificationError('Execution token already consumed or ticket not approved')
-
         await session.commit()
-        await session.refresh(ticket)
         return ticket

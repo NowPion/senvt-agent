@@ -18,10 +18,7 @@ class TicketStatus(StrEnum):
     EXPIRED = 'EXPIRED'
 
 
-class ApprovalTicket(Record):
-    __tablename__ = 'approval_tickets'
-    incident_id: Mapped[UUID] = mapped_column(index=True)
-    action_type: Mapped[RemediationActionType]
+class TicketFields:
     action_payload: Mapped[dict] = mapped_column(JSON)
     payload_sha256: Mapped[str]
     display_command: Mapped[str]
@@ -35,6 +32,20 @@ class ApprovalTicket(Record):
     rejection_guidance: Mapped[str | None] = mapped_column(default=None)
     token_jti: Mapped[str | None] = mapped_column(default=None)
     token_consumed_at: Mapped[datetime | None] = mapped_column(default=None)
+
+
+class ApprovalTicket(TicketFields, Record):
+    __tablename__ = 'approval_tickets'
+    incident_id: Mapped[UUID] = mapped_column(index=True)
+    action_type: Mapped[RemediationActionType]
+
+
+class ClusterApprovalTicket(TicketFields, Record):
+    """Keep the old non-null owner and PostgreSQL action enum untouched."""
+    __tablename__ = 'cluster_approval_tickets'
+    cluster_id: Mapped[UUID] = mapped_column(index=True)
+    action_type: Mapped[str]
+    incident_id = None
 
 
 class AuditLog(Record):

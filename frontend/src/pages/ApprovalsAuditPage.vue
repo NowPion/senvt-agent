@@ -56,8 +56,11 @@ async function refresh(queueOnly = false) {
       issue.value = '';
       tickets.value = items;
       const ticket = pending.value?.ticket;
-      if (ticket && !items.some(item => item.id === ticket.id && item.status === 'PENDING' && item.source === 'incident')) {
-        withdrawn.value = `「${ticket.incident_title || ticket.target}」已不再待审批，请核对故障状态。`;
+      const actionable = (source?: TicketSummaryRead['source']) => source === 'incident' || source === 'cluster';
+      if (ticket && !items.some(item => item.id === ticket.id && item.status === 'PENDING' && item.source === ticket.source && actionable(item.source))) {
+        withdrawn.value = ticket.source === 'cluster'
+          ? `「${ticket.display_command || ticket.target}」已不再待审批，请核对集群状态。`
+          : `「${ticket.incident_title || ticket.target}」已不再待审批，请核对故障状态。`;
         pending.value = undefined;
         guidance.value = '';
       }
@@ -82,7 +85,20 @@ async function submit() {
   if (expired.value || (action === 'reject' && !guidance.value.trim())) return;
   busy.value = ticket.id;
   try {
-    if (action === 'approve') {
+    if (ticket.source === 'cluster') {
+      if (action === 'approve') {
+        const reply = await api.approveClusterTicket(ticket.id);
+        if (reply.execution_state === 'ready') ElMessage.success(reply.output || '变更已提交并确认就绪');
+        else if (reply.execution_state === 'submitted') ElMessage.info(reply.output || '变更已提交，尚未确认就绪');
+        else ElMessage.warning(reply.output || '提交结果未确认，请核对集群状态，切勿重复提交');
+      } else if (action === 'reject') {
+        await api.rejectClusterTicket(ticket.id, guidance.value.trim());
+        ElMessage.info('已驳回集群变更申请');
+      } else {
+        await api.escalateClusterTicket(ticket.id);
+        ElMessage.info('已转人工接管');
+      }
+    } else if (action === 'approve') {
       const reply = await api.approveTicket(ticket.id);
       if (reply.incident_state === 'Escalated') ElMessage.warning('已批准，处置未确认恢复，已转人工');
       else if (reply.incident_state === 'Resolved') ElMessage.success('故障已恢复，请在详情核对执行记录和恢复依据');
@@ -129,6 +145,7 @@ async function submit() {
         <div class="meta"><b>{{ item.env.toUpperCase() }}</b> {{ item.status === 'PENDING' && Date.parse(item.expires_at) <= now ? '已过期' : labels[item.status] }} · {{ localTime(item.created_at) }} · 基线 {{ item.baseline_fingerprint }}</div>
         <div v-if="item.target">{{ item.target }}</div>
         <p v-if="item.source === 'incident'">{{ item.incident_title }} · 故障 {{ item.incident_id }}</p>
+        <p v-else-if="item.source === 'cluster'">集群变更 · 执行前会重新核对基线与版本</p>
         <strong class="mono">{{ item.display_command }}</strong>
         <p v-if="item.rollback_hint">回退建议　{{ item.rollback_hint }}</p>
         <p v-if="item.status === 'PENDING'">有效期至 {{ localTime(item.expires_at) }}</p>
@@ -136,13 +153,14 @@ async function submit() {
       </div>
       <div class="actions">
         <span v-if="item.source === 'unknown'" class="muted">来源已失效</span>
-        <RouterLink v-else-if="item.source === 'copilot'" :to="{ name: 'workbench', query: { mode: 'copilot', sessionId: item.incident_id } }">查看原对话</RouterLink>
+        <RouterLink v-else-if="item.source === 'copilot' && item.incident_id" :to="{ name: 'workbench', query: { mode: 'copilot', sessionId: item.incident_id } }">查看原对话</RouterLink>
         <template v-else>
-          <RouterLink :to="{ name: 'workbench', query: { mode: 'incidents', incidentId: item.incident_id } }">查看故障</RouterLink>
+          <RouterLink v-if="item.source === 'incident' && item.incident_id" :to="{ name: 'workbench', query: { mode: 'incidents', incidentId: item.incident_id } }">查看故障</RouterLink>
+          <RouterLink v-else-if="item.source === 'cluster'" :to="{ name: 'k8s' }">查看集群</RouterLink>
           <template v-if="item.status === 'PENDING' && Date.parse(item.expires_at) > now && item.target">
             <el-button data-testid="review-approve" type="primary" :disabled="!!busy || loading || !!issue" @click="pending = { ticket: item, action: 'approve' }">批准</el-button>
-            <el-button :disabled="!!busy || loading || !!issue" @click="pending = { ticket: item, action: 'reject' }">驳回</el-button>
-            <el-button :disabled="!!busy || loading || !!issue" @click="pending = { ticket: item, action: 'escalate' }">转人工</el-button>
+            <el-button data-testid="review-reject" :disabled="!!busy || loading || !!issue" @click="pending = { ticket: item, action: 'reject' }">驳回</el-button>
+            <el-button data-testid="review-escalate" :disabled="!!busy || loading || !!issue" @click="pending = { ticket: item, action: 'escalate' }">转人工</el-button>
           </template>
         </template>
       </div>
@@ -154,7 +172,8 @@ async function submit() {
     :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy" @close="pending = undefined; guidance = ''">
     <div class="space-y-3 [overflow-wrap:anywhere]">
       <strong>{{ pending.ticket.env.toUpperCase() }} · {{ pending.ticket.target }}</strong>
-      <p>{{ pending.ticket.incident_title }} · 故障 {{ pending.ticket.incident_id }}</p>
+      <p v-if="pending.ticket.source === 'incident'">{{ pending.ticket.incident_title }} · 故障 {{ pending.ticket.incident_id }}</p>
+      <p v-else-if="pending.ticket.source === 'cluster'">集群变更 · 基线 {{ pending.ticket.baseline_fingerprint }}</p>
       <pre class="code-panel">{{ pending.ticket.display_command }}</pre>
       <p v-if="pending.ticket.rollback_hint">回退建议　{{ pending.ticket.rollback_hint }}</p>
       <el-input v-if="pending.action === 'reject'" v-model="guidance" type="textarea" aria-label="驳回意见" placeholder="填写修改建议" />

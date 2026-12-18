@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { handoverText } from '../../src/features/overview/handover';
+import { buildQueue } from '../../src/features/overview/queue';
 import type { Overview } from '../../src/features/overview/types';
 
 const now = '2026-02-01T15:00:00Z';
@@ -37,5 +38,24 @@ describe('交班摘要', () => {
     expect(text).toContain('未接入应用');
     expect(text).not.toContain('健康正常');
     expect(text).not.toContain('下单失败');
+  });
+
+  it('renders cluster approval tickets without an incident id in handover and duty queue', () => {
+    const withCluster: Overview = {
+      ...snapshot,
+      tickets: [
+        ...snapshot.tickets,
+        { id: 'c1', incident_id: null, env: 'prod', source: 'cluster', created_at: now,
+          display_command: 'orders/Deployment/web · 扩缩容 2 → 4 副本', expires_at: '2026-02-01T15:09:00Z' },
+      ],
+    };
+    const text = handoverText(withCluster, 'prod');
+    expect(text).toContain('待审批 2');
+    expect(text).toContain('集群变更');
+    expect(text).not.toContain('orders/Deployment/web');
+    const rows = buildQueue(withCluster, 'prod', '集群变更');
+    expect(rows).toHaveLength(1);
+    expect(rows[0].context).toBe('集群变更');
+    expect(rows[0].to).toEqual({ name: 'approvals' });
   });
 });

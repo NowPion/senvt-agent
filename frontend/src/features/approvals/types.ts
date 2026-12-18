@@ -6,8 +6,8 @@ export interface TicketSummaryRead {
   target?: string | null;
   incident_title?: string | null;
   id: string;
-  source?: 'incident' | 'copilot' | 'unknown';
-  incident_id: string;
+  source?: 'incident' | 'copilot' | 'cluster' | 'unknown';
+  incident_id: string | null;
   action_type: string;
   display_command: string;
   payload_sha256: string;

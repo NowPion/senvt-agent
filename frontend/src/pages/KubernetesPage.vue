@@ -7,6 +7,7 @@ import ClusterNetwork from '../features/assets/ClusterNetwork.vue';
 import ClusterInspection from '../features/assets/ClusterInspection.vue';
 import PodDetail from '../features/assets/PodDetail.vue';
 import DiagnosticTokenDialog from '../features/assets/DiagnosticTokenDialog.vue';
+import DeploymentChange from '../features/approvals/DeploymentChange.vue';
 import type { ClusterOverview, K8sClusterRead } from '../features/assets/types';
 import { ApiError } from '../shared/api/http';
 
@@ -199,6 +200,7 @@ function readiness(rows: { ready: boolean | null }[]) {
                 <tr v-if="openDeployment === row.name"><td colspan="2" class="detail">
                   <p>已更新 {{ row.updated ?? '—' }} · 可用 {{ row.available ?? '—' }}</p>
                   <p class="muted">{{ row.observed == null ? '版本观测未确认' : row.observed ? '已观测最新版本' : '尚未观测最新版本' }}</p>
+                  <DeploymentChange :cluster="selected" :namespace="snapshot.namespace" :deployment="row.name" :desired="row.desired" />
                 </td></tr>
               </template></tbody>
             </table>

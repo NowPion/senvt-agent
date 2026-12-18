@@ -11,7 +11,7 @@ from app.api.apps import HealthRead
 from app.api.deps import get_container, get_session
 from app.api.incidents import IncidentFields, IncidentListItem, incident_list_items
 from app.api.overview_trends import TrendResponse, find_trends
-from app.approvals.models import ApprovalTicket, TicketStatus
+from app.approvals.models import ApprovalTicket, ClusterApprovalTicket, TicketStatus
 from app.approvals.queue import TicketSource, decision_queue
 from app.assets.models import AssetHost, AssetK8sCluster, EnvironmentType
 from app.db import utcnow
@@ -48,7 +48,7 @@ class AppSummary(BaseModel):
 class QueuedApproval(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
-    incident_id: UUID
+    incident_id: UUID | None = None
     env: EnvironmentType
     display_command: str
     source: TicketSource = 'unknown'
@@ -104,6 +104,23 @@ async def overview(
             ApprovalTicket.expires_at, ApprovalTicket.created_at,
         ))
     )
+    cluster_tickets = await session.execute(
+        decision_queue(TicketStatus.PENDING, actionable=True, cluster=True).options(load_only(
+            ClusterApprovalTicket.env, ClusterApprovalTicket.display_command,
+            ClusterApprovalTicket.expires_at, ClusterApprovalTicket.created_at,
+        ))
+    )
+    queued_tickets = [
+        QueuedApproval.model_validate(ticket).model_copy(update={'source': source})
+        for ticket, source, _ in tickets
+    ] + [
+        QueuedApproval(
+            id=ticket.id, incident_id=None, env=ticket.env, display_command=ticket.display_command,
+            source=source, expires_at=ticket.expires_at, created_at=ticket.created_at,
+        )
+        for ticket, source, _ in cluster_tickets
+    ]
+    queued_tickets.sort(key=lambda row: row.created_at, reverse=True)
     releases = await session.scalars(
         select(DeploymentRelease).options(load_only(
             DeploymentRelease.app_id, DeploymentRelease.version, DeploymentRelease.status,
@@ -123,7 +140,6 @@ async def overview(
                          active_version=app.active_version, monitored=bool(app.healthcheck_url),
                          health=HealthRead.model_validate(check) if check else None) for app, check in apps],
         incidents=await incident_list_items(session, incidents),
-        tickets=[QueuedApproval.model_validate(ticket).model_copy(update={'source': source})
-                 for ticket, source, _ in tickets],
+        tickets=queued_tickets,
         releases=[RecentRelease.model_validate(release) for release in releases],
     )

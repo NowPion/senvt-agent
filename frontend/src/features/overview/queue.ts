@@ -42,14 +42,15 @@ export function buildQueue(data: Overview, env: string, search: string): Row[] {
   const incidents = new Map(data.incidents.map(incident => [incident.id, incident]));
   for (const ticket of data.tickets) {
     if (ticket.source === 'unknown') continue;
-    const incident = incidents.get(ticket.incident_id);
+    const incident = ticket.incident_id ? incidents.get(ticket.incident_id) : undefined;
     const app = apps.get(incident?.app_id ?? '');
-    if (!keep(ticket.env) || !matches(search, ticket.display_command, incident?.title ?? '', incident?.owner ?? '', app?.slug ?? '', app?.name ?? '')) continue;
-    const chat = ticket.source === 'copilot';
+    const isCluster = ticket.source === 'cluster';
+    if (!keep(ticket.env) || !matches(search, ticket.display_command, isCluster ? '集群变更' : '', incident?.title ?? '', incident?.owner ?? '', app?.slug ?? '', app?.name ?? '')) continue;
+    const chat = ticket.source === 'copilot' && !!ticket.incident_id;
     rows.push({ id: ticket.id, kind: 'approval', label: '待审批', title: ticket.display_command,
-      context: chat ? '运维对话' : incident?.title ?? '审批中心', env: ticket.env, time: ticket.created_at, priority: 2,
-      to: chat ? { name: 'workbench', query: { mode: 'copilot', sessionId: ticket.incident_id } }
-        : incident ? { name: 'workbench', query: { mode: 'incidents', incidentId: ticket.incident_id } }
+      context: chat ? '运维对话' : isCluster ? '集群变更' : incident?.title ?? '审批中心', env: ticket.env, time: ticket.created_at, priority: 2,
+      to: chat ? { name: 'workbench', query: { mode: 'copilot', sessionId: ticket.incident_id! } }
+        : incident && ticket.incident_id ? { name: 'workbench', query: { mode: 'incidents', incidentId: ticket.incident_id } }
         : { name: 'approvals' } });
   }
   return rows.sort((a, b) => a.priority - b.priority || Date.parse(b.time) - Date.parse(a.time));
