@@ -12,12 +12,21 @@ import AppIcon from '../../shared/AppIcon.vue';
 
 const props = defineProps<ChatLink>();
 const emit = defineEmits<{ select: [id: string, replace?: boolean] }>();
-const { apps, hosts, errors, load, loading: loadingTargets } = useTargets(false);
+const { apps, hosts, clusters, errors, load, loading: loadingTargets } = useTargets(true);
 const {
-  sessions, active, draft, hostId, appId, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
+  sessions, active, draft, hostId, appId, clusterId, namespace, clusterName, clusterMode, clusterError, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
   listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession, investigate,
   loadList, open, newChat, remove, send, decide, style, remember, progress, stopping, stopInvestigation,
 } = useConversation(props, (id, replace) => emit('select', id, replace));
+watch([clusters, clusterId], () => {
+  const selected = clusters.value.find(item => item.id === clusterId.value);
+  clusterName.value = selected?.name ?? '';
+  if (clusterId.value && (!selected || !namespace.value || !selected.allowed_namespaces.includes(namespace.value))) {
+    clusterError.value = '集群或命名空间不可用，请从集群总览重新选择。';
+  } else {
+    clusterError.value = '';
+  }
+}, { immediate: true });
 const containerName = computed(() => {
   const app = apps.value.find(item => item.id === appId.value);
   if (app?.target_type === 'docker_compose' && app.healthcheck_url?.startsWith('docker://')) {
@@ -222,7 +231,7 @@ function submit(event?: KeyboardEvent) {
         <el-button v-if="active" :disabled="busy" @click="open(active.id)">刷新对话</el-button>
       </div>
       <div class="targets space-y-2 p-4">
-        <div class="grid gap-x-3 gap-y-2 sm:grid-cols-2 xl:grid-cols-[1fr_1fr_minmax(0,1.25fr)]">
+        <div v-if="!clusterMode" class="grid gap-x-3 gap-y-2 sm:grid-cols-2 xl:grid-cols-[1fr_1fr_minmax(0,1.25fr)]">
           <label>目标主机
             <el-select v-model="hostId" :disabled="busy || !!appId" clearable filterable placeholder="选择目标主机" aria-label="目标主机">
               <el-option v-for="host in hosts" :key="host.id" :value="host.id" :label="`${host.name} (${host.ip} / ${host.env})`" />
