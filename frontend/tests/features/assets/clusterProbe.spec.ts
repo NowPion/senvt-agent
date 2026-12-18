@@ -6,7 +6,7 @@ import AssetsPage from '../../../src/pages/AssetsPage.vue';
 
 const base = '/api/v1/assets/k8s-clusters';
 const clusters = [
-  { id: 'local', name: '本地集群', env: 'dev', allowed_namespaces: ['default', 'orders'], executor_configured: false, secret_masked: '******' },
+  { id: 'local', name: '本地集群', env: 'dev', allowed_namespaces: ['default', 'orders'], executor_configured: false, can_update_token: true, secret_masked: '******' },
   { id: 'other', name: '预演集群', env: 'staging', allowed_namespaces: ['stage'], executor_configured: true, secret_masked: '******' },
 ];
 const checks = [
@@ -112,6 +112,32 @@ describe('Kubernetes 集群检查', () => {
     await click('确认保存');
     expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body)).executor_kubeconfig).toBe(executor);
     expect(fetcher.mock.calls.some(([url]) => String(url).endsWith('/probe'))).toBe(false);
+  });
+
+  it('仅令牌身份可更新，关闭会清空，验证成功前不修改资产', async () => {
+    const { page, fetcher, click, button } = await render();
+    expect(page.findAll('article')[1].text()).not.toContain('更新诊断令牌');
+    await click('更新诊断令牌');
+    const input = () => page.get<HTMLInputElement>('[role="dialog"] input[type="password"]');
+    expect(button('验证并更新').attributes('disabled')).toBeDefined();
+    await input().setValue('discard-demo');
+    await click('取消');
+    await click('更新诊断令牌');
+    expect(input().element.value).toBe('');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await input().setValue('example-only');
+    fetcher.mockResolvedValueOnce(Response.json({ detail: '身份认证失败' }, { status: 502 }));
+    await click('验证并更新');
+    expect(fetcher.mock.calls[1][0]).toBe(`${base}/local/diagnostic-token`);
+    expect(fetcher.mock.calls[1][1]).toMatchObject({ method: 'PUT', body: JSON.stringify({ token: 'example-only' }) });
+    expect(input().element.value).toBe('');
+    expect(page.text()).toContain('身份认证失败');
+    await input().setValue('new-demo');
+    fetcher.mockResolvedValueOnce(Response.json(clusters[0]));
+    await click('验证并更新');
+    expect(page.text()).toContain('已更新诊断令牌');
+    expect(page.text()).not.toContain('new-demo');
+    expect(fetcher).toHaveBeenCalledTimes(3);
   });
 
   it('切换资产时取消在途请求，禁止并发重复检查', async () => {

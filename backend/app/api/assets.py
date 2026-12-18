@@ -21,6 +21,7 @@ from app.assets.schemas import (
     HostRead,
     K8sClusterCreate,
     K8sClusterRead,
+    K8sDiagnosticUpdate,
     RegistryCreate,
     RegistryRead,
 )
@@ -107,10 +108,11 @@ async def delete_registry(
 
 @router.get('/k8s-clusters', response_model=list[K8sClusterRead])
 async def list_k8s_clusters(
+    request: Request,
     session: AsyncSession = Depends(get_session),
     container: AppContainer = Depends(get_container),
 ):
-    return await container.asset_service.list_k8s_clusters(session)
+    return await container.asset_service.list_k8s_clusters(session, token_info=_allowed(request.scope, personal=True))
 
 
 class ClusterRoute(APIRoute):
@@ -147,6 +149,31 @@ async def create_k8s_cluster(
     if diagnostic & executor:
         raise HTTPException(422, '诊断与执行不能使用相同凭据，只需诊断时请留空执行 Kubeconfig')
     return await container.asset_service.create_k8s_cluster(session, body)
+
+
+@cluster_router.put('/k8s-clusters/{cluster_id}/diagnostic-token')
+async def update_k8s_diagnostic_token(
+    cluster_id: UUID,
+    body: K8sDiagnosticUpdate,
+    session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
+) -> K8sClusterRead:
+    try:
+        return await container.asset_service.update_diagnostic_token(session, cluster_id, body.token.get_secret_value())
+    except LookupError:
+        raise HTTPException(404, '集群或凭据不存在，请刷新列表') from None
+    except AssetInUseError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ReviewFailed as exc:
+        raise HTTPException(502, str(exc)) from None
+    except TimeoutError:
+        raise HTTPException(504, '权限自查超时，请核对网络后重试') from None
+    except ssl.SSLError:
+        raise HTTPException(502, 'TLS 校验失败，请核对集群证书') from None
+    except ValueError:
+        raise HTTPException(422, '请使用独立的诊断令牌，并核对所有允许命名空间中的读取权限和变更权限') from None
+    except Exception:
+        raise HTTPException(502, '未能确认令牌更新结果，请检查集群连接与权限') from None
 
 
 @cluster_router.post('/k8s-clusters/{cluster_id}/probe')

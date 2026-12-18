@@ -1335,6 +1335,59 @@
           }
         }
       }
+    },
+    "/api/v1/assets/k8s-clusters/{cluster_id}/diagnostic-token": {
+      "put": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Update K8S Diagnostic Token",
+        "operationId": "update_k8s_diagnostic_token_api_v1_assets_k8s_clusters__cluster_id__diagnostic_token_put",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/K8sDiagnosticUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/K8sClusterRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterValidationError"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2402,6 +2455,11 @@
             "type": "boolean",
             "title": "Executor Configured"
           },
+          "can_update_token": {
+            "type": "boolean",
+            "title": "Can Update Token",
+            "default": false
+          },
           "secret_masked": {
             "type": "string",
             "const": "******",
@@ -3045,6 +3103,24 @@
           "detail"
         ],
         "title": "ClusterValidationError"
+      },
+      "K8sDiagnosticUpdate": {
+        "properties": {
+          "token": {
+            "type": "string",
+            "maxLength": 16384,
+            "minLength": 1,
+            "format": "password",
+            "title": "Token",
+            "writeOnly": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "title": "K8sDiagnosticUpdate"
       }
     }
   }

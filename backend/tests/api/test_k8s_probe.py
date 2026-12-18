@@ -52,7 +52,7 @@ async def peer():
     with pem_descriptor(encoded) as certfile, pem_descriptor(b64encode(key_data)) as keyfile:
         context.load_cert_chain(certfile, keyfile)
     state = SimpleNamespace(requests=[], code=201, statuses={}, ready=asyncio.Event(), payload=None,
-                            cert=cert, key=key_data)
+                            cert=cert, key=key_data, started=asyncio.Event())
     state.ready.set()
 
     async def serve(reader, writer):
@@ -66,10 +66,13 @@ async def peer():
                 headers[key.lower()] = value.strip()
             body = json.loads(await reader.readexactly(int(headers['content-length'])))
             state.requests.append((request, headers.get('authorization'), body))
+            state.started.set()
             await state.ready.wait()
             attrs = body['spec']['resourceAttributes']
             resource = attrs['resource'] + ('/' + attrs['subresource'] if attrs.get('subresource') else '')
-            status = state.statuses.get(resource, {'allowed': attrs['verb'] in {'list', 'get'}})
+            status = state.statuses.get((attrs.get('namespace'), resource), state.statuses.get(resource))
+            if status is None:
+                status = {'allowed': attrs['verb'] in {'list', 'get'}}
             response = {'apiVersion': 'authorization.k8s.io/v1', 'kind': 'SelfSubjectAccessReview',
                         'status': status, 'message': 'sensitive-upstream-marker'}
             writer.write(f'HTTP/1.1 {state.code} Result\r\nContent-Type: application/json\r\nConnection: close\r\n'.encode())
@@ -195,6 +198,96 @@ async def test_invalid_stored_config_and_untrusted_certificate_do_not_reveal_dat
         assert result.status_code in {400, 502} and detail in result.json()['detail']
         assert 'do-not-echo' not in result.text and 'wrong.test' not in result.text
     assert not peer.requests
+
+
+async def test_update_token_checks_every_namespace_and_keeps_executor_and_binding(console, peer, db_session):
+    from uuid import UUID
+    from app.integrations.kubernetes import inline_kubeconfig
+
+    http, app = console
+    probe = await register(http, peer)
+    before, = (await http.get(BASE)).json()
+    assert before['can_update_token'] is True
+    endpoint = probe.removesuffix('probe') + 'diagnostic-token'
+    result = await http.put(endpoint, json={'token': 'fresh-demo'})
+    assert result.status_code == 200 and result.json() == before
+    assert result.headers['cache-control'] == 'no-store' and 'fresh-demo' not in result.text
+    assert len(peer.requests) == 16
+    assert {q['spec']['resourceAttributes']['namespace'] for _, _, q in peer.requests} == {'default', 'orders'}
+    assert all(identity == 'Bearer fresh-demo' for _, identity, _ in peer.requests)
+    assets = app.state.container.asset_service
+    cluster_id = UUID(before['id'])
+    stored = await assets.get_decrypted_k8s_kubeconfig(db_session, cluster_id)
+    assert inline_kubeconfig(stored) == inline_kubeconfig(peer.config.replace('demo-reader', 'fresh-demo'))
+    assert await assets.get_decrypted_k8s_kubeconfig(db_session, cluster_id, for_write=True) == peer.config.replace('demo-reader', 'demo-executor')
+    peer.requests.clear()
+    assert (await http.post(probe, json={'namespace': 'orders'})).status_code == 200
+    assert {r[1] for r in peer.requests} == {'Bearer fresh-demo'}
+
+
+async def test_update_token_refuses_extra_fields_alias_cert_and_executor_before_connecting(console, peer, db_session):
+    from uuid import UUID
+    from app.assets.models import AssetK8sCluster
+
+    http, _ = console
+    endpoint = (await register(http, peer)).removesuffix('probe') + 'diagnostic-token'
+    for payload in ({'token': 'demo-executor'}, {'token': 'do-not-echo\n'}, {'token': ' '}, {'token': 'x' * 17000},
+                    {'diagnostic_kubeconfig': peer.config}, {'token': 'do-not-echo', 'server': 'https://other.invalid'}):
+        result = await http.put(endpoint, json=payload)
+        assert result.status_code == 422 and 'do-not-echo' not in result.text and 'demo-executor' not in result.text
+    assert (await http.put(endpoint, json={'token': 'test'}, headers={'Host': 'other.test'})).status_code == 403
+    assert (await http.put(f'{BASE}/{uuid4()}/diagnostic-token', json={'token': 'test'})).status_code == 404
+    row = await db_session.get(AssetK8sCluster, UUID(endpoint.split('/')[-2]))
+    row.executor_secret_id = row.diagnostic_secret_id
+    await db_session.commit()
+    assert (await http.put(endpoint, json={'token': 'other'})).status_code == 409
+    listed, = (await http.get(BASE)).json()
+    assert not listed['executor_configured'] and not listed['can_update_token']
+    cert = (await http.post(BASE, json={'name': 'mtls', 'env': 'dev', 'diagnostic_kubeconfig': mtls(peer, peer.cert, peer.key)})).json()
+    assert not cert['can_update_token']
+    assert (await http.put(f"{BASE}/{cert['id']}/diagnostic-token", json={'token': 'test'})).status_code == 422
+    assert not peer.requests
+
+
+@pytest.mark.parametrize('case', ['expired', 'partial', 'write', 'unknown', 'redirect', 'changed'])
+async def test_update_failure_preserves_old_credential(console, peer, case, db_session):
+    from uuid import UUID
+    from app.assets.models import AssetK8sCluster
+
+    http, _ = console
+    probe = await register(http, peer)
+    endpoint = probe.removesuffix('probe') + 'diagnostic-token'
+    expected = 422
+    if case in {'expired', 'redirect'}:
+        peer.code = 401 if case == 'expired' else 307
+        expected = 502
+    elif case == 'partial':
+        peer.statuses[('orders', 'pods')] = {'allowed': False}
+    elif case == 'write':
+        peer.statuses[('orders', 'deployments/scale')] = {'allowed': True}
+    elif case == 'unknown':
+        peer.statuses['pods/exec'] = {'allowed': False, 'evaluationError': 'do-not-echo'}
+    elif case == 'changed':
+        expected = 409
+        peer.ready.clear()
+    task = asyncio.create_task(http.put(endpoint, json={'token': 'candidate-example'}))
+    if case == 'changed':
+        try:
+            await asyncio.wait_for(peer.started.wait(), 3)
+            row = await db_session.get(AssetK8sCluster, UUID(probe.split('/')[-2]))
+            row.allowed_namespaces = ['default']
+            await asyncio.wait_for(db_session.commit(), 3)
+        finally:
+            peer.ready.set()
+    result = await task
+    assert result.status_code == expected and 'candidate-example' not in result.text and 'do-not-echo' not in result.text
+    if case in {'expired', 'redirect'}:
+        assert len(peer.requests) == 1
+    peer.requests.clear()
+    peer.statuses.clear()
+    peer.code = 201
+    assert (await http.post(probe, json={'namespace': 'default'})).status_code == 200
+    assert {r[1] for r in peer.requests} == {'Bearer demo-reader'}
 
 
 def test_cluster_validation_errors_document_sanitized_detail(console):

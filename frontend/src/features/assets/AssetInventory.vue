@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, shallowRef } from 'vue';
 import { api } from '../../app/api';
 import { categories, type AssetKind, type useAssets } from './useAssets';
 import ClusterProbe from './ClusterProbe.vue';
+import DiagnosticTokenDialog from './DiagnosticTokenDialog.vue';
 import type { HostRead, RegistryRead, K8sClusterRead, DatasourceRead, AlertWebhookRead } from './types';
 
 type Asset = HostRead | RegistryRead | K8sClusterRead | DatasourceRead | AlertWebhookRead;
@@ -24,6 +25,12 @@ const actionNames = { probe: '连通探测', test: '发送测试通知', remove:
 type Action = keyof typeof actionNames;
 const pending = shallowRef<{ row: Asset; action: Action }>();
 const checking = shallowRef<K8sClusterRead>();
+const updating = shallowRef<K8sClusterRead>();
+function tokenSaved() {
+  failed.value = false;
+  result.value = `${updating.value?.name} 已更新诊断令牌`;
+  updating.value = undefined;
+}
 const working = ref(false);
 const result = ref('');
 const failed = ref(false);
@@ -119,11 +126,14 @@ async function apply() {
             <el-button :disabled="working" @click="pending = { action: 'probe', row }">连通探测</el-button>
           </template>
           <el-button v-if="'allowed_namespaces' in row" :disabled="working" aria-haspopup="dialog" @click="checking = row">检查连接与权限</el-button>
+          <el-button v-if="'allowed_namespaces' in row && row.can_update_token" :disabled="working" aria-haspopup="dialog"
+            @click="updating = row; result = ''">更新诊断令牌</el-button>
           <el-button v-if="'provider' in row" :disabled="working" @click="pending = { action: 'test', row }">发送测试</el-button>
           <el-button text type="danger" :disabled="working" @click="pending = { action: 'remove', row }">删除</el-button>
         </div>
       </article>
     </template>
+    <DiagnosticTokenDialog v-if="updating" :key="updating.id" :cluster="updating" @close="updating = undefined" @saved="tokenSaved" />
     <ClusterProbe v-if="checking" :key="checking.id" :cluster="checking" @close="checking = undefined" />
     <el-dialog v-if="pending" :model-value="true" :title="`确认${actionNames[pending.action]}`" width="min(440px, 94vw)"
       :show-close="!working" :close-on-click-modal="false" :close-on-press-escape="!working" @close="pending = undefined">

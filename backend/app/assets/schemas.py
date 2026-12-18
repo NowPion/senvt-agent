@@ -76,9 +76,22 @@ class K8sClusterCreate(K8sBase):
     executor_kubeconfig: SecretStr | None = None
 
 
+class K8sDiagnosticUpdate(DTO):
+    token: SecretStr = Field(min_length=1, max_length=16384)
+
+    @field_validator('token')
+    @classmethod
+    def bearer_value(cls, value):
+        token = value.get_secret_value()
+        if not token.isascii() or not token.isprintable() or ' ' in token:
+            raise ValueError('Expected a single token')
+        return value
+
+
 class K8sClusterRead(K8sBase):
     id: UUID
     executor_configured: bool
+    can_update_token: bool = False
     secret_masked: Literal['******'] = '******'
 
 

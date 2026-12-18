@@ -80,6 +80,21 @@ async def _review(api, namespace, verb, target):
             raise ReviewFailed('Kubernetes API 未返回有效的权限自查结果') from None
 
 
+async def check_replacement(raw: str, namespaces: list[str]) -> None:
+    # A namespace-scoped check is not a proof of read-only access everywhere.
+    async with asyncio.timeout(_TIMEOUT), kube_api(raw) as api:
+        for namespace in dict.fromkeys(namespaces):
+            for verb, resource in _CHECKS:
+                allowed = await _review(api, namespace, verb, resource)
+                if allowed is None:
+                    raise ValueError('Cannot verify permissions')
+                if verb in {'list', 'get'}:
+                    if not allowed and resource != 'pods/log':
+                        raise ValueError('Missing required read permission')
+                elif allowed:
+                    raise ValueError('Unexpected write permission')
+
+
 async def probe_access(raw: str, namespace: str) -> ProbeReport:
     checks = []
     async with asyncio.timeout(_TIMEOUT), kube_api(raw) as api:
