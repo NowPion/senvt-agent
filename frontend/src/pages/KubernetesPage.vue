@@ -135,7 +135,16 @@ function readiness(rows: { ready: boolean | null }[]) {
           <el-button v-if="selected.can_update_token" @click="updating = true">更新诊断令牌</el-button>
         </div>
         <div class="sections">
-          <ClusterSection data-section="pods" title="Pod" :status="snapshot.pods.status" :empty="!snapshot.pods.items.length"
+          <ClusterSection data-section="nodes" title="集群节点" :status="snapshot.nodes.status" :empty="!snapshot.nodes.items.length"
+            :summary="readiness(snapshot.nodes.items)" scope="需要集群级 list nodes 权限，命名空间授权不包含此项">
+            <table aria-label="节点状态">
+              <thead><tr><th>名称</th><th>Ready</th></tr></thead>
+              <tbody><tr v-for="row in snapshot.nodes.items" :key="row.name">
+                <td>{{ row.name }}</td><td :data-ready="row.ready">{{ readyLabel(row.ready) }}</td>
+              </tr></tbody>
+            </table>
+          </ClusterSection>
+          <ClusterSection data-section="pods" :namespace="namespace" title="Pod" :status="snapshot.pods.status" :empty="!snapshot.pods.items.length"
             :summary="readiness(snapshot.pods.items)">
             <table aria-label="Pod 状态">
               <thead><tr><th>名称</th><th>阶段</th><th>就绪</th><th>重启</th></tr></thead>
@@ -144,7 +153,7 @@ function readiness(rows: { ready: boolean | null }[]) {
               </tr></tbody>
             </table>
           </ClusterSection>
-          <ClusterSection data-section="deployments" title="Deployment" :status="snapshot.deployments.status"
+          <ClusterSection data-section="deployments" :namespace="namespace" title="Deployment" :status="snapshot.deployments.status"
             :empty="!snapshot.deployments.items.length" :summary="`${snapshot.deployments.items.length} 个工作负载`">
             <table aria-label="Deployment 副本">
               <thead><tr><th>名称</th><th>就绪 / 期望副本</th></tr></thead>
@@ -155,16 +164,7 @@ function readiness(rows: { ready: boolean | null }[]) {
               </tr></tbody>
             </table>
           </ClusterSection>
-          <ClusterSection data-section="nodes" title="集群节点" :status="snapshot.nodes.status" :empty="!snapshot.nodes.items.length"
-            :summary="readiness(snapshot.nodes.items)" scope="需要集群级 list nodes 权限，命名空间授权不包含此项">
-            <table aria-label="节点状态">
-              <thead><tr><th>名称</th><th>Ready</th></tr></thead>
-              <tbody><tr v-for="row in snapshot.nodes.items" :key="row.name">
-                <td>{{ row.name }}</td><td :data-ready="row.ready">{{ readyLabel(row.ready) }}</td>
-              </tr></tbody>
-            </table>
-          </ClusterSection>
-          <ClusterSection data-section="events" title="事件" :status="snapshot.events.status" :empty="snapshot.events.total === 0"
+          <ClusterSection data-section="events" :namespace="namespace" title="事件" :status="snapshot.events.status" :empty="snapshot.events.total === 0"
             :summary="`共 ${snapshot.events.total ?? '—'} 条`">
             <div class="events"><strong :class="{ warning: snapshot.events.warnings }">{{ snapshot.events.warnings ?? '—' }}</strong>
               <div>Warning 事件<p class="muted text-xs">按事件条目统计，不累加重复次数。</p></div>
@@ -176,6 +176,11 @@ function readiness(rows: { ready: boolean | null }[]) {
         <h2>{{ updated ? '已更新诊断令牌' : '尚未读取集群数据' }}</h2>
         <p class="mt-2">点击「读取总览」查看 Pod、Deployment、事件和可见的集群节点。</p>
       </div>
+      <p class="mt-4 muted text-sm">
+        节点属于整个集群，Pod、Deployment 和事件仅统计所选命名空间。集群外的服务请前往
+        <RouterLink class="manage" to="/hosts">主机与容器</RouterLink> 或
+        <RouterLink class="manage" to="/databases">数据库管理</RouterLink> 查看。
+      </p>
       <DiagnosticTokenDialog v-if="updating && selected" :cluster="selected" @close="updating = false" @saved="clear(); updated = true" />
     </template>
   </div>

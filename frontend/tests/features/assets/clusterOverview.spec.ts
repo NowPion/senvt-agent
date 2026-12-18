@@ -25,6 +25,7 @@ async function render(path = '/k8s?clusterId=alpha&namespace=orders', rows = clu
   const component = (await (route.component as () => Promise<{ default: object }>)()).default;
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/k8s', name: 'k8s', component }, { path: '/assets', name: 'assets', component: {} },
+    { path: '/hosts', component: {} }, { path: '/databases', component: {} },
   ] });
   await router.push(path);
   const page = mount(component, { attachTo: document.body, global: { plugins: [router, ElementPlus] } });
@@ -55,6 +56,24 @@ describe('Kubernetes 只读总览', () => {
     expect(page.get('[data-section="nodes"]').text()).toContain('未授权');
     expect(page.get('[data-section="nodes"]').text()).not.toContain('0 / 0');
     expect(page.text()).not.toContain('null');
+  });
+
+  it('空命名空间仍展示集群节点，并区分独立主机和数据库', async () => {
+    const { page, fetcher, read } = await render('/k8s');
+    const empty = { status: 'ok', items: [] };
+    fetcher.mockResolvedValueOnce(Response.json({ ...snapshot, namespace: 'default', pods: empty, deployments: empty,
+      nodes: { status: 'ok', items: [{ name: 'control', ready: true }, { name: 'worker-a', ready: true },
+        { name: 'worker-b', ready: null }] }, events: { status: 'ok', total: 0, warnings: 0 } }));
+    await read();
+    const nodes = page.get('[data-section="nodes"]');
+    expect(nodes.text()).toContain('就绪 2 / 3，1 未确认');
+    expect(nodes.findAll('tbody tr').map(row => row.get('td').text())).toEqual(['control', 'worker-a', 'worker-b']);
+    for (const section of ['pods', 'deployments', 'events']) {
+      expect(page.get(`[data-section="${section}"]`).text()).toContain('default 命名空间暂无');
+    }
+    expect(page.get('a[href="/hosts"]').text()).toContain('主机与容器');
+    expect(page.get('a[href="/databases"]').text()).toContain('数据库管理');
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
   it('切换目标后隔离迟到结果，刷新失败不会留下旧数据', async () => {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { ResourceStatus } from './types';
 
-defineProps<{ title: string; status: ResourceStatus; summary: string; empty: boolean; scope?: string }>();
+defineProps<{ title: string; status: ResourceStatus; summary: string; empty: boolean; scope?: string; namespace?: string }>();
 const messages: Record<Exclude<ResourceStatus, 'ok' | 'truncated'>, string> = {
   forbidden: '未授权', unconfirmed: '未能确认权限', unauthenticated: '认证失败，请核对凭据及有效期',
   timeout: '读取超时', failed: '读取失败，请检查 API 和响应范围', tls_failed: 'TLS 校验失败，请核对证书',
@@ -19,7 +19,10 @@ const messages: Record<Exclude<ResourceStatus, 'ok' | 'truncated'>, string> = {
     <p v-if="status !== 'ok' && status !== 'truncated'" class="empty-state">
       {{ messages[status] }}<span v-if="scope && (status === 'forbidden' || status === 'unconfirmed')"> · {{ scope }}</span>
     </p>
-    <p v-else-if="empty" class="empty-state">{{ status === 'ok' ? `暂无${title}` : '已读取的页面中没有条目' }}</p>
+    <p v-else-if="empty" class="empty-state">
+      <template v-if="status === 'ok'">{{ namespace ? `${namespace} 命名空间` : '' }}暂无 {{ title }}</template>
+      <template v-else>已读取的页面中没有条目</template>
+    </p>
     <div v-else class="content"><slot /></div>
   </section>
 </template>

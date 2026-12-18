@@ -1,0 +1,22 @@
+# 可选：绑定前核对已有诊断账号及其命名空间。此权限涵盖当前和未来的所有节点。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: senvt-diagnostic-node-list
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: senvt-diagnostic-node-list
+subjects:
+  - kind: ServiceAccount
+    name: senvt-diagnostic-reader
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: senvt-diagnostic-node-list
