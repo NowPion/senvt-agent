@@ -216,8 +216,9 @@ async def run_once(services: AppContainer, kind: Kind) -> bool:
                 message = backup_result.details
     except asyncio.CancelledError:
         try:
-            await _finish(services, task, key, 'interrupted', '服务关闭，执行中断，请核对结果',
-                          backup_result=backup_result, counts=counts)
+            async with asyncio.timeout(3):
+                await _finish(services, task, key, 'interrupted', '服务关闭，执行中断，请核对结果',
+                              backup_result=backup_result, counts=counts)
         except Exception as exc:
             # Preserve cancellation. The next owner can reclaim a stale run.
             logger.error('写入任务中断状态失败 kind=%s run=%s error=%s', kind, key, type(exc).__name__)
@@ -245,6 +246,8 @@ async def _worker(services: AppContainer, kind: Kind) -> None:
     while True:
         try:
             claimed = await run_once(services, kind)
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
             beat(kind)
             if claimed:
                 continue
@@ -252,6 +255,8 @@ async def _worker(services: AppContainer, kind: Kind) -> None:
             logger.warning('定时任务暂时无法访问数据库 kind=%s', kind)
         except Exception as exc:
             logger.error('调度检查异常，稍后重试 kind=%s error=%s', kind, type(exc).__name__)
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
         await asyncio.sleep(2)
 
 

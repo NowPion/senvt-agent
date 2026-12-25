@@ -227,6 +227,65 @@ async def test_staged_stop_does_not_start_apps_or_complete_unfinished_work(
     assert (await client.post(url)).status_code == 202
 
 
+async def test_cancelled_inspection_remains_interrupted_when_report_finalization_loses_postgres(
+    client, plane, sample_prod_host, monkeypatch,
+):
+    from asyncpg import TooManyConnectionsError
+    from app.operations.schedules import service
+
+    started = asyncio.Event()
+    sessions = plane.state.container.session_factory
+    begin = sessions.begin
+
+    async def check(*args):
+        started.set()
+        await asyncio.Future()
+
+    def lose_report_write():
+        monkeypatch.setattr(sessions, 'begin', begin)
+        raise TooManyConnectionsError('offline')
+
+    monkeypatch.setattr('app.operations.inspections.service.inspect_target', check)
+    task = (await client.post(BASE, json=inspection(sample_prod_host))).json()
+    assert (await client.post(f"{BASE}/{task['id']}/run")).status_code == 202
+    worker = asyncio.create_task(service._worker(plane.state.container, 'inspection'))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        monkeypatch.setattr(sessions, 'begin', lose_report_write)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(worker), 1)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    run, = (await client.get(BASE)).json()['runs']
+    assert run['status'] == 'interrupted'
+
+
+async def test_cancelled_scheduler_does_not_poll_again_if_claim_rollback_raises(monkeypatch):
+    from app.operations.schedules import service
+
+    started = asyncio.Event()
+
+    async def claim(*args):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            raise OSError('rollback failed')
+
+    monkeypatch.setattr(service, 'run_once', claim)
+    worker = asyncio.create_task(service._worker(None, 'backup'))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(worker), 1)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 @pytest.mark.parametrize('fault', [OSError, ValueError])
 async def test_poll_heartbeat_only_advances_on_success_and_recovers(monkeypatch, fault):
     from app.operations.schedules import service

@@ -6,7 +6,9 @@ from uuid import UUID
 
 import asyncssh
 import httpx
+from asyncpg import PostgresError
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assets.models import AssetHost
@@ -187,13 +189,20 @@ async def execute_report(
         status = 'completed'
         return skip_reason
     finally:
-        async with services.session_factory.begin() as session:
-            active = await session.scalar(update(InspectionRun).where(
-                InspectionRun.id == report.id, InspectionRun.status == 'running',
-                InspectionRun.touched_at >= utcnow() - STALE_AFTER,
-            ).values(status=status, finished_at=utcnow()).returning(InspectionRun.id))
-            if active is not None and skip_reason:
-                # No probe took place. Keep checked_at null so this cannot replace the last observation.
-                await session.execute(update(InspectionItem).where(
-                    InspectionItem.run_id == report.id, InspectionItem.kind == 'app', InspectionItem.status == 'pending',
-                ).values(status='skipped', summary=skip_reason))
+        # A cancelled worker must be able to relinquish ownership even if the database is offline.
+        try:
+            deadline = 3 if asyncio.current_task().cancelling() else None
+            async with asyncio.timeout(deadline), services.session_factory.begin() as session:
+                active = await session.scalar(update(InspectionRun).where(
+                    InspectionRun.id == report.id, InspectionRun.status == 'running',
+                    InspectionRun.touched_at >= utcnow() - STALE_AFTER,
+                ).values(status=status, finished_at=utcnow()).returning(InspectionRun.id))
+                if active is not None and skip_reason:
+                    # No probe took place. Keep checked_at null so this cannot replace the last observation.
+                    await session.execute(update(InspectionItem).where(
+                        InspectionItem.run_id == report.id, InspectionItem.kind == 'app', InspectionItem.status == 'pending',
+                    ).values(status='skipped', summary=skip_reason))
+        except (SQLAlchemyError, PostgresError, OSError) as exc:
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError from exc
+            raise
