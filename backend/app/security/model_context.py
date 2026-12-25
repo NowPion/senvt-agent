@@ -101,7 +101,7 @@ class ModelContext:
         self._pattern = re.compile(r'(?<![a-z0-9_-])(?:' + '|'.join(map(re.escape, tokens)) + r')(?![a-z0-9_-])',
                                    re.I | re.ASCII) if tokens else None
         self._replacements = replacements
-        # Only a complete, identifier-shaped name/login may also be a catalog label. Never an endpoint or credential.
+        # Names and logins may occur inside identifiers. Addresses and credentials stay private.
         self._resource_labels = {name for name in labels - private if re.fullmatch(r'\w[\w.$-]{0,127}', name)}
 
     @classmethod
@@ -190,7 +190,10 @@ class ModelContext:
 
     def resource(self, value: str) -> str:
         """Only for identifiers in known resource fields, never user prose, logs or arbitrary tool arguments."""
-        return scrub_sensitive_text(value) if value.casefold() in self._resource_labels else self.text(value)
+        if self._pattern and re.fullmatch(r'\w[\w.$-]{0,127}', value):
+            return self._pattern.sub(lambda m: m[0] if m[0].casefold() in self._resource_labels else self._replace(m),
+                                     scrub_sensitive_text(value))
+        return self.text(value)
 
     def data(self, value, *, protocol: bool = False, resource_fields: dict | bool = False):
         """Project structured values before JSON encoding, preserving numeric evidence and schema keys."""

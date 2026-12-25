@@ -11,6 +11,7 @@ from app.copilot.service import CopilotService
 from app.gateway.host_tools import HostReadonlyToolset
 from app.operations.databases import mysql
 from app.operations.databases.models import DatabaseCatalog, DatabaseConnection, DatabaseSSH
+from app.security.model_context import ModelContext
 
 
 def payload(message):
@@ -126,6 +127,41 @@ async def test_selected_mysql_schema_table_and_column_survive_catalog_query_and_
     assert summary['table'] == 'ledger' and summary['columns'] == ['orders']
     assert 'orders' not in summary['source'] and 'ledger' not in summary['source']
     model.check_privacy(target)
+
+
+async def test_compound_discovery_identifiers_are_not_host_prose_or_connection_fields(target, db_session, asset_service):
+    target.username = '订单'
+    await db_session.commit()
+    privacy = ModelContext([target])
+    assert privacy.resource('订单明细') == '订单明细'
+    assert '订单' not in privacy.text('订单明细')
+    assert target.ip not in privacy.resource(f'orders.{target.ip}')
+    assert str(target.secret_id) not in privacy.resource(f'orders.{target.secret_id}')
+    commands = []
+
+    def runner(host_id):
+        async def run(command):
+            commands.append(command)
+            if command.startswith('docker ps '):
+                return '0123456789ab\torders.worker\torders/image\trunning\tUp 3h\t80/tcp'
+            return 'HTTP 200'
+        return run
+
+    def step(messages):
+        last = messages[-1]
+        if last.type == 'human':
+            return call('docker_ps_inspect')
+        if last.tool_call_id == 'docker_ps_inspect':
+            assert 'orders/image' not in last.content
+            return call('docker_logs_stats', container_name=payload(last).split('\t')[1], tail=20)
+        return AIMessage(content='已检查')
+
+    model = Consumer(step)
+    chat = service(model, HostReadonlyToolset(asset_service, runner_factory=runner), asset_service)
+    session = await chat.create_session(db_session, host_id=target.id)
+    await chat.send_message(db_session, session.id, '检查日志')
+    assert commands[-1] == 'docker logs --tail 20 orders.worker'
+    assert model.requests[-1][-2].tool_calls[0]['args']['container_name'] == 'orders.worker'
 
 
 @pytest.mark.parametrize('diagnosis', [False, True])
