@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import stat
 from threading import Event
 from typing import BinaryIO
@@ -129,19 +130,20 @@ async def _docker_client(tool: str | None = None) -> list[str]:
 
 async def _running_postgres(pg: dict[str, str], tool: str) -> _Container:
     host = pg['PGHOST'].lower()
-    if host == 'localhost':
-        bindings = {'127.0.0.1', '::1', '0.0.0.0', '::'}
-    else:
-        try:
-            address = ip_address(host)
-        except ValueError:
-            address = None
-        if not address or not address.is_loopback:
-            raise BackupError(f'远程数据库需要本机 {tool}，请安装 PostgreSQL 客户端')
-        bindings = {str(address), '0.0.0.0' if address.version == 4 else '::'}
+    mismatch = f'缺少 {tool}，请指定唯一匹配运行中 PostgreSQL 容器的回环 IP 和端口，或安装 PostgreSQL 客户端'
+    try:
+        if host == 'localhost':
+            answers = await asyncio.get_running_loop().getaddrinfo(host, int(pg['PGPORT']), type=socket.SOCK_STREAM)
+            addresses = {ip_address(row[4][0]) for row in answers}
+        else:
+            addresses = {ip_address(host)}
+    except (ValueError, socket.gaierror):
+        raise BackupError(mismatch) from None
+    if not addresses or not all(address.is_loopback for address in addresses):
+        raise BackupError(mismatch)
+    bindings = [{str(address), '0.0.0.0' if address.version == 4 else '::'} for address in addresses]
     client = await _docker_client(tool)
     ids = (await _docker_output(*client, 'ps', '--quiet', '--no-trunc')).splitlines()
-    mismatch = f'缺少 {tool}，未找到与本机地址和端口唯一匹配的运行中 PostgreSQL 容器，请安装 PostgreSQL 客户端'
     if not ids or not all(re.fullmatch('[a-f0-9]{64}', cid) for cid in ids):
         raise BackupError(mismatch)
     # Inspect only routing metadata. Neither docker ps's display strings nor container names
@@ -149,15 +151,21 @@ async def _running_postgres(pg: dict[str, str], tool: str) -> _Container:
     template = '{{.Id}}\t{{.State.Running}}\t{{.Config.Image}}\t{{json .NetworkSettings.Ports}}'
     rows = await _docker_output(*client, 'inspect', '--type', 'container', '--format', template, *ids)
     matches = set()
+    covered = set()
     for row in rows.splitlines():
         cid, running, image, ports = row.split('\t', 3)
         if running != 'true' or cid not in ids:
             continue
         for key, published in (json.loads(ports) or {}).items():
             port, protocol = key.split('/')
-            if protocol == 'tcp' and any(p['HostIp'] in bindings and p['HostPort'] == pg['PGPORT'] for p in published or []):
-                matches.add((cid, image, port))
-    if len(matches) != 1:
+            if protocol != 'tcp':
+                continue
+            for endpoint in published or []:
+                if endpoint['HostPort'] == pg['PGPORT'] and any(endpoint['HostIp'] in group for group in bindings):
+                    covered.add(endpoint['HostIp'])
+                    matches.add((cid, image, port))
+    # One Docker match is insufficient if localhost also resolves to an uncovered native listener.
+    if len(matches) != 1 or not all(group & covered for group in bindings):
         raise BackupError(mismatch)
     cid, image, port = matches.pop()
     if not re.fullmatch(r'(?:docker\.io/)?(?:(?:library/)?postgres|pgvector/pgvector)(?::[\w.-]+)?(?:@sha256:[a-f0-9]{64})?', image):

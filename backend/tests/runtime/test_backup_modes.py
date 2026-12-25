@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import socket
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -190,7 +191,6 @@ async def test_missing_tool_reuses_only_matching_postgres_on_local_daemon(monkey
     ('127.0.0.1', metadata(host='192.0.2.1')), ('::1', metadata(host='0.0.0.0')),
     ('127.0.0.1', metadata(image='untrusted/postgres:16')), ('127.0.0.1', metadata(state='false')),
     ('127.0.0.1', metadata(image='postgres:5000/unrelated/db:16')),
-    ('localhost', metadata() + '\n' + metadata('b', host='::1')),
 ])
 async def test_missing_client_refuses_to_guess_database(monkeypatch, tmp_path, host, records):
     monkeypatch.setattr(backup.shutil, 'which', lambda name: name if name == 'docker' else None)
@@ -202,6 +202,29 @@ async def test_missing_client_refuses_to_guess_database(monkeypatch, tmp_path, h
         discovery.assert_not_awaited()
     backup.asyncio.create_subprocess_exec.assert_not_awaited()
     assert not any(tmp_path.rglob('*.dump'))
+
+
+@pytest.mark.parametrize('addresses,second,accepted', [
+    (['::1', '127.0.0.1'], '', False),
+    (['::1', '127.0.0.1'], 'b', False),
+    (['::1', '127.0.0.1'], 'a', True),
+    (['127.0.0.1'], '', True),
+    (['192.0.2.2', '127.0.0.1'], '', False),
+])
+async def test_localhost_must_route_every_address_to_the_same_container(monkeypatch, addresses, second, accepted):
+    answers = [(socket.AF_INET6 if ':' in host else socket.AF_INET, socket.SOCK_STREAM, 6, '', (host, 15432))
+               for host in addresses]
+    monkeypatch.setattr(asyncio.get_running_loop(), 'getaddrinfo', AsyncMock(return_value=answers))
+    monkeypatch.setattr(backup, '_docker_client', AsyncMock(return_value=['docker']))
+    rows = metadata(host='0.0.0.0') + ('\n' + metadata(second, host='::') if second else '')
+    monkeypatch.setattr(backup, '_docker_output', AsyncMock(side_effect=['a' * 64 + '\n' + 'b' * 64, rows]))
+    pg = backup._postgres_env(URL_LOCAL.set(host='localhost'))
+    if accepted:
+        target = await backup._running_postgres(pg, 'pg_dump')
+        assert (target.id, target.port) == ('a' * 64, '5432')
+    else:
+        with pytest.raises(backup.BackupError, match='pg_dump'):
+            await backup._running_postgres(pg, 'pg_dump')
 
 
 async def test_no_credentials_or_backup_data_sent_to_remote_docker(monkeypatch):
