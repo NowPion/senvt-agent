@@ -2,13 +2,21 @@
 import { computed, ref } from 'vue';
 import { localTime } from '../../shared/time';
 import type { AuditLogRead } from './types';
+import { clusterOutcome } from './outcome';
+
+const success = { label: '成功', tone: 'success' };
+const failure = { label: '失败', tone: 'danger' };
+function outcome(log: AuditLogRead) {
+  if (log.execution_state) return clusterOutcome[log.execution_state];
+  return log.succeeded ? success : failure;
+}
 
 const props = defineProps<{ logs: AuditLogRead[]; loading: boolean; error: string }>();
 const term = ref('');
 const failedOnly = ref(false);
 const visible = computed(() => {
   const query = term.value.trim().toLowerCase();
-  return props.logs.filter(log => (!failedOnly.value || !log.succeeded) &&
+  return props.logs.filter(log => (!failedOnly.value || outcome(log).tone === 'danger') &&
     [log.target_summary, log.command_summary, log.actor, log.approver, log.action_type, log.ticket_id]
       .some(value => value?.toLowerCase().includes(query)));
 });
@@ -27,7 +35,7 @@ const visible = computed(() => {
     <details v-for="entry in visible" :key="entry.id">
       <summary>
         <time :datetime="entry.created_at">{{ localTime(entry.created_at) }}</time>
-        <b :class="{ failed: !entry.succeeded }">{{ entry.succeeded ? '成功' : '失败' }}</b>
+        <b :class="outcome(entry).tone">{{ outcome(entry).label }}</b>
         <span>{{ entry.target_summary }}</span>
         <span class="mono">{{ entry.command_summary }}</span>
         <span>{{ entry.actor }}</span>
@@ -43,13 +51,14 @@ const visible = computed(() => {
 <style scoped>
 .tools { display:flex; align-items:center; gap:16px; min-width:0; max-width:100% }
 .tools .el-input { width:230px; max-width:100%; min-width:0 }
-summary { display:grid; grid-template-columns:105px 42px 1fr 1.5fr minmax(85px, .6fr); align-items:center; gap:12px; padding:13px 18px; font-size:13px; overflow-wrap:anywhere }
+summary { display:grid; grid-template-columns:105px minmax(6em, 10em) 1fr 1.5fr minmax(85px, .6fr); align-items:center; gap:12px; padding:13px 18px; font-size:13px; overflow-wrap:anywhere }
 summary span:last-child::after { content:' ＋'; color:var(--accent) }
 details[open] summary span:last-child::after { content:' −' }
 summary:hover { background:var(--canvas) }
 summary b { color:var(--success) }
 summary time, p { color:var(--muted) }
-summary .failed { color:var(--danger) }
+summary .danger { color:var(--danger) }
+summary .warning { color:var(--warning) }
 details + details { border-top:1px solid var(--line) }
 .details { padding:0 18px 16px; overflow-wrap:anywhere }
 .details p { font-size:13px; margin-bottom:8px }

@@ -176,7 +176,8 @@ class CopilotService:
                     expires_at=found.expires_at,
                     approver=found.approver,
                     execution_output=audit.output if audit else None,
-                    execution_succeeded=audit.succeeded if audit else None,
+                    execution_succeeded=audit.succeeded if audit and ticket else None,
+                    execution_state=audit.execution_state if audit and cluster_ticket else None,
                 )
         saved_task = (msg.tool_runs or [{}])[-1].get('task')
         task = Task.model_validate(saved_task) if saved_task else None

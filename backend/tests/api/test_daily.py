@@ -4,6 +4,8 @@ from uuid import uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.approvals.models import AuditLog
+from app.gateway.policy import RiskLevel
 from app.incidents.models import Incident, IncidentState
 from app.main import create_app
 from app.operations.automation.models import Review
@@ -51,6 +53,19 @@ async def test_calendar_boundaries_and_unverified_backups_are_reported_without_a
     assert (await client.post(BASE + '/daily', json=DAY)).status_code == 503
     assert (await client.get(BASE + '/daily/reports')).json() == []
     assert (await client.get(BASE + '/daily', params={**DAY, 'timezone': 'Bad/Zone'})).status_code == 422
+
+
+async def test_daily_does_not_report_unconfirmed_changes_as_failures(reporting, db_session):
+    client, _ = reporting
+    for state in ('submitted', 'unconfirmed'):
+        db_session.add(AuditLog(created_at=START, actor='operator', risk_level=RiskLevel.L2_HIGH_RISK,
+            action_type='k8s_rollout_restart', target_summary='orders', command_summary='重启',
+            execution_state=state, succeeded=state == 'submitted', output=''))
+    await db_session.commit()
+    result = await client.get(BASE + '/daily', params=DAY)
+    assert result.status_code == 200
+    assert '结果未确认' in result.text and '尚未确认就绪' in result.text
+    assert '执行失败' not in result.text and '执行成功' not in result.text
 
 
 async def test_daily_rejects_unknown_citations_and_preserves_a_bounded_snapshot(reporting, db_session):

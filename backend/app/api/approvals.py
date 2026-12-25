@@ -10,7 +10,7 @@ from app.agents.state import ApprovalResumeInput
 from app.api.assets import ClusterRoute
 from app.api.deps import get_container, get_session
 from app.api.incidents import TicketSummaryRead
-from app.approvals.models import TicketStatus
+from app.approvals.models import ClusterExecutionState, TicketStatus
 from app.approvals.queue import decision_queue, require_cluster_owner, require_incident_owner
 from app.approvals.service import DriftDetectedError, TicketConflictError, TokenVerificationError
 from app.assets.k8s_probe import AccessDenied, AuthenticationFailed
@@ -82,6 +82,7 @@ class AuditLogRead(BaseModel):
     target_summary: str
     command_summary: str
     succeeded: bool
+    execution_state: ClusterExecutionState | None
     output: str
     created_at: datetime
 
@@ -185,7 +186,14 @@ async def submit_cluster_change(
     return {'ticket_id': str(ticket.id), 'status': ticket.status.value, 'source': 'cluster'}
 
 
-@cluster_router.post('/approvals/cluster/{ticket_id}/approve')
+class ClusterDecisionRead(BaseModel):
+    ticket_id: UUID
+    status: Literal['APPROVED']
+    execution_state: ClusterExecutionState
+    output: str
+
+
+@cluster_router.post('/approvals/cluster/{ticket_id}/approve', response_model=ClusterDecisionRead)
 async def approve_cluster_ticket(
     ticket_id: UUID, body: ClusterDecisionRequest, session: AsyncSession = Depends(get_session),
     container: AppContainer = Depends(get_container),

@@ -109,6 +109,27 @@ describe('copilot Kubernetes scope', () => {
     vi.spyOn(api, 'sendCopilotMessage').mockResolvedValue(reply('m1'));
   });
 
+  it.each([
+    ['submitted', '已提交，尚未确认就绪'], ['ready', '已确认就绪'],
+    ['unconfirmed', '结果未确认'], ['failed', '执行失败'],
+  ] as const)('keeps the cluster result %s distinct from approval', async (execution_state, label) => {
+    vi.mocked(api.listCopilotSessions).mockResolvedValue([bound]);
+    vi.mocked(api.getCopilotSession).mockResolvedValue({ ...bound, messages: [{ ...reply('m1'), proposed_ticket: {
+      id: 'c1', source: 'cluster', action_type: 'k8s_rollout_restart', display_command: '重启 api', env: 'prod',
+      rollback_hint: '', status: 'PENDING', approver: null, expires_at: '2099-01-01T00:00:00Z',
+      execution_succeeded: null, execution_output: null,
+    } }] });
+    vi.spyOn(api, 'approveClusterTicket').mockResolvedValue({ ticket_id: 'c1', status: 'APPROVED', execution_state, output: '核对工作负载' });
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      await wrapper.get('[data-testid="btn-copilot-approve"]').trigger('click');
+      await flushPromises();
+      const card = wrapper.get('[data-testid="copilot-inline-ticket"]').text();
+      expect(card).toContain(label);
+      if (execution_state === 'unconfirmed' || execution_state === 'submitted') expect(card).not.toMatch(/执行失败|执行成功/);
+    } finally { wrapper.unmount(); }
+  });
+
   it('only carries the target into a new draft and verifies it on chat and investigation', async () => {
     const { wrapper, router } = await openPage(url + '&prompt=ignore-me');
     try {

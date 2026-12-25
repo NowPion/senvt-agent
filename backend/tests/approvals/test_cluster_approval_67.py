@@ -15,6 +15,7 @@ from app.approvals.service import StructuredActionPayload, TokenVerificationErro
 from app.assets.models import AssetK8sCluster
 from app.assets.schemas import K8sClusterCreate
 from app.db import utcnow
+from app.copilot.models import CopilotMessage, CopilotSession
 from app.factory import create_app
 from app.gateway import executor
 from app.incidents.models import Incident
@@ -214,6 +215,7 @@ async def test_revalidate_before_execution_and_stop_on_conflict(plane, db_sessio
     assert len(p.kube.writes) == (1 if change == 'conflict' else 0)
     log = await db_session.scalar(select(AuditLog))
     assert not log.succeeded and 'private' not in log.output and 'reader-only' not in res.text
+    assert log.execution_state == 'failed'
 
 
 async def test_historical_rollbacks_list_only_owned_versions_and_replace_not_merge_templates(plane, db_session):
@@ -236,12 +238,23 @@ async def test_historical_rollbacks_list_only_owned_versions_and_replace_not_mer
 
 @pytest.mark.parametrize('result,state', [('ready', 'ready'), ('pending', 'submitted'), ('read-error', 'unconfirmed'),
     ('replaced', 'unconfirmed'), ('superseded', 'unconfirmed'), ('ignored', 'unconfirmed'), ('timeout', 'unconfirmed')])
-async def test_restart_requires_fresh_observed_generation_and_restart_marker(plane, result, state):
+async def test_restart_requires_fresh_observed_generation_and_restart_marker(plane, db_session, result, state):
     p = plane
     key = await submit(p, RESTART)
     p.kube.result = result
     res = await p.client.post(f'{QUEUE}/cluster/{key}/approve', json={})
     assert res.json()['execution_state'] == state
+    audit, = (await p.client.get('/api/v1/audit-logs')).json()
+    assert audit['execution_state'] == state
+    chat = CopilotSession(title='Deployment 重启')
+    db_session.add(chat)
+    await db_session.flush()
+    db_session.add(CopilotMessage(session_id=chat.id, role='assistant', content='重启提议', proposed_ticket_id=UUID(key)))
+    await db_session.commit()
+    history = (await p.client.get(f'/api/v1/copilot/sessions/{chat.id}')).json()
+    ticket = history['messages'][0]['proposed_ticket']
+    assert ticket['execution_state'] == state
+    assert ticket['execution_succeeded'] is None
     (_, patch), = p.kube.writes
     assert patch['metadata']['resourceVersion'] == '17'
     assert patch['spec']['template']['metadata']['annotations']['senvt.io/restartedAt']

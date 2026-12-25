@@ -6,6 +6,7 @@ import { formatDuration, localTime, ticketNames, toolLabel } from '../incidents/
 import { memoryLabels, type CopilotMessageRead, type FeedbackValue, type MemorySource, type ProposedTicketRead } from './types';
 import { outcome, runState, toolCounts } from './toolRuns';
 import AssistantReply from './AssistantReply.vue';
+import { clusterOutcome } from '../approvals/outcome';
 
 const props = defineProps<{ message: CopilotMessageRead; busy: boolean; deciding: string; now: number; current?: boolean }>();
 const emit = defineEmits<{
@@ -17,6 +18,7 @@ const emit = defineEmits<{
 }>();
 const expanded = ref(false);
 const ticket = computed(() => props.message.proposed_ticket);
+const outcomeLabel = computed(() => ticket.value?.execution_state && clusterOutcome[ticket.value.execution_state]);
 const expired = computed(() => ticket.value && Date.parse(ticket.value.expires_at) <= props.now);
 const counts = computed(() => toolCounts(props.message.tool_runs));
 
@@ -153,6 +155,9 @@ function stepStatus(role: string) {
             <el-button :disabled="busy" @click="$emit('decide', ticket, false)">取消执行</el-button>
           </div>
         </template>
+        <p v-else-if="ticket.status === 'APPROVED' && outcomeLabel" role="status" :style="{ color: `var(--${outcomeLabel.tone})` }">
+          {{ outcomeLabel.label }}<template v-if="ticket.execution_state === 'unconfirmed'">，请先核对集群，勿重复提交。</template>
+        </p>
         <p v-else-if="ticket.status === 'APPROVED'" :class="{ 'text-[var(--danger)]': ticket.execution_succeeded === false }">
           {{ ticket.execution_succeeded === null ? '暂无执行结果，请刷新对话核对。' : ticket.execution_succeeded ? '动作执行成功，服务状态见复检记录。' : '执行失败' }}
         </p>

@@ -1,13 +1,17 @@
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import JSON
+from sqlalchemy import JSON, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.assets.models import EnvironmentType
 from app.db import Record
 from app.gateway.policy import RemediationActionType, RiskLevel
+
+
+ClusterExecutionState = Literal['submitted', 'ready', 'unconfirmed', 'failed']
 
 
 class TicketStatus(StrEnum):
@@ -59,4 +63,5 @@ class AuditLog(Record):
     target_summary: Mapped[str]
     command_summary: Mapped[str]
     succeeded: Mapped[bool]
+    execution_state: Mapped[ClusterExecutionState | None] = mapped_column(String)
     output: Mapped[str]

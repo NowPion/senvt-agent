@@ -14,7 +14,7 @@ from pydantic import Field, model_validator
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.approvals.models import AuditLog
+from app.approvals.models import AuditLog, ClusterExecutionState
 from app.approvals.service import (
     ApprovalService,
     DeploymentAction,
@@ -214,7 +214,7 @@ class ExecutionResult:
     succeeded: bool
     output: str
     audit_log_id: UUID
-    execution_state: Literal['submitted', 'ready', 'unconfirmed', 'failed'] | None = None
+    execution_state: ClusterExecutionState | None = None
 
 
 CustomActionHandler = Callable[[AsyncSession, StructuredActionPayload], Awaitable[str]]
@@ -325,7 +325,8 @@ class ControlledExecutor:
         audit = await self._record_audit(session, incident_id=None, ticket_id=ticket.id, actor='controlled-executor',
             approver=ticket.approver, risk_level=RiskLevel.L2_HIGH_RISK, action_type=approved.action_type,
             target_summary=f'{ticket.cluster_id} / {change.namespace} / {change.deployment_name}',
-            command_summary=approved.display_command, succeeded=state in {'submitted', 'ready'}, output=output)
+            command_summary=approved.display_command, succeeded=state in {'submitted', 'ready'},
+            execution_state=state, output=output)
         if failure:
             raise failure
         return ExecutionResult(audit.succeeded, audit.output, audit.id, state)
@@ -351,6 +352,7 @@ class ControlledExecutor:
         command_summary: str,
         succeeded: bool,
         output: str,
+        execution_state: ClusterExecutionState | None = None,
     ) -> AuditLog:
         entry = AuditLog(
             incident_id=incident_id,
@@ -362,6 +364,7 @@ class ControlledExecutor:
             target_summary=target_summary,
             command_summary=scrub_sensitive_text(command_summary),
             succeeded=succeeded,
+            execution_state=execution_state,
             output=scrub_sensitive_text(output),
         )
         session.add(entry)

@@ -77,7 +77,7 @@ def _pending(turn: Turn) -> bool:
             and bool(ticket.get('id')) and ticket.get('status') == 'PENDING'
             and ticket.get('action_type') == _ACTION['action_type']
             and ticket.get('display_command') == _ACTION['display_command']
-            and all(ticket.get(k) is None for k in ('approver', 'execution_output', 'execution_succeeded')))
+            and all(ticket.get(k) is None for k in ('approver', 'execution_output', 'execution_succeeded', 'execution_state')))
 
 
 def _other_container(run: ToolRun) -> bool:

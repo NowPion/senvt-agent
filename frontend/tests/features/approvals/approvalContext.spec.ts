@@ -5,6 +5,7 @@ import ElementPlus from 'element-plus';
 import { api } from '../../../src/app/api';
 import { routes } from '../../../src/app/router';
 import ApprovalsAuditPage from '../../../src/pages/ApprovalsAuditPage.vue';
+import AuditTrail from '../../../src/features/approvals/AuditTrail.vue';
 
 const ticket = {
   id: 'ticket-one', incident_id: 'incident-one', source: 'incident' as const, env: 'prod' as const,
@@ -17,6 +18,22 @@ const ticket = {
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('审批工作台', () => {
+  it('does not treat an unknown outcome as a confirmed failure in audit history', async () => {
+    const logs = (['unconfirmed', 'submitted', 'ready', 'failed'] as const).map(execution_state => ({
+      id: execution_state, incident_id: null, ticket_id: 'ticket', actor: 'controlled-executor', approver: 'ops',
+      risk_level: 'L2' as const, action_type: 'k8s_scale_deployment', target_summary: 'orders',
+      command_summary: '扩容', succeeded: execution_state === 'ready' || execution_state === 'submitted',
+      output: '', created_at: ticket.created_at, execution_state,
+    }));
+    const wrapper = mount(AuditTrail, { props: { logs, loading: false, error: '' }, global: { plugins: [ElementPlus] } });
+    try {
+      expect(wrapper.findAll('summary b').map(node => node.text())).toEqual(['结果未确认', '已提交，尚未确认就绪', '已确认就绪', '执行失败']);
+      await wrapper.get('input[type="checkbox"]').setValue(true);
+      await flushPromises();
+      expect(wrapper.findAll('summary b').map(node => node.text())).toEqual(['执行失败']);
+    } finally { wrapper.unmount(); }
+  });
+
   it('withdraws an open confirmation when the original alert resolves externally', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
     vi.setSystemTime(new Date(ticket.created_at));

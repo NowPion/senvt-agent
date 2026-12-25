@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { api } from '../app/api';
 import AuditTrail from '../features/approvals/AuditTrail.vue';
+import { clusterOutcome } from '../features/approvals/outcome';
 import type { AuditLogRead, TicketStatus, TicketSummaryRead } from '../features/approvals/types';
 import { localTime } from '../shared/time';
 
@@ -88,9 +89,8 @@ async function submit() {
     if (ticket.source === 'cluster') {
       if (action === 'approve') {
         const reply = await api.approveClusterTicket(ticket.id);
-        if (reply.execution_state === 'ready') ElMessage.success(reply.output || '变更已提交并确认就绪');
-        else if (reply.execution_state === 'submitted') ElMessage.info(reply.output || '变更已提交，尚未确认就绪');
-        else ElMessage.warning(reply.output || '提交结果未确认，请核对集群状态，切勿重复提交');
+        const outcome = clusterOutcome[reply.execution_state];
+        ElMessage({ type: outcome.tone === 'danger' ? 'error' : outcome.tone, message: reply.output || outcome.label });
       } else if (action === 'reject') {
         await api.rejectClusterTicket(ticket.id, guidance.value.trim());
         ElMessage.info('已驳回集群变更申请');

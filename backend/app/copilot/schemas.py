@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.approvals.models import TicketStatus
+from app.approvals.models import ClusterExecutionState, TicketStatus
 from app.approvals.queue import TicketSource
 from app.assets.models import EnvironmentType
 from app.copilot import evaluation, knowledge
@@ -38,6 +38,7 @@ class ProposedTicketRead(BaseModel):
     approver: str | None = None
     execution_output: str | None = None
     execution_succeeded: bool | None = None
+    execution_state: ClusterExecutionState | None = None
 
 
 class CopilotSessionRead(BaseModel):

@@ -152,9 +152,13 @@ async def collect(session: AsyncSession, scope: Day) -> Facts:
         state = {ReleaseStatus.FAILED: '下发失败', ReleaseStatus.SUCCEEDED: '已下发', ReleaseStatus.ROLLED_BACK: '已回滚'}[row.status]
         health = '未验证' if row.healthy is None or (row.healthy and 'health=none' in row.detail) else ('健康' if row.healthy else '异常')
         add(row.created_at, f'发布 · {row.name} v{row.version} · {state} · {health}')
-    actions = select(AuditLog.created_at, AuditLog.action_type, AuditLog.succeeded).where(within(AuditLog.created_at))
+    actions = select(AuditLog.created_at, AuditLog.action_type, AuditLog.succeeded,
+                     AuditLog.execution_state).where(within(AuditLog.created_at))
+    outcomes = {'ready': '已确认就绪', 'submitted': '已提交，尚未确认就绪',
+                'unconfirmed': '结果未确认', 'failed': '执行失败'}
     for row in await entries('审计操作', actions, AuditLog.created_at, AuditLog.id):
-        add(row.created_at, f'审计 · {row.action_type} · 执行{"成功" if row.succeeded else "失败"}')
+        result = outcomes[row.execution_state] if row.execution_state else ('执行成功' if row.succeeded else '执行失败')
+        add(row.created_at, f'审计 · {row.action_type} · {result}')
     facts.evidence.sort(key=lambda entry: entry.at, reverse=True)
     return facts
 

@@ -405,7 +405,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
           if (version !== selection) return;
           ticket.status = 'APPROVED';
           ticket.approver = 'operator';
-          ticket.execution_succeeded = result.execution_state === 'ready' || result.execution_state === 'submitted';
+          ticket.execution_state = result.execution_state;
           ticket.execution_output = result.output;
         } else {
           await api.rejectClusterTicket(ticket.id, '操作员已取消执行', 'operator');

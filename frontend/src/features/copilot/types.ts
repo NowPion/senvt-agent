@@ -1,4 +1,5 @@
 import type { TicketStatus } from '../approvals/types';
+import type { ClusterExecutionState } from '../approvals/api';
 import type { EnvironmentType } from '../../shared/types';
 
 export type ToolFailureKind = 'policy_blocked' | 'duplicate' | 'target_unavailable' | 'invalid_arguments' | 'authentication' | 'host_key' |
@@ -26,6 +27,7 @@ export interface ProposedTicketRead {
   approver: string | null;
   execution_output: string | null;
   execution_succeeded: boolean | null;
+  execution_state?: ClusterExecutionState | null;
 }
 
 export interface CopilotSessionRead {

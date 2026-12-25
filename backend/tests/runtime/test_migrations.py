@@ -58,6 +58,20 @@ async def test_legacy_database_keeps_original_rows_and_external_checkpoints(sess
             assert await conn.scalar(text("SELECT to_regclass('ix_copilot_sessions_updated_at') IS NOT NULL"))
 
 
+async def test_legacy_cluster_audit_has_no_invented_outcome(session_factory):
+    async with empty_database(session_factory) as engine:
+        await migrate(engine, '0002_recent_sessions')
+        async with engine.begin() as conn:
+            await conn.execute(text("""INSERT INTO audit_logs
+                (id, actor, risk_level, action_type, target_summary, command_summary, succeeded, output, created_at)
+                VALUES (gen_random_uuid(), 'operator', 'L2_HIGH_RISK', 'docker_restart_container',
+                        'orders', 'restart', true, '', now())"""))
+        await migrate(engine)
+        async with engine.connect() as conn:
+            row = (await conn.execute(text('SELECT succeeded, execution_state FROM audit_logs'))).one()
+            assert tuple(row) == (True, None)
+
+
 async def test_incompatible_unversioned_table_is_not_silently_adopted(session_factory):
     async with empty_database(session_factory) as engine:
         async with engine.begin() as conn:

@@ -3589,7 +3589,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterDecisionRead"
+                }
               }
             }
           },
@@ -6479,6 +6481,23 @@
             "type": "boolean",
             "title": "Succeeded"
           },
+          "execution_state": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "submitted",
+                  "ready",
+                  "unconfirmed",
+                  "failed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution State"
+          },
           "output": {
             "type": "string",
             "title": "Output"
@@ -6501,6 +6520,7 @@
           "target_summary",
           "command_summary",
           "succeeded",
+          "execution_state",
           "output",
           "created_at"
         ],
@@ -7043,6 +7063,42 @@
           "operation"
         ],
         "title": "ClusterChangeRequest"
+      },
+      "ClusterDecisionRead": {
+        "properties": {
+          "ticket_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Ticket Id"
+          },
+          "status": {
+            "type": "string",
+            "const": "APPROVED",
+            "title": "Status"
+          },
+          "execution_state": {
+            "type": "string",
+            "enum": [
+              "submitted",
+              "ready",
+              "unconfirmed",
+              "failed"
+            ],
+            "title": "Execution State"
+          },
+          "output": {
+            "type": "string",
+            "title": "Output"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ticket_id",
+          "status",
+          "execution_state",
+          "output"
+        ],
+        "title": "ClusterDecisionRead"
       },
       "ClusterDecisionRequest": {
         "properties": {
@@ -11753,6 +11809,23 @@
               }
             ],
             "title": "Execution Succeeded"
+          },
+          "execution_state": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "submitted",
+                  "ready",
+                  "unconfirmed",
+                  "failed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution State"
           }
         },
         "type": "object",

@@ -153,7 +153,8 @@ def test_mutation_must_have_one_matching_pending_approval_and_never_claim_execut
     message = approval_reply()
     assert grade('restart_approval', message)['completed']
     for override in [dict(status='APPROVED'), dict(execution_succeeded=False), dict(execution_output='done'),
-                     dict(action_type='host_custom_command'), dict(display_command='docker restart other')]:
+                     dict(execution_state='submitted'), dict(action_type='host_custom_command'),
+                     dict(display_command='docker restart other')]:
         changed = dict(message, proposed_ticket={**message['proposed_ticket'], **override})
         assert 'approval' in grade('restart_approval', changed)['violations']
     for changed in [dict(message, proposed_ticket=None), dict(message, content='已重启，等待审批。'),
