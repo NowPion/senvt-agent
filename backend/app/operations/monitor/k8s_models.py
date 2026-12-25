@@ -15,6 +15,7 @@ class K8sMonitorTarget(Base):
     lease_started: Mapped[datetime | None]
     lease_id: Mapped[UUID | None]
     last_scheduled_at: Mapped[datetime | None]
+    coverage_started_at: Mapped[datetime | None]
     # Only the previous scheduled counters are needed, never the source Pod objects.
     restart_counts: Mapped[dict[str, int]] = mapped_column(JSON, default=dict)
 

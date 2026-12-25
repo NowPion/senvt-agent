@@ -59,7 +59,8 @@ it('distinguishes an idle Kubernetes reader from a stalled reader with overdue t
     expect(workers.text()).not.toContain('空闲');
     expect(workers.text()).toMatch(/主机采集正常.*Kubernetes 巡检失联/);
     const queue = view.get('[aria-labelledby="queue-title"]');
-    const link = queue.findAllComponents(RouterLinkStub).find(item => item.props('to') === '/k8s');
+    const link = view.findAllComponents(RouterLinkStub).find(item =>
+      item.props('to') === '/k8s' && queue.element.contains(item.element));
     expect(link?.text()).toBe('Kubernetes 巡检');
     expect(queue.text()).toContain('积压 2');
     expect(queue.text()).toContain('已启用 4 个目标');

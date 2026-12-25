@@ -108,7 +108,11 @@ async def queue_counts(session: AsyncSession, now: datetime) -> dict:
     k8s = (await session.execute(select(
         func.count().label('enabled'),
         func.count().filter(target.next_due <= cutoff).label('overdue'),
-        func.count().filter(target.last_scheduled_at <= cutoff - K8S_INTERVAL).label('stale'),
+        func.count().filter(
+            (target.last_scheduled_at <= cutoff - K8S_INTERVAL)
+            | (target.last_scheduled_at.is_(None)
+               & (target.coverage_started_at <= cutoff - K8S_INTERVAL))
+        ).label('stale'),
         func.count().filter(alert.active).label('failed'),
     ).select_from(target).outerjoin(
         alert, (alert.cluster_id == target.cluster_id) & (alert.namespace == target.namespace)

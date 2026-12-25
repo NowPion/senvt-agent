@@ -101,3 +101,31 @@ async def test_incompatible_unversioned_table_is_not_silently_adopted(session_fa
         async with engine.connect() as conn:
             assert await conn.scalar(text("SELECT to_regclass('alembic_version')")) is None
             assert await conn.scalar(text("SELECT to_regclass('alert_clocks')")) == 'alert_clocks'
+
+
+async def test_legacy_k8s_targets_start_coverage_without_inventing_samples(session_factory):
+    async with empty_database(session_factory) as engine:
+        cluster_id, secret_id = uuid4(), uuid4()
+        await migrate(engine, '0004_backup_modes')
+        async with engine.begin() as conn:
+            await conn.execute(text("""INSERT INTO credential_secrets (id, created_at, encrypted_blob)
+                VALUES (:secret_id, now(), :blob)"""), {'secret_id': secret_id, 'blob': b'legacy'})
+            await conn.execute(text("""INSERT INTO asset_k8s_clusters
+                (id, created_at, name, env, allowed_namespaces, diagnostic_secret_id)
+                VALUES (:cluster_id, now(), 'legacy', 'DEV', '[\"enabled\", \"sampled\", \"paused\"]', :secret_id)"""),
+                               {'cluster_id': cluster_id, 'secret_id': secret_id})
+        async with engine.begin() as conn:
+            await conn.execute(text("""INSERT INTO k8s_monitor_targets
+                (cluster_id, namespace, next_due, lease_started, lease_id, last_scheduled_at, restart_counts)
+                VALUES
+                (:cluster_id, 'enabled', now(), NULL, NULL, NULL, '{}'),
+                (:cluster_id, 'sampled', now(), NULL, NULL, now() - interval '1 minute', '{}'),
+                (:cluster_id, 'paused', NULL, NULL, NULL, NULL, '{}')"""), {'cluster_id': cluster_id})
+        await migrate(engine)
+        async with engine.connect() as conn:
+            rows = (await conn.execute(text("""SELECT namespace, last_scheduled_at, coverage_started_at
+                FROM k8s_monitor_targets ORDER BY namespace"""))).all()
+        assert tuple(rows[0])[:2] == ('enabled', None)
+        assert rows[0].coverage_started_at is not None
+        assert tuple(rows[1]) == ('paused', None, None)
+        assert rows[2].last_scheduled_at is not None and rows[2].coverage_started_at is None

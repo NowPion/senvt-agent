@@ -142,6 +142,7 @@ async def history(session: AsyncSession, cluster_id: UUID, namespace: str, minut
 
 async def _pause(session: AsyncSession, target: K8sMonitorTarget) -> None:
     target.next_due = target.lease_id = target.lease_started = target.last_scheduled_at = None
+    target.coverage_started_at = None
     target.restart_counts = {}
     await session.execute(update(K8sMonitorAlertState).where(
         K8sMonitorAlertState.cluster_id == target.cluster_id, K8sMonitorAlertState.namespace == target.namespace,
@@ -161,7 +162,8 @@ async def configure(session: AsyncSession, cluster_id: UUID, namespace: str, ena
     target = await _target(session, cluster_id, namespace)
     if enabled and target.next_due is None:
         target.lease_started = target.lease_id = None
-        target.next_due = utcnow()
+        target.coverage_started_at = utcnow()
+        target.next_due = target.coverage_started_at
     elif not enabled:
         await _pause(session, target)
     await session.commit()

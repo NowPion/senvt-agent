@@ -10,6 +10,7 @@ from app.deployments.models import ApplicationHealth
 from app.incidents.delivery import Delivery
 from app.incidents.models import Incident
 from app.main import create_app
+from app.operations.monitor import k8s_service
 from app.operations.monitor.k8s_models import K8sMonitorTarget
 from app.runtime.health import STALE_AFTER, beat
 from app.runtime.worker import store_beats
@@ -118,31 +119,59 @@ async def test_cluster_queue_counts_overdue_and_stale_targets_but_not_paused_or_
     system_client, db_session, asset_service,
 ):
     cluster = await asset_service.create_k8s_cluster(db_session, K8sClusterCreate(
-        name='queue', env='dev', allowed_namespaces=['due', 'stale', 'paused', 'new'],
+        name='queue', env='dev', allowed_namespaces=['due', 'stale', 'paused', 'new', 'first'],
         diagnostic_kubeconfig='diagnostic-only',
     ))
     now = utcnow()
     old = now - timedelta(minutes=4)
-    for namespace, due, last in [('due', old, None), ('stale', now + timedelta(seconds=30), old),
-                                 ('paused', None, old), ('new', now, None)]:
+    for namespace, due, last, coverage in [('due', old, None, None), ('stale', now + timedelta(seconds=30), old, None),
+                                           ('paused', None, old, None), ('new', now, None, None),
+                                           ('first', now + timedelta(seconds=30), None, old)]:
         db_session.add(K8sMonitorTarget(cluster_id=cluster.id, namespace=namespace,
-                                        next_due=due, last_scheduled_at=last))
+                                        next_due=due, last_scheduled_at=last, coverage_started_at=coverage))
     await db_session.commit()
     body = (await system_client.get('/api/v1/system')).json()
     assert body['status'] == 'degraded' and body['ready']
     assert body['queues']['monitor']['overdue'] == 0
-    assert body['queues']['k8s_monitor'] == {'enabled': 3, 'overdue': 1, 'stale': 1, 'failed': 0}
+    assert body['queues']['k8s_monitor'] == {'enabled': 4, 'overdue': 1, 'stale': 2, 'failed': 0}
     assert body['queues']['overdue'] == 1
     metrics = (await system_client.get('/metrics')).text
     assert 'senvt_overdue_jobs 1\n' in metrics
-    assert 'senvt_k8s_monitor_enabled 3\n' in metrics
+    assert 'senvt_k8s_monitor_enabled 4\n' in metrics
     assert 'senvt_k8s_monitor_overdue 1\n' in metrics
-    assert 'senvt_k8s_monitor_stale 1\n' in metrics
+    assert 'senvt_k8s_monitor_stale 2\n' in metrics
     overdue = await db_session.get(K8sMonitorTarget, (cluster.id, 'due'))
     overdue.next_due = None
     await db_session.commit()
     body = (await system_client.get('/api/v1/system')).json()
     assert body['queues']['overdue'] == 0 and body['status'] == 'degraded'
+
+
+async def test_k8s_coverage_start_survives_manual_and_noop_enable_but_resets_on_pause(
+    db_session, asset_service,
+):
+    cluster = await asset_service.create_k8s_cluster(db_session, K8sClusterCreate(
+        name='coverage', env='dev', allowed_namespaces=['orders'], diagnostic_kubeconfig='diagnostic-only',
+    ))
+    await k8s_service.configure(db_session, cluster.id, 'orders', True)
+    target = await db_session.get(K8sMonitorTarget, (cluster.id, 'orders'))
+    started = target.coverage_started_at
+    assert started is not None
+
+    await k8s_service.configure(db_session, cluster.id, 'orders', True)
+    await db_session.refresh(target)
+    assert target.coverage_started_at == started
+
+    await k8s_service._claim(db_session, (cluster.id, 'orders'))
+    await db_session.refresh(target)
+    assert target.coverage_started_at == started
+
+    await k8s_service.configure(db_session, cluster.id, 'orders', False)
+    await db_session.refresh(target)
+    assert target.coverage_started_at is None
+    await k8s_service.configure(db_session, cluster.id, 'orders', True)
+    await db_session.refresh(target)
+    assert target.coverage_started_at is not None and target.coverage_started_at >= started
 
 
 @pytest.mark.parametrize('running', [True, False])
