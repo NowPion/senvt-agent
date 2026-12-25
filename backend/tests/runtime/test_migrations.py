@@ -1,9 +1,13 @@
 from contextlib import asynccontextmanager
 import asyncio
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import inspect, text
+from sqlalchemy.exc import DBAPIError
 
 from app.db import Base, database
 from app.factory import create_app  # noqa: F401 — register application models
@@ -110,6 +114,42 @@ async def test_legacy_jobs_stop_creating_containers_but_keep_prior_restore_evide
         async with engine.connect() as conn:
             assert await conn.scalar(text('SELECT mode FROM schedule_backups')) == 'archive'
             assert await conn.scalar(text('SELECT mode FROM schedule_run_results')) == 'restore'
+
+
+@pytest.mark.parametrize('mode,configured', [('sql', None), ('archive', None), ('restore', None), ('restore', 'sql')])
+async def test_downgrade_cannot_convert_export_checks_into_restore_evidence(session_factory, mode, configured):
+    def downgrade(connection):
+        config = Config(str(Path(__file__).resolve().parents[2] / 'alembic.ini'))
+        config.attributes['connection'] = connection
+        command.downgrade(config, '0003_cluster_outcomes')
+
+    async with empty_database(session_factory) as engine:
+        await migrate(engine, '0004_backup_modes')
+        async with engine.begin() as conn:
+            await conn.execute(text("""INSERT INTO schedule_runs
+                (id, created_at, schedule_id, name, kind, timezone, trigger, status, message)
+                VALUES (gen_random_uuid(), now(), gen_random_uuid(), 'old', 'backup', 'UTC', 'timer', 'completed', 'ok')"""))
+            await conn.execute(text("""INSERT INTO schedule_run_results
+                (id, created_at, run_id, generated, verified, details, mode)
+                SELECT gen_random_uuid(), now(), id, true, true, 'ok', :mode FROM schedule_runs"""), {'mode': mode})
+            if configured:
+                await conn.execute(text("""INSERT INTO schedules (id, created_at, name, kind, rule)
+                    VALUES (gen_random_uuid(), now(), 'new', 'backup', '{}')"""))
+                await conn.execute(text('INSERT INTO schedule_backups (id, created_at, schedule_id, mode) '
+                                        'SELECT gen_random_uuid(), now(), id, :mode FROM schedules'), {'mode': configured})
+        if mode == 'restore' and not configured:
+            async with engine.begin() as conn:
+                await conn.run_sync(downgrade)
+                assert await conn.scalar(text('SELECT version_num FROM alembic_version')) == '0003_cluster_outcomes'
+        else:
+            with pytest.raises(DBAPIError, match='备份模式'):
+                async with engine.begin() as conn:
+                    await conn.run_sync(downgrade)
+        await migrate(engine)
+        async with engine.connect() as conn:
+            assert await conn.scalar(text('SELECT mode FROM schedule_run_results WHERE verified')) == mode
+            if configured:
+                assert await conn.scalar(text('SELECT mode FROM schedule_backups')) == configured
 
 
 async def test_worker_takeover_after_upgrade_replaces_old_heartbeat_without_reusing_its_owner(session_factory):

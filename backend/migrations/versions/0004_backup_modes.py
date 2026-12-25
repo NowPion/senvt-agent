@@ -12,5 +12,13 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # A re-upgrade would label every retained check as a successful restore if verified.
+    op.execute('LOCK TABLE schedule_run_results, schedule_backups IN ACCESS EXCLUSIVE MODE')
+    op.execute("""DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM schedule_run_results WHERE mode <> 'restore')
+           OR EXISTS (SELECT 1 FROM schedule_backups WHERE mode <> 'restore') THEN
+            RAISE EXCEPTION '旧版本无法保留当前备份模式或校验依据，拒绝降级';
+        END IF;
+    END $$""")
     op.drop_column('schedule_run_results', 'mode')
     op.drop_column('schedule_backups', 'mode')
