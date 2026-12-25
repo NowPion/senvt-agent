@@ -20,7 +20,7 @@ from app.assets.k8s_overview import ClusterOverview, container_states, read_over
 from app.assets.k8s_probe import AccessDenied, AuthenticationFailed, bounded_json
 from app.assets.models import AssetDatasource, AssetK8sCluster
 from app.assets.schemas import Namespace
-from app.gateway.executor import DeploymentChange, DeploymentTarget, ResourceName
+from app.gateway.cluster_deployment import DeploymentChange, DeploymentTarget, ResourceName
 from app.gateway.host_tools import _validate_safe_config_path
 from app.gateway.policy import LocalPolicyDenied
 from app.integrations.kubernetes import kube_api, kube_ws_api

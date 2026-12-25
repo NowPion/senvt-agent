@@ -17,7 +17,7 @@ from app.assets.k8s_probe import AccessDenied, AuthenticationFailed
 from app.assets.models import AssetK8sCluster
 from app.assets.schemas import ClusterValidationError
 from app.deployments.models import Application
-from app.gateway.executor import DeploymentChange, DeploymentTarget, HistoricalRevision
+from app.gateway.cluster_deployment import DeploymentChange, DeploymentTarget, HistoricalRevision
 from app.gateway.policy import RiskLevel
 from app.incidents.models import Incident
 from app.runtime.container import AppContainer

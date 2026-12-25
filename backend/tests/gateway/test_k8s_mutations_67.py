@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from app.gateway import executor
+from app.gateway import cluster_deployment
 
 
 def deployment():
@@ -35,13 +35,13 @@ def replica_set():
 def test_rollback_requires_exact_controller_ownership(bad_owner):
     rs = replica_set()
     rs['metadata']['ownerReferences'][0].update(bad_owner)
-    assert executor.historical_revision(deployment(), rs) is None
+    assert cluster_deployment.historical_revision(deployment(), rs) is None
 
 
 @pytest.mark.parametrize('change', ['namespace', 'generation', 'current', 'active', 'deleted', 'no-template'])
 def test_only_inactive_historical_templates_are_selectable(change):
     rs = replica_set()
-    assert executor.historical_revision(deployment(), rs) == 2
+    assert cluster_deployment.historical_revision(deployment(), rs) == 2
     if change == 'namespace':
         rs['metadata']['namespace'] = 'another'
     elif change == 'generation':
@@ -54,7 +54,7 @@ def test_only_inactive_historical_templates_are_selectable(change):
         rs['metadata']['deletionTimestamp'] = '2026-01-01T00:00:00Z'
     else:
         rs['spec'].pop('template')
-    assert executor.historical_revision(deployment(), rs) is None
+    assert cluster_deployment.historical_revision(deployment(), rs) is None
 
 
 @pytest.mark.parametrize('fields', [
@@ -65,6 +65,6 @@ def test_only_inactive_historical_templates_are_selectable(change):
 ])
 def test_readiness_does_not_accept_old_pods_or_failed_rollout(fields):
     live = deepcopy(deployment())
-    assert executor.deployment_ready(live)
+    assert cluster_deployment.deployment_ready(live)
     live['status'].update(fields)
-    assert not executor.deployment_ready(live)
+    assert not cluster_deployment.deployment_ready(live)
