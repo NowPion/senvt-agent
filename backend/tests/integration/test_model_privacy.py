@@ -311,6 +311,33 @@ async def test_report_alias_only_names_the_recorded_target_even_when_a_name_was_
     assert privacy.report_text(f'{recorded} 告警，h1 未检查') == f'{rig.host.name} 告警，h1 未检查'
 
 
+async def test_inspection_review_binds_each_same_named_snapshot_to_its_own_environment(rig, db_session):
+    host, model = rig.host, rig.model
+    run = InspectionRun(status='completed', thresholds={})
+    # The live inventory also contains a new owner of a retired name, outside this run.
+    for key, env, address in [(1, EnvironmentType.STAGING, '192.0.2.18'), (2, EnvironmentType.DEV, '192.0.2.19')]:
+        db_session.add(AssetHost(id=UUID(int=key), name=host.name, env=env, username='reader', ip=address,
+                                 port=22, auth_type='password', secret_id=host.secret_id, use_sudo=False))
+    db_session.add(run)
+    await db_session.flush()
+    for i, (key, env, disk) in enumerate([(host.id, 'prod', 93), (UUID(int=1), 'staging', 42), (uuid4(), None, 76)]):
+        db_session.add(InspectionItem(run_id=run.id, position=i, kind='host', target_id=key, name=host.name,
+                                      env=env, status='warning' if i == 0 else 'ok', summary='根盘采样',
+                                      metrics={'disk_pct': disk}))
+    await db_session.commit()
+    model.answers = [dict(summary='prod h3 超限', analysis='staging h1 正常，h4 已移除，h2 未检查',
+                          next_steps=[], unknowns=[], evidence_ids=[1, 2, 3])]
+    review = await generate_review(rig, ReviewRequest(kind='inspection', source_id=run.id))
+    content = model.requests[0][1]['content']
+    rows = json.loads(content.split('<untrusted_tool_output>\n')[1].split('\n</untrusted_tool_output>')[0])['evidence']
+    assert [(r['id'], r['host_alias'], r['env']) for r in rows] == [
+        (1, 'h3', 'prod'), (2, 'h1', 'staging'), (3, 'h4', None)]
+    assert all(not re.search(r'h\d+', r['text']) and str(disk) in r['text'] for r, disk in zip(rows, [93, 42, 76]))
+    assert host.name not in content and str(host.id) not in content
+    assert review.summary == f'prod {host.name} 超限' and review.analysis == f'staging {host.name} 正常，{host.name} 已移除，h2 未检查'
+    assert all(set(e) == {'at', 'text'} and e['text'].startswith(host.name) for e in review.evidence)
+
+
 async def test_review_rebinds_only_diagnosis_aliases_before_inventory_projection(rig, db_session):
     host = rig.host
     other = AssetHost(id=UUID(int=1), name='gateway', env=EnvironmentType.STAGING, username='reader',

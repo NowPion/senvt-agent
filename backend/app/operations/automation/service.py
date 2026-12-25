@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents.prompts import CHINESE_OUTPUT_RULE, UNTRUSTED_DATA_RULE
 from app.agents.tools import ROLE_LABELS, invoke_structured
 from app.approvals.models import ApprovalTicket
-from app.assets.models import AssetHost
+from app.assets.models import AssetHost, EnvironmentType
 from app.deployments.models import Application
 from app.incidents.evidence import releases, snapshot
 from app.gateway.policy import sanitize_and_wrap_tool_output
@@ -177,6 +177,12 @@ async def _incident(session: AsyncSession, key: UUID) -> tuple[str, str, list[Ev
     return clean(incident.title, 140), incident.state.value, events
 
 
+class _HostInspection(Evidence):
+    host_id: UUID = Field(exclude=True)
+    env: EnvironmentType | None = Field(exclude=True)
+    detail: str = Field(exclude=True)
+
+
 async def _inspection(session: AsyncSession, key: UUID) -> tuple[str, str, list[Evidence], dict[UUID, str]]:
     report = await get_report(session, key)
     if not report:
@@ -184,10 +190,18 @@ async def _inspection(session: AsyncSession, key: UUID) -> tuple[str, str, list[
     if report.status == 'running':
         raise HTTPException(409, '巡检仍在运行，请在结束后生成分析')
     labels = {'ok': '正常', 'critical': '严重', 'warning': '警告', 'skipped': '已跳过', 'unknown': '未知', 'pending': '未执行'}
-    entries = [Evidence(at=row.checked_at,
-                        text=clean(f'{row.name} · {labels[row.status]} · {row.summary} · {row.metrics}')) for row in report.items]
-    # Names survive inventory renames and deletions in inspection snapshots.
-    snapshots = {row.target_id: row.name for row in report.items if row.kind == 'host'}
+    entries: list[Evidence] = []
+    snapshots = {}
+    for row in report.items:
+        detail = f'{labels[row.status]} · {row.summary} · {row.metrics}'
+        text = clean(f'{row.name} · {detail}')
+        if row.kind == 'host':
+            # Snapshot names can be reused or shared. Never infer the row's identity from prose.
+            snapshots[row.target_id] = row.name
+            entries.append(_HostInspection(at=row.checked_at, text=text, host_id=row.target_id,
+                                           env=row.env, detail=clean(detail)))
+        else:
+            entries.append(Evidence(at=row.checked_at, text=text))
     return f'巡检 #{str(key)[-6:]} · {report.completed}/{report.total} 项', report.status, entries, snapshots
 
 
@@ -211,11 +225,15 @@ async def generate_review(services: AppContainer, body: ReviewRequest) -> Review
         else:
             title, state, evidence, snapshots = await _inspection(session, body.source_id)
         privacy = await ModelContext.inventory(session, snapshots)
-    facts = {'title': title, 'state': state, 'kind': body.kind, 'evidence': [
-        {'id': i, 'at': entry.at.isoformat() if entry.at else None,
-         'text': entry.model_text(privacy) if isinstance(entry, _BoundEvidence) else entry.text}
-        for i, entry in enumerate(evidence, 1)
-    ]}
+    rows = []
+    for i, entry in enumerate(evidence, 1):
+        row = {'id': i, 'at': entry.at.isoformat() if entry.at else None, 'text': entry.text}
+        if isinstance(entry, _HostInspection):
+            row.update(host_alias=privacy.alias_for(entry.host_id), env=entry.env, text=entry.detail)
+        elif isinstance(entry, _BoundEvidence):
+            row['text'] = entry.model_text(privacy)
+        rows.append(row)
+    facts = {'title': title, 'state': state, 'kind': body.kind, 'evidence': rows}
     answer = await _ask(services, Analysis, _REVIEW, body.focus, facts, privacy)
     review = Review(kind=body.kind, source_id=body.source_id, title=title, state=state,
                     evidence=[item.model_dump(mode='json') for item in evidence],
