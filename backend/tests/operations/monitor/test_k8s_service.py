@@ -289,6 +289,60 @@ async def test_cancelled_cluster_poll_stops_even_when_lease_cleanup_loses_postgr
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_cancelled_cluster_read_with_broken_transport_cleanup_is_not_a_failed_sample(rig, db_session, monkeypatch):
+    await monitor.configure(db_session, rig.cluster, 'orders', True)
+    started = asyncio.Event()
+
+    async def broken_close(*args):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            raise OSError('transport close failed')
+
+    monkeypatch.setattr(k8s_overview, 'read_overview', broken_close)
+    task = asyncio.create_task(monitor.collect_due(rig))
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+    assert (await db_session.get(K8sMonitorTarget, (rig.cluster, 'orders'))).lease_id is None
+    assert await db_session.scalar(select(K8sMonitorSample.id)) is None
+
+
+@pytest.mark.parametrize('stage', ['host', 'cluster', 'expiry'])
+async def test_shutdown_cannot_resume_polling_after_cleanup_masks_cancellation(rig, monkeypatch, stage):
+    started = asyncio.Event()
+    monkeypatch.setattr(health, '_heartbeats', {})
+
+    async def interrupted(_services):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if stage == 'expiry':
+                raise TooManyConnectionsError('rollback unavailable')
+            return False
+
+    if stage == 'expiry':
+        monkeypatch.setattr(service, 'expire_points', interrupted)
+        job = service.monitor_loop(rig)
+    else:
+        monkeypatch.setattr(monitor if stage == 'cluster' else service, 'collect_due', interrupted)
+        job = service._worker(rig, kubernetes=stage == 'cluster')
+    task = asyncio.create_task(job)
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), 2)
+        if stage != 'expiry':
+            assert not health.worker_beats()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_cluster_worker_only_beats_after_a_successful_poll_including_idle(rig, monkeypatch):
     monkeypatch.setattr(health, '_heartbeats', {'k8s_monitor': utcnow() - timedelta(minutes=5)})
     health.beat('monitor')

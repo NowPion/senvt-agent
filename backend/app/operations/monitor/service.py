@@ -356,6 +356,8 @@ async def _worker(services: AppContainer, *, kubernetes: bool = False) -> None:
     while True:
         try:
             sampled = await collect(services)
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
             # A completed idle poll is progress; starting a read or failing a poll is not.
             beat(name)
             if sampled:
@@ -378,5 +380,8 @@ async def monitor_loop(services: AppContainer) -> None:
                 try:
                     await expire(services)
                 except (SQLAlchemyError, PostgresError, OSError):
-                    logger.warning('监控历史清理失败，请检查控制台数据库')
+                    if not asyncio.current_task().cancelling():
+                        logger.warning('监控历史清理失败，请检查控制台数据库')
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError
             await asyncio.sleep(600)

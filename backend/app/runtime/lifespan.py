@@ -55,12 +55,16 @@ class MonitoringLoop:
                     targets = list(await session.scalars(
                         select(Application.id).where(Application.healthcheck_url.is_not(None))
                     ))
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError
                 beat('application_probe')
                 # Each batch is progress even when the whole fleet takes several minutes.
                 for offset in range(0, len(targets), 4):
                     await asyncio.gather(*(self._probe(key) for key in targets[offset:offset + 4]))
                     beat('application_probe')
-            except Exception:
+            except Exception as exc:
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError from exc
                 logger.exception('Health prober iteration failed')
             await asyncio.sleep(self.interval)
 

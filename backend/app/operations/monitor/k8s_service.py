@@ -282,6 +282,7 @@ async def _finish(services, lease: Lease, identity, data: ClusterOverview | None
 
 async def _sample(services, lease: Lease) -> K8sMonitorSampleRead | None:
     data = identity = error = None
+    cancelled = None
     status = 'failed'
     try:
         async with asyncio.timeout(DEADLINE):
@@ -293,15 +294,8 @@ async def _sample(services, lease: Lease) -> K8sMonitorSampleRead | None:
             if (result.cluster_id, result.namespace) != (lease.cluster_id, lease.namespace):
                 raise ValueError('巡检目标不匹配')
             data = result
-    except asyncio.CancelledError:
-        # A lost ownership connection can also prevent cleanup. The lease expires on its own.
-        try:
-            async with asyncio.timeout(3), services.session_factory.begin() as session:
-                await session.execute(update(K8sMonitorTarget).where(K8sMonitorTarget.lease_id == lease.token)
-                                      .values(lease_started=None, lease_id=None))
-        except (SQLAlchemyError, PostgresError, OSError):
-            logger.warning('集群巡检已中断，未能立即释放租约，等待自动过期')
-        raise
+    except asyncio.CancelledError as exc:
+        cancelled = exc
     except TimeoutError:
         status, error = 'timeout', '集群巡检超时'
     except AuthenticationFailed:
@@ -313,6 +307,16 @@ async def _sample(services, lease: Lease) -> K8sMonitorSampleRead | None:
     except Exception:
         # Transport and credential errors may contain secrets or private URLs.
         error = '无法读取集群诊断数据，请检查连接和诊断身份'
+    # Transport cleanup may replace cancellation with an ordinary exception. Release
+    # only our lease, never publish a spurious cluster failure during handoff.
+    if cancelled is not None or asyncio.current_task().cancelling():
+        try:
+            async with asyncio.timeout(3), services.session_factory.begin() as session:
+                await session.execute(update(K8sMonitorTarget).where(K8sMonitorTarget.lease_id == lease.token)
+                                      .values(lease_started=None, lease_id=None))
+        except (SQLAlchemyError, PostgresError, OSError):
+            logger.warning('集群巡检已中断，未能立即释放租约，等待自动过期')
+        raise cancelled or asyncio.CancelledError()
     return await _finish(services, lease, identity, data, status, error)
 
 

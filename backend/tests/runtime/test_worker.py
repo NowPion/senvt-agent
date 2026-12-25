@@ -185,6 +185,30 @@ async def test_lost_owner_cannot_commit_a_transaction_opened_before_the_handoff(
             await asyncio.gather(pending, return_exceptions=True)
 
 
+async def test_probe_loop_shutdown_does_not_sleep_after_failed_database_cleanup(session_factory, monkeypatch):
+    started = asyncio.Event()
+
+    async def interrupted(_session):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            raise OSError('database rollback failed')
+
+    monkeypatch.setattr(health, '_heartbeats', {})
+    services = SimpleNamespace(session_factory=session_factory, approval_service=SimpleNamespace(expire_pending=interrupted))
+    task = asyncio.create_task(MonitoringLoop(services, 60).run())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), 1)
+        assert not health.worker_beats()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_shutdown_during_reconnect_does_not_restart_or_clear_new_owners_progress(session_factory, monkeypatch):
     engine = session_factory.kw['bind']
     monkeypatch.setattr(worker, 'RECONNECT_DELAY', 60)
