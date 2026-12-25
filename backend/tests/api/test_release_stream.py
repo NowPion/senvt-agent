@@ -5,9 +5,9 @@ from uuid import uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import event, select
 
-from app.api.apps import deploy_release_stream
+from app.api.apps import deploy_release_stream, release_history
 from app.approvals.models import AuditLog
 from app.deployments.models import DeploymentRelease
 from app.deployments.schemas import ReleaseCreate
@@ -51,6 +51,26 @@ async def test_history_pages_do_not_transfer_manifests_or_lose_old_versions(
     assert prefill['version'] == 1 and 'app:v1' in prefill['masked_artifact']
     assert 'artifact_unified_diff' not in prefill
     assert len((await client.get(base)).json()) == 2
+
+
+async def test_history_keeps_active_version_and_page_consistent_during_publish(
+    client, session_factory, deployment_service, deployed_v1_v2_app,
+):
+    app_id = deployed_v1_v2_app.id
+    async with session_factory() as reader, session_factory() as writer:
+        connection = await reader.connection()
+
+        # Commit v3 as soon as Postgres returns the first result to the reader.
+        @event.listens_for(connection.sync_connection, 'after_cursor_execute', once=True)
+        def publish(conn, *args):
+            conn.connection.dbapi_connection.run_async(lambda _: deployment_service.deploy_release(
+                writer, app_id, ReleaseCreate(artifact_content='services: {web: {image: web:v3}}'), operator='alice'))
+
+        page = await release_history(app_id, before_version=None, limit=1, session=reader)
+        assert page['active_version'] == page['items'][0].version == 2
+    path = f'/api/v1/apps/{app_id}/releases/history'
+    assert (await client.get(path + '?before_version=1')).json() == {'active_version': 3, 'items': [], 'has_more': False}
+    assert (await client.get(f'/api/v1/apps/{uuid4()}/releases/history')).status_code == 404
 
 
 async def test_backlogged_release_stream_bounds_output_without_losing_the_receipt(

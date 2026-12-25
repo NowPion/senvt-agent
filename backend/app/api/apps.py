@@ -141,17 +141,22 @@ async def release_history(
     limit: int = Query(20, ge=1, le=50),
     session: AsyncSession = Depends(get_session),
 ):
-    active = await session.scalar(select(Application.active_version).where(Application.id == app_id))
-    if active is None:
-        raise HTTPException(404, '应用不存在')
-    query = select(DeploymentRelease).where(DeploymentRelease.app_id == app_id).options(
+    # One snapshot even when a release commits during the read. Keep the application
+    # row when the cursor precedes its oldest release or nothing has been deployed.
+    match = DeploymentRelease.app_id == Application.id
+    if before_version is not None:
+        match &= DeploymentRelease.version < before_version
+    query = select(Application.active_version, DeploymentRelease).outerjoin(DeploymentRelease, match).where(
+        Application.id == app_id,
+    ).options(
         defer(DeploymentRelease.encrypted_snapshot), defer(DeploymentRelease.secret_hashes),
         defer(DeploymentRelease.masked_artifact), defer(DeploymentRelease.artifact_unified_diff),
-    )
-    if before_version is not None:
-        query = query.where(DeploymentRelease.version < before_version)
-    rows = (await session.scalars(query.order_by(DeploymentRelease.version.desc()).limit(limit + 1))).all()
-    return {'active_version': active, 'items': rows[:limit], 'has_more': len(rows) > limit}
+    ).order_by(DeploymentRelease.version.desc()).limit(limit + 1)
+    rows = (await session.execute(query)).all()
+    if not rows:
+        raise HTTPException(404, '应用不存在')
+    items = [release for _, release in rows[:limit] if release is not None]
+    return {'active_version': rows[0].active_version, 'items': items, 'has_more': len(rows) > limit}
 
 
 @router.get('/{app_id}/releases/prefill', response_model=ReleasePrefill | None)
