@@ -263,6 +263,14 @@ async def test_saved_review_and_digest_restore_only_hosts_in_the_request_and_pre
         assert digest['next_steps'] == [f'核对 {previous}'] and digest['unknowns'] == ['h2']
 
 
+async def test_report_alias_only_names_the_recorded_target_even_when_a_name_was_reused(rig, db_session):
+    retired = uuid4()
+    privacy = await ModelContext.inventory(db_session, {retired: rig.host.name})
+    recorded = privacy.alias_for(retired)
+    assert recorded and privacy.alias_for(uuid4()) is None
+    assert privacy.report_text(f'{recorded} 告警，h1 未检查') == f'{rig.host.name} 告警，h1 未检查'
+
+
 async def test_model_cannot_name_unmentioned_inventory_by_guessing_report_aliases(rig, db_session):
     incident = Incident(title='应用响应慢', source='manual')
     db_session.add(incident)

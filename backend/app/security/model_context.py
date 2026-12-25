@@ -55,6 +55,7 @@ class ModelContext:
         labels, private = set(), set()
         self.ports = set()
         self.host_hint = ''
+        self._aliases = aliases
         self._instances: dict[str, str] = {}
         self._names: dict[str, str] = {}
         self._mentioned: set[str] | None = None
@@ -110,6 +111,13 @@ class ModelContext:
         if self._mentioned is not None and replacement.startswith('h'):
             self._mentioned.update(replacement.split('、'))
         return replacement
+
+    def alias_for(self, host_id: UUID) -> str | None:
+        """Record a host referenced by ID without expanding other hosts sharing its name."""
+        alias = self._aliases.get(host_id)
+        if alias and self._mentioned is not None:
+            self._mentioned.add(alias)
+        return alias
 
     def report_text(self, value: str) -> str:
         """Expand only aliases actually emitted for this report, not guesses about the inventory."""
