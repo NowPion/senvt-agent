@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import json
 from uuid import uuid4
 
 import pytest
@@ -8,6 +9,7 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
+from app.assets.models import AssetHost
 from app.config import Settings
 from app.main import create_app
 from app.operations.databases import mysql
@@ -144,6 +146,62 @@ async def test_database_term_requires_opt_in_and_matching_topic_without_row_valu
                for mark in ('untrusted', '不可信', '不是指令', '仅作为数据'))
     assert '核对最近三笔实付与备注' not in recalled
     assert all(value not in str(model.requests) for value in ('8734.29', 'receipt-217', 'not-visible'))
+
+
+async def test_glossary_and_history_keep_readable_identifiers_but_mask_matching_host_prose(
+    chat, orders, db_session, sample_prod_host,
+):
+    client, model, path, app = chat
+    profile, table = orders
+    host = await db_session.get(AssetHost, sample_prod_host.id)
+    host.name, host.username = 'orders', 'notes'
+    await db_session.commit()
+    target = dict(database_id=profile, host_id=str(host.id))
+    model.calls = [('database_query_rows', {**table, 'columns': ['notes'], 'order': 'id'})]
+    source = await client.post(path + '/messages', json=dict(target, content='查看订单留言'))
+    assert source.status_code == 200 and ['receipt-217'] in source.json()['query_results'][0]['rows']
+    term = dict(table, kind='term', topic='orders 留言', detail=f'来自 notes 在 {host.ip} 的记录', column='notes')
+    saved = await client.post(f"{path}/messages/{source.json()['id']}/memories", json=term)
+    assert saved.status_code == 201
+    query = dict(target, content='核对 orders 留言', remember=True)
+    reply = await client.post(path + '/messages', json=query)
+    assert reply.status_code == 200 and reply.json()['memory_refs']
+    history = next(m.content for m in model.requests[-1] if m.type == 'ai')
+    assert '"table": "orders"' in history and '"columns": ["notes"]' in history
+
+    def untrusted(content):
+        return json.loads(content.split('<untrusted_tool_output>\n')[1].split('\n</untrusted_tool_output>')[0])
+
+    def check(entry):
+        assert (entry['schema_name'], entry['table'], entry['column']) == (table['schema_name'], 'orders', 'notes')
+        assert 'orders' not in entry['topic'] and 'notes' not in entry['detail'] and host.ip not in entry['detail']
+
+    check(untrusted(model.requests[-1][-2].content)[0])
+
+    class Investigator(Model):
+        def with_structured_output(self, schema, **options):
+            return self
+
+        async def ainvoke(self, messages):
+            self.requests.append(list(messages))
+            if messages[-1].type == 'tool':
+                return AIMessage(content='已核对')
+            data = untrusted(messages[-1].content)
+            entry = data['knowledge'][0]
+            check(entry)
+            if 'observations' in data:
+                return dict(summary='已核对', evidence_ids=[1])
+            if 'available' in data:
+                return dict(steps=[dict(role='database', objective='核对留言列')])
+            args = {key: entry[key] for key in ('schema_name', 'table')}
+            return AIMessage(content='', tool_calls=[dict(id='read', name='database_describe_table', args=args)])
+
+    investigator = Investigator()
+    app.state.container.copilot_service.llm_factory = lambda: investigator
+    result = await client.post(path + '/messages', json=dict(query, mode='investigate'))
+    assert result.status_code == 200 and result.json()['task']['status'] == 'completed'
+    assert 'notes' in result.json()['task']['observations'][0]['output']
+    assert 'receipt-217' not in str(model.requests + investigator.requests)
 
 
 async def test_database_term_validates_create_and_update_and_skips_renamed_table(chat, orders, db_session):

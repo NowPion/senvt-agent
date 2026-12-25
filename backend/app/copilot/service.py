@@ -1,3 +1,4 @@
+import json
 import re
 import time
 from typing import Any
@@ -12,7 +13,7 @@ from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.backends import recovery_verifier
-from app.agents.tools import _unwrap_tool_output, resolve_incident_datasource, run_tools
+from app.agents.tools import _unwrap_tool_output, history_summary, model_knowledge, resolve_incident_datasource, run_tools
 from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
 from app.approvals.models import ApprovalTicket, AuditLog, ClusterApprovalTicket
 from app.approvals.service import ApprovalService, StructuredActionPayload
@@ -576,16 +577,14 @@ class CopilotService:
                 if corrected and (str(h.id) in corrected or (h.tool_runs or [{}])[0].get('reply_id') in corrected):
                     continue
                 if h is user_msg and recalled:
-                    hints = privacy.json(knowledge.context(recalled))
+                    hints = json.dumps(model_knowledge(privacy, knowledge.context(recalled)), ensure_ascii=False)
                     messages.append(HumanMessage(content='历史参考：' + sanitize_and_wrap_tool_output(hints)))
                 if h.role == 'user':
                     messages.append(HumanMessage(content=privacy.text(goal if h is user_msg else h.content)))
                 else:
                     extra = ''
                     if runs := [r for r in h.tool_runs or [] if 'tool_name' in r]:
-                        summary_runs = '; '.join(f"{r['tool_name']}={privacy.text(str(r.get('output', '')))[:160]}"
-                                                 for r in runs[:3])
-                        extra = f'\n[历史工具结果摘要：{summary_runs}]'
+                        extra = f'\n[历史工具结果摘要：{history_summary(privacy, runs)}]'
                     messages.append(AIMessage(content=f'{privacy.text(h.content)}{extra}'))
 
             def interrupt(calls):

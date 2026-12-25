@@ -81,13 +81,33 @@ class _ToolReplay:
         return self.privacy.text(output)
 
 
+def history_summary(privacy: ModelContext, runs: list[dict]) -> str:
+    replay = _ToolReplay(privacy)
+    summaries = []
+    for run in runs[:3]:
+        name, output = run['tool_name'], run.get('output') or ''
+        # Clip after projection: partial JSON cannot identify the resource fields.
+        text = replay.output(name, output) if run.get('succeeded') else privacy.text(output)
+        summaries.append(f'{name}={text[:160]}')
+    return '; '.join(summaries)
+
+
+def model_knowledge(privacy: ModelContext, items: list[dict]) -> list[dict]:
+    # Only retrieved terms have been checked against the selected database's live catalog.
+    fields = {**_TABLE, 'column': True}
+    return [privacy.data(item, protocol=True, resource_fields=fields if item['kind'] == 'term' else False)
+            for item in items]
+
+
 def evidence_json(privacy: ModelContext, facts: dict) -> str:
     """Redact free text, but replay verified tool output with the same schema as the original turn."""
     if privacy is NO_HOST:
         return privacy.json(facts)
     replay = _ToolReplay(privacy)
     structured = {'observations', 'prior', 'evidences'}
-    data = privacy.data({k: v for k, v in facts.items() if k not in structured}, protocol=True)
+    data = privacy.data({k: v for k, v in facts.items() if k not in structured and k != 'knowledge'}, protocol=True)
+    if 'knowledge' in facts:
+        data['knowledge'] = model_knowledge(privacy, facts['knowledge'])
     for key in structured.intersection(facts):
         data[key] = []
         for row in facts[key]:

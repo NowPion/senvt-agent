@@ -6,6 +6,7 @@ from langchain_core.messages import AIMessage
 import pytest
 
 from app.agents.model import ModelBackend
+from app.agents.tools import history_summary
 from app.assets.models import AssetHost
 from app.copilot.service import CopilotService
 from app.gateway.host_tools import HostReadonlyToolset
@@ -162,6 +163,43 @@ async def test_compound_discovery_identifiers_are_not_host_prose_or_connection_f
     await chat.send_message(db_session, session.id, '检查日志')
     assert commands[-1] == 'docker logs --tail 20 orders.worker'
     assert model.requests[-1][-2].tool_calls[0]['args']['container_name'] == 'orders.worker'
+
+
+async def test_history_does_not_trust_discovery_shaped_errors_or_unknown_tools(target):
+    output = '0123456789ab\torders\tledger/image\trunning\tUp 3h\t80/tcp'
+    history = history_summary(ModelContext([target]), [
+        dict(tool_name='docker_ps_inspect', succeeded=False, output=output),
+        dict(tool_name='custom_probe', succeeded=True, output=output),
+    ])
+    assert history.count('Up 3h') == 2 and 'orders' not in history and 'ledger' not in history
+
+
+async def test_history_replays_container_name_without_unmasking_logs(target, db_session, asset_service):
+    discovery = '0123456789ab\torders\tledger/image\trunning\tUp 3h\t80/tcp'
+    commands = []
+
+    def runner(host_id):
+        async def run(command):
+            commands.append(command)
+            return discovery if command.startswith('docker ps ') else 'orders failed on ledger'
+        return run
+
+    def step(messages):
+        last = messages[-1]
+        if last.type == 'tool':
+            return AIMessage(content='已取证')
+        if len(messages) == 2:
+            return call('docker_ps_inspect')
+        name = messages[-2].content.split('\t')[1]
+        return call('docker_logs_stats', container_name=name, tail=10)
+
+    model = Consumer(step)
+    chat = service(model, HostReadonlyToolset(asset_service, runner_factory=runner), asset_service)
+    session = await chat.create_session(db_session, host_id=target.id)
+    await chat.send_message(db_session, session.id, '查看运行中的容器')
+    await chat.send_message(db_session, session.id, '查看刚才那个容器的日志')
+    assert commands[-1] == 'docker logs --tail 10 orders'
+    assert 'ledger/image' not in str(model.requests) and 'orders failed' not in str(model.requests)
 
 
 @pytest.mark.parametrize('diagnosis', [False, True])

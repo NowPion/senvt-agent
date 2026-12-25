@@ -181,7 +181,10 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
                 hints = [h for h in getattr(catalog, 'knowledge', []) if step.role == 'database' or h['kind'] != 'term']
                 if hints:
                     prompt += '\n' + MEMORY_RULE
-                    payload['knowledge'] = sanitize_and_wrap_tool_output(json.dumps(hints, ensure_ascii=False))
+                    payload['knowledge'] = hints
+                context_json = evidence_json(privacy, payload)
+                if hints:
+                    context_json = sanitize_and_wrap_tool_output(context_json, max_bytes=24_000)
 
                 def record(name, tool, args, ok, output, duration):
                     success = ok and bool(output)
@@ -199,7 +202,7 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
                     return await tool.ainvoke(args)
 
                 await run_tools(llm=llm, tools=tools, budget=2 if retry else 4, record=record, reuse_reads=True,
-                    messages=[SystemMessage(content=prompt), HumanMessage(content=evidence_json(privacy, payload))], privacy=privacy,
+                    messages=[SystemMessage(content=prompt), HumanMessage(content=context_json)], privacy=privacy,
                     rejected=lambda name: observe(name, False, '工具请求未执行', 0),
                     replay_args=lambda tool, args: catalog.cluster.audit_args(tool, args) if getattr(catalog, 'cluster', None) else {},
                     error_text=diagnostic_error, invoke=invoke,
