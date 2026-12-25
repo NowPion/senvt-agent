@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from 'vue';
 import { api } from '../../app/api';
+import { downloadText } from '../../shared/download';
 import { localTime } from '../../shared/time';
 import AssistantReply from '../copilot/AssistantReply.vue';
 import type { DailyFacts, DailyIndex, DailyReport } from './types';
@@ -89,11 +90,7 @@ function download() {
     Object.entries(data.totals).map(([name, total]) => `${name} ${total}`).join('　'), ...data.gaps];
   if (analysis) lines.push('', 'AI 研判', analysis.summary, analysis.analysis, '待核实', ...analysis.unknowns, '后续建议', ...analysis.next_steps);
   lines.push('', '证据', ...data.evidence.map((item, i) => `${cited.value.has(i + 1) ? '引用 ' : ''}[${i + 1}] ${at(item.at)} ${item.text}`));
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' }));
-  link.download = `运维日报-${data.day}.txt`;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  downloadText(`运维日报-${data.day}.txt`, [lines.join('\n')]);
 }
 </script>
 

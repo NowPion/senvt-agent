@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router';
 import { api } from '../../app/api';
+import { downloadText } from '../../shared/download';
 import { localTime } from '../../shared/time';
 import type { HostRead } from '../assets/types';
 import type { ApplicationRead } from '../applications/types';
@@ -80,12 +81,7 @@ async function upload(event: Event) {
 }
 function download() {
   if (!previous.value) return;
-  const url = URL.createObjectURL(new Blob([previous.value.content], { type: 'text/plain;charset=utf-8' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = name.value;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadText(name.value, [previous.value.content]);
 }
 async function save() {
   if (!confirm.value || busy.value) return;

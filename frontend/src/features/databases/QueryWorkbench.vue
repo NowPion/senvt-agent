@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { api } from '../../app/api';
+import { downloadText } from '../../shared/download';
 import { collection, operators, toCSV, type Pattern, type QueryPage, type TableInfo, type TableSelection } from './queries';
 
 const props = defineProps<{ id: string }>();
@@ -135,12 +136,7 @@ function run(explain = false, start = 0) {
 }
 function download() {
   if (!result.value) return;
-  const url = URL.createObjectURL(new Blob(['\uFEFF', toCSV(columns.value, result.value.rows)], { type: 'text/csv;charset=utf-8' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `${table.value?.table}-${offset.value + 1}.csv`;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadText(`${table.value?.table}-${offset.value + 1}.csv`, ['\uFEFF', toCSV(columns.value, result.value.rows)], 'text/csv');
 }
 </script>
 

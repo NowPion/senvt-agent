@@ -2,6 +2,7 @@
 import { ref } from 'vue';
 import type { Overview } from './types';
 import { handoverText } from './handover';
+import { downloadText } from '../../shared/download';
 import AppIcon from '../../shared/AppIcon.vue';
 
 const props = defineProps<{ data: Overview; env: string; stale: boolean }>();
@@ -32,12 +33,7 @@ async function copy() {
 }
 
 function download() {
-  const url = URL.createObjectURL(new Blob([text.value], { type: 'text/plain;charset=utf-8' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename.value;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadText(filename.value, [text.value]);
 }
 </script>
 

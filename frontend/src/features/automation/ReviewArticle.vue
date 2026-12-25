@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, shallowRef, watch } from 'vue';
 import { api } from '../../app/api';
+import { downloadText } from '../../shared/download';
 import type { ReviewCaseStatus } from '../copilot/types';
 import { localTime, stateNames } from '../incidents/labels';
 import type { IncidentState } from '../incidents/types';
@@ -86,11 +87,7 @@ function download() {
   const lines = [review.title, `${localTime(review.created_at)} · 生成时状态 ${state.value}`, '', review.summary,
     '', '分析', review.analysis, '', '待核实', ...review.unknowns, '', '后续建议', ...review.next_steps,
     '', '取证记录', ...review.evidence.map((e, i) => `${cited.value.has(i + 1) ? '引用 ' : ''}[${i + 1}] ${e.at ? localTime(e.at) : '时间未知'} ${e.text}`)];
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' }));
-  link.download = `复盘-${review.id}.txt`;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  downloadText(`复盘-${review.id}.txt`, [lines.join('\n')]);
 }
 </script>
 

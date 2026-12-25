@@ -1,3 +1,4 @@
+import { downloadText } from '../../shared/download';
 import { localTime } from '../../shared/time';
 import type { InspectionItem, InspectionReport, InspectionResult, InspectionSummary, InspectionThresholds } from './types';
 
@@ -71,10 +72,5 @@ export function reportMarkdown(report: InspectionReport) {
 }
 
 export function downloadReport(report: InspectionReport) {
-  const file = new Blob([reportMarkdown(report)], { type: 'text/markdown;charset=utf-8' });
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(file);
-  link.download = `巡检报告-${report.id.replace(/[^a-zA-Z0-9_-]/g, '_')}.md`;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  downloadText(`巡检报告-${report.id.replace(/[^a-zA-Z0-9_-]/g, '_')}.md`, [reportMarkdown(report)], 'text/markdown');
 }

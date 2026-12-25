@@ -1,6 +1,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef } from 'vue';
 import { api } from '../../app/api';
 import { ApiError } from '../../shared/api/http';
+import { downloadText } from '../../shared/download';
 import type { LogLine, LogSource } from './api';
 
 export interface Selection {
@@ -142,12 +143,7 @@ export function useLogStream() {
   function download() {
     const body = filtered.value.map((row) =>
       `${row.time}\t${statuses.value[row.source].label}\t${row.level.toUpperCase()}\t${row.text}\n`);
-    const href = URL.createObjectURL(new Blob(body, { type: 'text/plain;charset=utf-8' }));
-    const link = document.createElement('a');
-    link.href = href;
-    link.download = `logs-${new Date().toISOString().replaceAll(':', '-')}.txt`;
-    link.click();
-    window.setTimeout(URL.revokeObjectURL.bind(URL, href), 1000);
+    downloadText(`logs-${new Date().toISOString().replaceAll(':', '-')}.txt`, body);
   }
 
   onBeforeUnmount(stop);
