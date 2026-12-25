@@ -314,8 +314,9 @@ async def _sample(services: AppContainer, host_id: UUID, started: datetime, *, m
     except asyncio.CancelledError:
         point.error = '采集已中断'
         try:
-            await _finish(services, point, manual=manual)
-        except (SQLAlchemyError, OSError, LookupError):
+            async with asyncio.timeout(3):
+                await _finish(services, point, manual=manual)
+        except (SQLAlchemyError, PostgresError, OSError, LookupError):
             logger.warning('监控采集已中断，未能记录中断状态')
         raise
     except TimeoutError:
@@ -359,7 +360,9 @@ async def _worker(services: AppContainer, *, kubernetes: bool = False) -> None:
             beat(name)
             if sampled:
                 continue
-        except (SQLAlchemyError, PostgresError, OSError, LookupError, ValueError):
+        except (SQLAlchemyError, PostgresError, OSError, LookupError, ValueError) as exc:
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError from exc
             logger.warning('%s采集暂时不可用，请检查资产和控制台数据库', '集群巡检' if kubernetes else '主机监控')
         await asyncio.sleep(3)
 

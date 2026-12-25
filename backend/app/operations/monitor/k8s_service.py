@@ -3,10 +3,13 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
+import logging
 import ssl
 from uuid import UUID, uuid4
 
+from asyncpg import PostgresError
 from sqlalchemy import delete, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assets import k8s_overview
@@ -20,6 +23,7 @@ from app.incidents.signals import record_signal
 from app.operations.monitor.k8s_models import K8sMonitorAlertState, K8sMonitorSample, K8sMonitorTarget
 from app.operations.monitor.schemas import K8sMonitorHistory, K8sMonitorSampleRead, K8sMonitorTargetRead
 
+logger = logging.getLogger(__name__)
 INTERVAL = timedelta(minutes=1)
 RETENTION = timedelta(hours=24)
 LEASE = timedelta(seconds=45)
@@ -290,9 +294,13 @@ async def _sample(services, lease: Lease) -> K8sMonitorSampleRead | None:
                 raise ValueError('巡检目标不匹配')
             data = result
     except asyncio.CancelledError:
-        async with services.session_factory.begin() as session:
-            await session.execute(update(K8sMonitorTarget).where(K8sMonitorTarget.lease_id == lease.token)
-                                  .values(lease_started=None, lease_id=None))
+        # A lost ownership connection can also prevent cleanup. The lease expires on its own.
+        try:
+            async with asyncio.timeout(3), services.session_factory.begin() as session:
+                await session.execute(update(K8sMonitorTarget).where(K8sMonitorTarget.lease_id == lease.token)
+                                      .values(lease_started=None, lease_id=None))
+        except (SQLAlchemyError, PostgresError, OSError):
+            logger.warning('集群巡检已中断，未能立即释放租约，等待自动过期')
         raise
     except TimeoutError:
         status, error = 'timeout', '集群巡检超时'

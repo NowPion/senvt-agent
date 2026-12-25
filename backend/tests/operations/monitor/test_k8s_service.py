@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from asyncpg import TooManyConnectionsError
 from sqlalchemy import select
 
 from app.assets import k8s_overview
@@ -259,6 +260,35 @@ async def test_lease_excludes_other_workers_and_discards_late_or_invalidated_res
         assert (await session.get(K8sMonitorTarget, (rig.cluster, 'orders'))).lease_started is None
 
 
+@pytest.mark.parametrize('failure', [None, OSError, TooManyConnectionsError])
+async def test_cancelled_cluster_poll_stops_even_when_lease_cleanup_loses_postgres(rig, db_session, monkeypatch, failure):
+    await monitor.configure(db_session, rig.cluster, 'orders', True)
+    started = asyncio.Event()
+
+    async def blocked(*args):
+        started.set()
+        await asyncio.Future()
+
+    def offline():
+        raise failure('database unavailable')
+
+    monkeypatch.setattr(k8s_overview, 'read_overview', blocked)
+    task = asyncio.create_task(service._worker(rig, kubernetes=True))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        if failure:
+            monkeypatch.setattr(rig.session_factory, 'begin', offline)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), 1)
+        target = await db_session.get(K8sMonitorTarget, (rig.cluster, 'orders'))
+        assert (target.lease_id is None) == (failure is None)
+        assert await db_session.scalar(select(K8sMonitorSample.id)) is None
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_cluster_worker_only_beats_after_a_successful_poll_including_idle(rig, monkeypatch):
     monkeypatch.setattr(health, '_heartbeats', {'k8s_monitor': utcnow() - timedelta(minutes=5)})
     health.beat('monitor')
@@ -276,11 +306,33 @@ async def test_cluster_worker_only_beats_after_a_successful_poll_including_idle(
             raise asyncio.CancelledError
 
     monkeypatch.setattr(monitor, 'collect_due', poll)
-    monkeypatch.setattr(service, 'asyncio', SimpleNamespace(sleep=pause))
+    monkeypatch.setattr(service, 'asyncio', SimpleNamespace(sleep=pause, current_task=asyncio.current_task))
     with pytest.raises(asyncio.CancelledError):
         await service._worker(rig, kubernetes=True)
     assert observed == ['stale', 'healthy']
     assert not rig.calls
+
+
+async def test_cancelled_poll_does_not_retry_when_transaction_exit_raises(rig, monkeypatch):
+    started = asyncio.Event()
+
+    async def disconnect(_services):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            raise OSError('connection lost during rollback')
+
+    monkeypatch.setattr(monitor, 'collect_due', disconnect)
+    task = asyncio.create_task(service._worker(rig, kubernetes=True))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), 1)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_cluster_reader_cannot_refresh_its_heartbeat_while_blocked(rig, db_session, monkeypatch):
