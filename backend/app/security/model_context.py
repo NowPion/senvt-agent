@@ -1,4 +1,4 @@
-"""Per-request host aliases. Only project model inputs, never stored evidence or tool calls."""
+"""Per-request host aliases. Keep original evidence intact and resolve names only at local boundaries."""
 from collections.abc import Iterable
 from ipaddress import IPv6Address
 import json
@@ -25,6 +25,8 @@ _SSH_ENV = re.compile(r'''(?i)\b(SSH_(?:CLIENT|CONNECTION|AUTH_SOCK)|passphrase|
 _PRIVATE_FIELD = re.compile(r'(?i)^(?:ssh[_-]?(?:user(?:name)?|port|key|host)|host_key_fingerprint|'
                             r'password|passwd|passphrase|secret|secret_material|token|api[_-]?key|private[_-]?key|authorization)$')
 
+
+_REPORT_ALIAS = re.compile(r'(?<![a-z0-9_.-])h[0-9]+(?![a-z0-9_-]|\.[a-z0-9])', re.ASCII | re.I)
 
 # Skip quoted expressions and comments before considering exact PromQL matchers.
 _INSTANCE = re.compile(
@@ -54,9 +56,12 @@ class ModelContext:
         self.ports = set()
         self.host_hint = ''
         self._instances: dict[str, str] = {}
+        self._names: dict[str, str] = {}
+        self._mentioned: set[str] | None = None
         for host in hosts:
             alias = aliases.setdefault(host.id, f'h{len(aliases) + 1}')
             self._instances[alias] = host.ip
+            self._names[alias] = host.name
             if len(aliases) == 1:
                 self.host_hint = f'主机别名 {alias}，环境 {host.env}。'
             for value in (host.name, host.ip, str(host.id)):
@@ -79,6 +84,7 @@ class ModelContext:
             self.ports.add(str(host.port))
         for key, name in (snapshots or {}).items():
             alias = aliases.setdefault(key, f'h{len(aliases) + 1}')
+            self._names[alias] = name
             identities.setdefault(name.strip().casefold(), {})[alias] = None
         # A shared name must not silently resolve to the first host in another environment.
         replacements.update((name, '、'.join(codes)) for name, codes in identities.items())
@@ -95,13 +101,34 @@ class ModelContext:
         # Reviews and daily digests can mention multiple assets in free-form records.
         rows = await session.execute(select(AssetHost.id, AssetHost.name, AssetHost.env, AssetHost.ip, AssetHost.port,
             AssetHost.username, AssetHost.host_key_fingerprint, AssetHost.secret_id).order_by(AssetHost.id))
-        return cls(rows, snapshots=snapshots)
+        context = cls(rows, snapshots=snapshots)
+        context._mentioned = set()
+        return context
+
+    def _replace(self, match: re.Match) -> str:
+        replacement = self._replacements[match[0].casefold()]
+        if self._mentioned is not None and replacement.startswith('h'):
+            self._mentioned.update(replacement.split('、'))
+        return replacement
+
+    def report_text(self, value: str) -> str:
+        """Expand only aliases actually emitted for this report, not guesses about the inventory."""
+        if not self._mentioned:
+            return value
+
+        def display(match: re.Match) -> str:
+            alias = match[0].lower()
+            if alias not in self._mentioned:
+                return match[0]
+            return self._names[alias].strip() or match[0]
+
+        return _REPORT_ALIAS.sub(display, value)
 
     def text(self, value: str) -> str:
         value = _SSH_ENV.sub(r'\1=[REDACTED]', _CONNECTION.sub('[连接]', value))
         value = scrub_sensitive_text(value)
         if self._pattern:
-            value = self._pattern.sub(lambda m: self._replacements[m[0].casefold()], value)
+            value = self._pattern.sub(self._replace, value)
         if self.ports:
             value = _PORT.sub(lambda m: m['label'] + '[SSH端口]' if m['number'] in self.ports else m[0], value)
         return value

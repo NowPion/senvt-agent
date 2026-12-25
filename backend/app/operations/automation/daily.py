@@ -174,7 +174,7 @@ async def generate(services: AppContainer, scope: Day) -> DailyReport:
     snapshot = facts.model_dump(mode='json')
     model_input = {**snapshot, 'evidence': [dict(item, id=n) for n, item in enumerate(snapshot['evidence'], 1)]}
     answer = await _ask(services, Analysis, _PROMPT, '归纳本日风险和接班事项', model_input, privacy)
-    result = validated_analysis(answer, len(facts.evidence))
+    result = validated_analysis(answer, len(facts.evidence), privacy)
     report = DailyReport(day=scope.day, timezone=scope.timezone, facts=snapshot, result=result)
     async with services.session_factory.begin() as session:
         session.add(report)

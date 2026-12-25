@@ -168,12 +168,16 @@ async def _inspection(session: AsyncSession, key: UUID) -> tuple[str, str, list[
     return f'巡检 #{str(key)[-6:]} · {report.completed}/{report.total} 项', report.status, entries, snapshots
 
 
-def validated_analysis(answer: Analysis, evidence_count: int) -> dict:
+def validated_analysis(answer: Analysis, evidence_count: int, privacy: ModelContext) -> dict:
     if any(key < 1 or key > evidence_count for key in answer.evidence_ids):
         raise HTTPException(502, '模型引用了不存在的记录，分析未保存，请重新生成')
-    return dict(evidence_ids=list(dict.fromkeys(answer.evidence_ids)), summary=clean(answer.summary, 360),
-                analysis=clean(answer.analysis, 4000), next_steps=[clean(line) for line in answer.next_steps],
-                unknowns=[clean(line) for line in answer.unknowns])
+
+    def local(value: str, limit: int = 320) -> str:
+        return clean(privacy.report_text(value), limit)
+
+    return dict(evidence_ids=list(dict.fromkeys(answer.evidence_ids)), summary=local(answer.summary, 360),
+                analysis=local(answer.analysis, 4000), next_steps=[local(line) for line in answer.next_steps],
+                unknowns=[local(line) for line in answer.unknowns])
 
 
 async def generate_review(services: AppContainer, body: ReviewRequest) -> Review:
@@ -190,7 +194,7 @@ async def generate_review(services: AppContainer, body: ReviewRequest) -> Review
     answer = await _ask(services, Analysis, _REVIEW, body.focus, facts, privacy)
     review = Review(kind=body.kind, source_id=body.source_id, title=title, state=state,
                     evidence=[item.model_dump(mode='json') for item in evidence],
-                    **validated_analysis(answer, len(evidence)))
+                    **validated_analysis(answer, len(evidence), privacy))
     async with services.session_factory() as session:
         session.add(review)
         await session.commit()

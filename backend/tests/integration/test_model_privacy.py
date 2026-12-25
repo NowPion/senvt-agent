@@ -19,7 +19,7 @@ from app.db import utcnow
 from app.gateway.host_tools import HostReadonlyToolset
 from app.incidents.models import Incident
 from app.operations.automation import daily
-from app.operations.automation.models import PlanRequest, ReviewRequest
+from app.operations.automation.models import PlanRequest, Review, ReviewRequest
 from app.operations.automation.service import generate_review, propose
 from app.operations.inspections.models import InspectionItem, InspectionRun
 from app.security.model_context import ModelContext
@@ -227,6 +227,49 @@ async def test_automation_same_name_in_two_environments_does_not_alias_only_the_
     instruction = model.requests[0][1]['content'].splitlines()[0]
     assert 'h1' in instruction and 'h2' in instruction and host.name not in instruction
     assert {target.env for target in plan.targets} == {EnvironmentType.PROD, EnvironmentType.STAGING}
+
+
+async def test_saved_review_and_digest_restore_only_hosts_in_the_request_and_prefer_snapshot_names(rig, db_session):
+    host, model = rig.host, rig.model
+    run = InspectionRun(status='completed', thresholds={})
+    day = utcnow().astimezone(UTC).date()
+    incident = Incident(title=f'{host.name} 采集异常', host_id=host.id, source='monitor')
+    db_session.add_all([run, incident])
+    await db_session.flush()
+    for position, (key, name) in enumerate([(host.id, '历史订单机'), (uuid4(), '已下线库存机')]):
+        db_session.add(InspectionItem(run_id=run.id, position=position, kind='host', target_id=key,
+                                      name=name, status='warning', summary='空间不足', metrics={'disk_pct': 94}))
+    await db_session.commit()
+    model.answers = [
+        dict(summary='h2超限，h1待查', analysis='**h1** 和 `h2`，不改 api-h1、h2_backup、h10 或 h1.test',
+             next_steps=['检查h2的根盘'], unknowns=['h1是否已扩容'], evidence_ids=[2, 1]),
+        dict(summary='h1异常', analysis='先查h1', next_steps=['核对 h1'], unknowns=['h2'], evidence_ids=[1]),
+    ]
+    review = await generate_review(rig, ReviewRequest(kind='inspection', source_id=run.id))
+    report = await daily.generate(rig, daily.Day(day=day, timezone='UTC'))
+    transcript = model.transcript(host)
+    assert '历史订单机' not in transcript and '已下线库存机' not in transcript
+    previous = host.name
+    host.name = '新名称'
+    await db_session.commit()
+    async with rig.session_factory() as reader:
+        saved = await reader.get(Review, review.id)
+        assert saved.summary == '已下线库存机超限，历史订单机待查'
+        assert saved.analysis == '**历史订单机** 和 `已下线库存机`，不改 api-h1、h2_backup、h10 或 h1.test'
+        assert saved.next_steps == ['检查已下线库存机的根盘'] and saved.unknowns == ['历史订单机是否已扩容']
+        assert saved.evidence_ids == [2, 1]
+        digest = (await reader.get(daily.DailyReport, report.id)).result
+        assert digest['summary'] == f'{previous}异常' and digest['analysis'] == f'先查{previous}'
+        assert digest['next_steps'] == [f'核对 {previous}'] and digest['unknowns'] == ['h2']
+
+
+async def test_model_cannot_name_unmentioned_inventory_by_guessing_report_aliases(rig, db_session):
+    incident = Incident(title='应用响应慢', source='manual')
+    db_session.add(incident)
+    await db_session.commit()
+    rig.model.answers = [dict(summary='h1待查', analysis='未核实', next_steps=[], unknowns=[], evidence_ids=[1])]
+    review = await generate_review(rig, ReviewRequest(kind='incident', source_id=incident.id))
+    assert rig.host.name not in review.summary and rig.host.ip not in review.summary
 
 
 async def test_automation_aliases_named_targets_but_keeps_confirmation_and_historical_evidence_local(rig, db_session):
