@@ -71,7 +71,8 @@ async def test_backlogged_release_stream_bounds_output_without_losing_the_receip
     monkeypatch.setattr(deployment_service, 'deploy_release', noisy)
     response = await deploy_release_stream(
         deployed_v1_v2_app.id, ReleaseCreate(artifact_content='services: {web: {image: web:v3}}'),
-        container=SimpleNamespace(session_factory=session_factory, deployment_service=deployment_service), summary=True,
+        container=SimpleNamespace(session_factory=session_factory, deployment_service=deployment_service,
+                                  running_releases=set()), summary=True,
     )
     first = await anext(response.body_iterator)
     await asyncio.wait_for(finished.wait(), timeout=2)
@@ -84,8 +85,8 @@ async def test_backlogged_release_stream_bounds_output_without_losing_the_receip
     assert 'masked_artifact' not in frames[-1]['release']
 
 
-async def test_disconnect_during_deployment_does_not_cancel_or_repeat_the_mutation(
-    session_factory, db_session, deployment_service, deployed_v1_v2_app, fake_lock_mgr, monkeypatch,
+async def test_shutdown_after_disconnect_waits_for_deployment_and_its_audit(
+    session_factory, db_session, deployment_service, deployed_v1_v2_app, fake_lock_mgr, monkeypatch, master_key,
 ):
     original = deployment_service.deploy_release
     proceed = asyncio.Event()
@@ -103,17 +104,21 @@ async def test_disconnect_during_deployment_does_not_cancel_or_repeat_the_mutati
 
     monkeypatch.setattr(deployment_service, 'deploy_release', gated)
     app_id = deployed_v1_v2_app.id
-    response = await deploy_release_stream(
-        app_id, ReleaseCreate(artifact_content='services: {web: {image: web:v3}}'),
-        container=SimpleNamespace(session_factory=session_factory, deployment_service=deployment_service),
-    )
-    iterator = response.body_iterator
-    assert json.loads(await anext(iterator))['line'] == 'accepted'
-    try:
-        await asyncio.wait_for(iterator.aclose(), timeout=1)
-    finally:
-        proceed.set()
-    await asyncio.wait_for(finished.wait(), timeout=2)
+    app = create_app(session_factory=session_factory, master_key=master_key, signing_key='test', webhook_token='test')
+    app.state.container.deployment_service = deployment_service
+    async with asyncio.timeout(3), app.router.lifespan_context(app):
+        response = await deploy_release_stream(
+            app_id, ReleaseCreate(artifact_content='services: {web: {image: web:v3}}'), container=app.state.container,
+        )
+        iterator = response.body_iterator
+        try:
+            assert json.loads(await anext(iterator))['line'] == 'accepted'
+            await asyncio.wait_for(iterator.aclose(), timeout=1)
+            assert not finished.is_set()
+        finally:
+            # The mutation cannot finish until shutdown yields to the event loop.
+            asyncio.get_running_loop().call_soon(proceed.set)
+    assert finished.is_set()
     assert not fake_lock_mgr.locked
     assert [row.version for row in await deployment_service.list_releases(db_session, app_id)] == [3, 2, 1]
     assert len((await db_session.scalars(select(AuditLog).where(AuditLog.command_summary == 'manual_deploy_release v3'))).all()) == 1

@@ -125,6 +125,12 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
                 await stack.enter_async_context(supervise(engine, jobs))
             elif run_prober:
                 await stack.enter_async_context(jobs(None))
-            yield
+            try:
+                yield
+            finally:
+                # Disconnected streams no longer count as ASGI requests. Keep the database
+                # and mutation locks available until their releases finish verification and audit.
+                if services.running_releases:
+                    await asyncio.gather(*services.running_releases, return_exceptions=True)
 
     return lifespan

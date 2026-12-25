@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,3 +31,4 @@ class AppContainer:
     copilot_service: CopilotService
     notifier_service: AlertNotifierService
     prober_service: HealthProberService
+    running_releases: set[asyncio.Task[None]] = field(default_factory=set, repr=False)

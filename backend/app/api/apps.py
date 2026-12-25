@@ -223,10 +223,6 @@ async def get_recent_diffs(
     return await container.deployment_service.get_recent_deployments_and_diff(session, app_id, lookback_hours=lookback_hours)
 
 
-# Keep a strong reference until the mutation (including verification and audit) is finished.
-_running_releases: set[asyncio.Task] = set()
-
-
 def _log_line(line: str) -> str:
     return line if len(line) <= 8192 else line[:8186] + '…[已截断]'
 
@@ -295,8 +291,8 @@ async def deploy_release_stream(
             queue = None
 
     task = asyncio.create_task(worker())
-    _running_releases.add(task)
-    task.add_done_callback(_running_releases.discard)
+    container.running_releases.add(task)
+    task.add_done_callback(container.running_releases.discard)
     return LogResponse(ndjson_generator(), media_type='application/x-ndjson',
                        headers={'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no'})
 
