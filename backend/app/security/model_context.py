@@ -26,6 +26,14 @@ _PRIVATE_FIELD = re.compile(r'(?i)^(?:ssh[_-]?(?:user(?:name)?|port|key|host)|ho
                             r'password|passwd|passphrase|secret|secret_material|token|api[_-]?key|private[_-]?key|authorization)$')
 
 
+# Skip quoted expressions and comments before considering exact PromQL matchers.
+_INSTANCE = re.compile(
+    r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|\#[^\n]*)'''
+    r'''|(?<=[{,])\s*instance\s*=\s*(?P<quote>["'`])(?P<host>h[0-9]+|\[h[0-9]+\])'''
+    r'''(?P<port>:[0-9]{1,5})?(?P=quote)(?=\s*[,}])'''
+)
+
+
 class _Host(Protocol):
     id: UUID
     name: str
@@ -45,8 +53,10 @@ class ModelContext:
         labels, private = set(), set()
         self.ports = set()
         self.host_hint = ''
+        self._instances: dict[str, str] = {}
         for host in hosts:
             alias = aliases.setdefault(host.id, f'h{len(aliases) + 1}')
+            self._instances[alias] = host.ip
             if len(aliases) == 1:
                 self.host_hint = f'主机别名 {alias}，环境 {host.env}。'
             for value in (host.name, host.ip, str(host.id)):
@@ -95,6 +105,21 @@ class ModelContext:
         if self.ports:
             value = _PORT.sub(lambda m: m['label'] + '[SSH端口]' if m['number'] in self.ports else m[0], value)
         return value
+
+    def prometheus_query(self, query: str) -> str:
+        """Resolve exact instance labels only for the selected hosts, never arbitrary PromQL text."""
+        if not self._instances or 'instance' not in query:
+            return query
+
+        def resolve(match: re.Match) -> str:
+            host = match['host']
+            if not host or not (address := self._instances.get(host.strip('[]'))):
+                return match[0]
+            if ':' in address and (match['port'] or host.startswith('[')):
+                address = f'[{address}]'
+            return match[0].replace(host, address, 1)
+
+        return _INSTANCE.sub(resolve, query)
 
     def resource(self, value: str) -> str:
         """Only for identifiers in known resource fields, never user prose, logs or arbitrary tool arguments."""

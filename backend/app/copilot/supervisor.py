@@ -202,7 +202,8 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
                     messages=[SystemMessage(content=prompt), HumanMessage(content=privacy.json(payload))], privacy=privacy,
                     rejected=lambda name: observe(name, False, '工具请求未执行', 0),
                     replay_args=lambda tool, args: catalog.cluster.audit_args(tool, args) if getattr(catalog, 'cluster', None) else {},
-                    error_text=diagnostic_error, invoke=invoke)
+                    error_text=diagnostic_error, invoke=invoke,
+                    prometheus_tools=tools if step.role == 'prometheus' and not getattr(catalog, 'cluster', None) else ())
     except Exception:
         observe(step.role, False, '专家检查未完成，请核对目标、工具和连接。', 0)
     if not calls:

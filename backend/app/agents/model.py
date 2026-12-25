@@ -146,6 +146,7 @@ class ModelBackend:
                 tools=tools,
                 max_tool_calls=self.max_tool_calls,
                 role_label=ROLE_LABELS[role],
+                prometheus=role == 'prometheus',
             )
 
         if self.session_factory is not None:

@@ -6,12 +6,14 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage
+from langchain_core.tools import StructuredTool
 import pytest
 
 from app.agents.model import ModelBackend
 from app.approvals.models import ApprovalTicket
 from app.approvals.service import ApprovalService
 from app.assets.models import AssetHost, EnvironmentType
+from app.assets.schemas import DatasourceCreate
 from app.copilot.service import CopilotService
 from app.db import utcnow
 from app.gateway.host_tools import HostReadonlyToolset
@@ -103,6 +105,61 @@ async def test_chat_masks_clarification_tool_replay_summary_and_history_but_keep
         'request-host_network_ports', 'request-propose_remediation_action']
     assert any('RestartCount=39207' in m['content'] for m in summary if m['type'] == 'tool')
     assert any('HTTP 503' in m['content'] for m in model.requests[-1] if m['type'] == 'ai')
+
+
+@pytest.mark.parametrize('mode,address', [
+    ('chat', '192.0.2.10'), ('investigate', '2001:db8::51'), ('diagnosis', 'metrics-node.invalid'),
+])
+async def test_prometheus_resolves_only_exact_instance_matchers_locally(rig, db_session, asset_service, mode, address):
+    host, model, service = rig.host, rig.model, rig.copilot_service
+    host.ip = address
+    await db_session.commit()
+    source = await asset_service.create_datasource(db_session, DatasourceCreate(
+        name='metrics', url='https://metrics.invalid', host_id=host.id,
+    ))
+    endpoint = f'[{address}]' if ':' in address else address
+    alias = '[h1]' if ':' in address else 'h1'
+    request = f'up{{instance="{endpoint}:9100"}}'
+    received = []
+
+    async def query(query: str, step: str):
+        received.append((query, step))
+        return f'{request} 1'
+
+    async def tools(session, key):
+        assert key == source.id
+        return [StructuredTool.from_function(coroutine=query, name='execute_range_query', description='metrics')]
+
+    service.mcp_registry = SimpleNamespace(get_prometheus_readonly_tools=tools)
+    suffix = ' + up{instance=~"h1:.*",job="h1:9100"} + up{instance="h2:9100"} + up{instance="h1-other"}'
+    query_text = f'up{{job="api", instance = "{alias}:9100"}}' + suffix
+    local = f'up{{job="api", instance = "{endpoint}:9100"}}' + suffix
+    model.answers = [call('execute_range_query', query=query_text, step='60s'), AIMessage(content='采样成功')]
+    if mode == 'diagnosis':
+        model.answers.append(dict(agent_role='prometheus', tool_name='metrics', summary='目标可用'))
+        backend = ModelBackend(model, rig.session_factory, service.mcp_registry, rig.tools, 2)
+        evidence = await backend.specialist('prometheus', dict(host_id=str(host.id), title=request))
+        assert request in evidence.output_preview
+    else:
+        if mode == 'investigate':
+            model.answers.insert(0, dict(steps=[dict(role='prometheus', objective='核对采样')]))
+            model.answers.append(dict(summary='目标可用', evidence_ids=[1]))
+        chat = await service.create_session(db_session, host_id=host.id)
+        reply = await service.send_message(db_session, chat.id, f'检查监控 {request}', mode=mode)
+        assert request in reply.tool_runs[0].output
+        if mode == 'chat':
+            assert reply.tool_runs[0].args == {'query': local, 'step': '60s'}
+    assert received == [(local, '60s')]
+    assert f'{alias}:9100' in model.transcript(host)
+
+
+def test_promql_preserves_literals_unknown_aliases_and_other_labels():
+    host = AssetHost(id=uuid4(), name='edge', username='ops', ip='192.0.2.1', port=22, secret_id=uuid4())
+    privacy = ModelContext([host])
+    literal = '''label_replace(up{job="h1"}, "dst", 'up{instance="h1"}', "src", ".*") # {instance="h1"}'''
+    assert privacy.prometheus_query(literal) == literal
+    assert privacy.prometheus_query('up{instance="h1"} + rate(errors{instance="h1:9000"}[5m])') == (
+        'up{instance="192.0.2.1"} + rate(errors{instance="192.0.2.1:9000"}[5m])')
 
 
 async def test_investigation_masks_plan_prior_observations_and_review(rig, db_session):

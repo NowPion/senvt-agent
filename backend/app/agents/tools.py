@@ -162,7 +162,7 @@ def _error(call_id, reason):
 
 async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blocked=None, finished=None,
                     replay_args=None, error_text=str, rejected=None, reuse_reads=False, invoke=None,
-                    privacy: ModelContext = NO_HOST) -> str:
+                    privacy: ModelContext = NO_HOST, prometheus_tools: tuple[BaseTool, ...] | list[BaseTool] = ()) -> str:
     """One protocol for chat and specialists. Policies own the scope, audit and stop conditions."""
     registry = {t.name: t for t in tools}
     bound = llm.bind_tools(list(registry.values())) if registry else llm
@@ -205,6 +205,9 @@ async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blo
                 messages.append(_error(cid, reason))
                 continue
             tool = registry.get(name)
+            if isinstance(args.get('query'), str) and any(tool is prom for prom in prometheus_tools):
+                # Keep the original aliased arguments in the model transcript; dispatch and audit the local query.
+                args = {**args, 'query': privacy.prometheus_query(args['query'])}
             if reuse_reads:
                 key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
                 if key in cached:
@@ -225,7 +228,7 @@ async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blo
             duration = max(1, int((time.perf_counter() - before) * 1000))
             local_output = _unwrap_tool_output(result.content)
             record(name, tool, args, result.status == 'success', local_output, duration)
-            # Never alter the arguments passed to the real tool, local audit or approval payload.
+            # Redact only the model copy, after recording the local evidence.
             projected = projection.output(name, local_output) if result.status == 'success' else privacy.text(local_output)
             if projected != local_output:
                 result.content = sanitize_and_wrap_tool_output(projected)
@@ -251,6 +254,7 @@ async def execute_bounded_tool_loop(
     tools: list[BaseTool],
     max_tool_calls: int = 8,
     role_label: str = 'Specialist',
+    prometheus: bool = False,
     observe: Callable[[str, bool, str, int], None] | None = None,
     privacy: ModelContext = NO_HOST,
 ) -> SpecialistEvidence:
@@ -277,7 +281,7 @@ async def execute_bounded_tool_loop(
 
     if tools:
         await run_tools(llm=llm, messages=messages, tools=tools, budget=max_tool_calls,
-                        record=record, rejected=rejected, privacy=privacy)
+                        record=record, rejected=rejected, privacy=privacy, prometheus_tools=tools if prometheus else ())
 
     if not collected_outputs:
         return SpecialistEvidence(agent_role=role_label, tool_name=', '.join(used_tools) or 'readonly_inspect',

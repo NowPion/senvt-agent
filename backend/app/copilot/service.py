@@ -519,6 +519,7 @@ class CopilotService:
                     host_context_desc += ('\n容器诊断可查看进程、应用目录、非敏感配置、应用日志和文件系统用量。'
                                           '文件相关工具需要容器内的 Python 3，失败时说明限制，不要尝试任意命令。')
 
+        prometheus_tools = []
         if not (cluster or database or guide or question) and self.mcp_registry is not None:
             ds_row = await resolve_incident_datasource(
                 session,
@@ -527,7 +528,8 @@ class CopilotService:
                 cluster_id=chat_session.cluster_id,
             )
             if ds_row is not None and not ds_row.cluster_id:
-                tools.extend(await self.mcp_registry.get_prometheus_readonly_tools(session, ds_row.id))
+                prometheus_tools = await self.mcp_registry.get_prometheus_readonly_tools(session, ds_row.id)
+                tools.extend(prometheus_tools)
 
         if not (cluster or database or guide or question) and (chat_session.host_id or chat_session.app_id):
             tools.append(self._build_propose_action_tool(session, chat_session, host_env, created_ticket_ids))
@@ -651,7 +653,8 @@ class CopilotService:
                 try:
                     last_text = await run_tools(llm=llm, tools=tools, messages=messages, budget=self.max_tool_calls,
                         interrupt=interrupt, blocked=blocked, record=record, replay_args=replay,
-                        error_text=error_text, finished=finished, invoke=invoke, reuse_reads=bool(cluster), privacy=privacy)
+                        error_text=error_text, finished=finished, invoke=invoke, reuse_reads=bool(cluster), privacy=privacy,
+                        prometheus_tools=prometheus_tools)
                 except (OpenAIError, TimeoutError):
                     if created_ticket_ids:
                         last_text = '已生成审批工单，等待确认，尚未执行变更。'
