@@ -14,8 +14,9 @@ from app.db import utcnow
 from app.incidents.delivery import AlertActivity, Delivery
 from app.incidents.models import Incident, IncidentState
 from app.incidents.notifier import AlertWebhook
-from app.operations.monitor import k8s_service as monitor
+from app.operations.monitor import k8s_service as monitor, service
 from app.operations.monitor.k8s_models import K8sMonitorSample, K8sMonitorTarget
+from app.runtime import health
 
 
 def overview(cluster_id, namespace='orders', *, bad=False, restarts=0, status='ok', nodes_status='ok', missing=False):
@@ -258,6 +259,63 @@ async def test_lease_excludes_other_workers_and_discards_late_or_invalidated_res
         assert (await session.get(K8sMonitorTarget, (rig.cluster, 'orders'))).lease_started is None
 
 
+async def test_cluster_worker_only_beats_after_a_successful_poll_including_idle(rig, monkeypatch):
+    monkeypatch.setattr(health, '_heartbeats', {'k8s_monitor': utcnow() - timedelta(minutes=5)})
+    health.beat('monitor')
+    original = monitor.collect_due
+    observed = []
+
+    async def poll(services):
+        if not observed:
+            raise OSError('database unavailable')
+        return await original(services)
+
+    async def pause(_delay):
+        observed.append(health.worker_status()['k8s_monitor']['status'])
+        if len(observed) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(monitor, 'collect_due', poll)
+    monkeypatch.setattr(service, 'asyncio', SimpleNamespace(sleep=pause))
+    with pytest.raises(asyncio.CancelledError):
+        await service._worker(rig, kubernetes=True)
+    assert observed == ['stale', 'healthy']
+    assert not rig.calls
+
+
+async def test_cluster_reader_cannot_refresh_its_heartbeat_while_blocked(rig, db_session, monkeypatch):
+    await monitor.configure(db_session, rig.cluster, 'orders', True)
+    monkeypatch.setattr(health, '_heartbeats', {'k8s_monitor': utcnow() - timedelta(minutes=5)})
+    started, release, next_poll = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    collect = monitor.collect_due
+    read = k8s_overview.read_overview
+
+    async def blocked(*args):
+        started.set()
+        await release.wait()
+        return await read(*args)
+
+    async def poll(services):
+        if started.is_set():
+            next_poll.set()
+            await asyncio.Event().wait()
+        return await collect(services)
+
+    monkeypatch.setattr(k8s_overview, 'read_overview', blocked)
+    monkeypatch.setattr(monitor, 'collect_due', poll)
+    task = asyncio.create_task(service._worker(rig, kubernetes=True))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        health.beat('monitor')
+        assert health.worker_status()['k8s_monitor']['status'] == 'stale'
+        release.set()
+        await asyncio.wait_for(next_poll.wait(), 3)
+        assert health.worker_status()['k8s_monitor']['status'] == 'healthy'
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_monitor_loop_collects_and_expires_bounded_isolated_history(rig, db_session, monkeypatch):
     await monitor.configure(db_session, rig.cluster, 'orders', True)
     await tick(rig)
@@ -285,7 +343,7 @@ async def test_monitor_loop_collects_and_expires_bounded_isolated_history(rig, d
 
     monkeypatch.setattr(monitor, 'collect_due', collect)
     monkeypatch.setattr(monitor, 'expire_samples', expire)
-    from app.operations.monitor import service
+    monkeypatch.setattr(health, '_heartbeats', {})
 
     task = asyncio.create_task(service.monitor_loop(rig))
     try:

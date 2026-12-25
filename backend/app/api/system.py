@@ -13,6 +13,8 @@ from app.api.deps import get_session
 from app.db import utcnow
 from app.deployments.models import Application, ApplicationHealth
 from app.incidents.delivery import Delivery
+from app.operations.monitor.k8s_models import K8sMonitorAlertState, K8sMonitorTarget
+from app.operations.monitor.k8s_service import INTERVAL as K8S_INTERVAL
 from app.operations.monitor.models import MonitorTarget
 from app.operations.schedules.models import Schedule, ScheduleRun
 from app.runtime.health import worker_status
@@ -101,13 +103,25 @@ async def queue_counts(session: AsyncSession, now: datetime) -> dict:
     monitor = (await session.execute(select(
         func.count().label('enabled'), func.count().filter(MonitorTarget.next_due <= cutoff).label('overdue'),
     ).where(MonitorTarget.next_due.is_not(None)))).one()
+    # Claiming advances next_due, but only a saved scheduled sample advances last_scheduled_at.
+    target, alert = K8sMonitorTarget, K8sMonitorAlertState
+    k8s = (await session.execute(select(
+        func.count().label('enabled'),
+        func.count().filter(target.next_due <= cutoff).label('overdue'),
+        func.count().filter(target.last_scheduled_at <= cutoff - K8S_INTERVAL).label('stale'),
+        func.count().filter(alert.active).label('failed'),
+    ).select_from(target).outerjoin(
+        alert, (alert.cluster_id == target.cluster_id) & (alert.namespace == target.namespace)
+        & (alert.rule == 'collection'),
+    ).where(target.next_due.is_not(None)))).one()
     deliveries = (await session.execute(select(
         *(func.count().filter(Delivery.status == status).label(status)
           for status in ('pending', 'sending', 'retry', 'failed')),
         func.count().filter(Delivery.next_attempt_at <= cutoff).label('overdue'),
     ).where(Delivery.status.in_(('pending', 'sending', 'retry', 'failed'))))).one()
-    overdue = monitor.overdue + deliveries.overdue + sum(queue['overdue'] for queue in schedules.values())
-    return {'monitor': monitor._asdict(), 'schedules': schedules, 'deliveries': deliveries._asdict(), 'overdue': overdue}
+    overdue = monitor.overdue + k8s.overdue + deliveries.overdue + sum(queue['overdue'] for queue in schedules.values())
+    return {'monitor': monitor._asdict(), 'k8s_monitor': k8s._asdict(), 'schedules': schedules,
+            'deliveries': deliveries._asdict(), 'overdue': overdue}
 
 
 @router.get('/api/v1/system')
@@ -140,7 +154,8 @@ async def system_status(request: Request, session: AsyncSession = Depends(get_se
     checks['model'] = {'status': 'configured' if configured else 'not_configured',
                        'detail': '仅检查本地配置，未向模型服务发起探测'}
     degraded = (health['status'] != 'ready' or counts.unhealthy_applications or counts.unverified_applications
-                or queues['overdue'] or queues['deliveries']['failed'])
+                or queues['overdue'] or queues['deliveries']['failed']
+                or queues['k8s_monitor']['stale'] or queues['k8s_monitor']['failed'])
     return {
         'updated_at': now.isoformat(), 'status': 'degraded' if degraded else 'healthy',
         'ready': health['status'] == 'ready', 'checks': checks, 'workers': health['workers'], 'queues': queues,

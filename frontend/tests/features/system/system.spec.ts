@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { flushPromises, mount } from '@vue/test-utils';
+import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils';
 import { api } from '../../../src/app/api';
 import SystemPage from '../../../src/pages/SystemPage.vue';
 import type { SystemStatus } from '../../../src/features/system/api';
@@ -20,6 +20,7 @@ const status: SystemStatus = {
   },
   queues: {
     overdue: 1, monitor: { enabled: 2, overdue: 0 },
+    k8s_monitor: { enabled: 0, overdue: 0, stale: 0, failed: 0 },
     schedules: { inspection: { due: 2, running: 0, overdue: 0 }, backup: { due: 0, running: 1, overdue: 0 } },
     deliveries: { pending: 3, sending: 1, retry: 2, failed: 1, overdue: 1 },
   },
@@ -40,6 +41,31 @@ it('shows failed dependencies, unknown application health and worker backlog dis
   } finally {
     view.unmount();
   }
+});
+
+it('distinguishes an idle Kubernetes reader from a stalled reader with overdue targets', async () => {
+  const healthy = { status: 'healthy', last_beat_at: at, age_seconds: 1, stale_after_seconds: 45 } as const;
+  vi.spyOn(api, 'systemStatus').mockResolvedValueOnce({ ...status, workers: { monitor: healthy, k8s_monitor: healthy } })
+    .mockResolvedValueOnce({ ...status, workers: { monitor: healthy, k8s_monitor: status.workers.delivery! },
+      queues: { ...status.queues, overdue: 3, k8s_monitor: { enabled: 4, overdue: 2, stale: 3, failed: 1 } } });
+  const view = mount(SystemPage, { global: { stubs: { RouterLink: RouterLinkStub } } });
+  try {
+    await flushPromises();
+    const workers = view.get('[aria-labelledby="workers-title"]');
+    expect(workers.text()).toContain('空闲');
+    expect(workers.text()).toContain('无启用目标');
+    await view.get('button').trigger('click');
+    await flushPromises();
+    expect(workers.text()).not.toContain('空闲');
+    expect(workers.text()).toMatch(/主机采集正常.*Kubernetes 巡检失联/);
+    const queue = view.get('[aria-labelledby="queue-title"]');
+    const link = queue.findAllComponents(RouterLinkStub).find(item => item.props('to') === '/k8s');
+    expect(link?.text()).toBe('Kubernetes 巡检');
+    expect(queue.text()).toContain('积压 2');
+    expect(queue.text()).toContain('已启用 4 个目标');
+    expect(queue.text()).toContain('记录过期 3');
+    expect(queue.text()).toContain('采集异常 1');
+  } finally { view.unmount(); }
 });
 
 it('keeps sparse heartbeats compact and preserves reading order as workers appear on refresh', async () => {

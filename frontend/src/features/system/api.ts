@@ -23,10 +23,11 @@ export interface SystemStatus {
     model: SystemCheck;
     application_probes: { configured: number; healthy: number; failed: number; unknown: number; stale: number };
   };
-  workers: Partial<Record<'monitor' | 'inspection' | 'backup' | 'delivery' | 'application_probe', WorkerStatus>>;
+  workers: Partial<Record<'monitor' | 'k8s_monitor' | 'inspection' | 'backup' | 'delivery' | 'application_probe', WorkerStatus>>;
   queues: {
     overdue: number;
     monitor: { enabled: number; overdue: number };
+    k8s_monitor: { enabled: number; overdue: number; stale: number; failed: number };
     schedules: Record<'inspection' | 'backup', { due: number; running: number; overdue: number }>;
     deliveries: { pending: number; sending: number; retry: number; failed: number; overdue: number };
   };

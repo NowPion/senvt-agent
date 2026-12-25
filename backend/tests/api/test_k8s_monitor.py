@@ -110,7 +110,13 @@ async def test_alert_center_projects_only_valid_monitor_target_and_stopped_alert
     alert, = page.json()['active']
     assert alert['source'] == 'k8s_monitor' and alert['cluster_id'] == str(cluster.id)
     assert alert['namespace'] == 'orders' and alert['remind_at'] and 'do-not-leak' not in page.text
+    system = (await client.get('/api/v1/system')).json()
+    assert system['ready'] and system['status'] == 'degraded'
+    assert system['queues']['k8s_monitor']['failed'] == 1
+    assert 'senvt_k8s_monitor_failed 1\n' in (await client.get('/metrics')).text
     await client.put(url, json={'enabled': False})
+    system = (await client.get('/api/v1/system')).json()
+    assert system['status'] == 'healthy' and system['queues']['k8s_monitor']['failed'] == 0
     stopped, = (await client.get('/api/v1/alerts')).json()['active']
     assert stopped['remind_at'] is None and stopped['resolved_at'] is None
     response = await client.put(f"/api/v1/alerts/{alert['id']}/silence", json={'minutes': 30})

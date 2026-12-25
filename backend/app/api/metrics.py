@@ -37,6 +37,8 @@ async def metrics(request: Request, session: AsyncSession = Depends(get_session)
                 values.update((await session.execute(query)).mappings().one())
                 queues = await queue_counts(session, now)
                 values['overdue_jobs'] = queues['overdue']
+                for name, count in queues['k8s_monitor'].items():
+                    values[f'k8s_monitor_{name}'] = count
                 values['failed_deliveries'] = queues['deliveries']['failed']
         except DB_ERRORS:
             values['ready'] = values['database_up'] = 0

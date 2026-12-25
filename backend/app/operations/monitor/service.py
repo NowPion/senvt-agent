@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 import asyncssh
+from asyncpg import PostgresError
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -349,16 +350,16 @@ async def expire_points(services: AppContainer) -> None:
 async def _worker(services: AppContainer, *, kubernetes: bool = False) -> None:
     from app.runtime.health import beat
 
+    collect = k8s_service.collect_due if kubernetes else collect_due
+    name = 'k8s_monitor' if kubernetes else 'monitor'
     while True:
         try:
-            if kubernetes:
-                sampled = await k8s_service.collect_due(services)
-            else:
-                sampled = await collect_due(services)
-                beat('monitor')
+            sampled = await collect(services)
+            # A completed idle poll is progress; starting a read or failing a poll is not.
+            beat(name)
             if sampled:
                 continue
-        except (SQLAlchemyError, OSError, LookupError):
+        except (SQLAlchemyError, PostgresError, OSError, LookupError, ValueError):
             logger.warning('%s采集暂时不可用，请检查资产和控制台数据库', '集群巡检' if kubernetes else '主机监控')
         await asyncio.sleep(3)
 
@@ -373,6 +374,6 @@ async def monitor_loop(services: AppContainer) -> None:
             for expire in (expire_points, k8s_service.expire_samples):
                 try:
                     await expire(services)
-                except (SQLAlchemyError, OSError):
+                except (SQLAlchemyError, PostgresError, OSError):
                     logger.warning('监控历史清理失败，请检查控制台数据库')
             await asyncio.sleep(600)

@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 
 STALE_AFTER = {
     'monitor': 45,
+    'k8s_monitor': 45,
     'inspection': 17 * 60,
     'backup': 17 * 60,
     'delivery': 45,

@@ -4,11 +4,13 @@ from uuid import uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.assets.schemas import K8sClusterCreate
 from app.db import utcnow
 from app.deployments.models import ApplicationHealth
 from app.incidents.delivery import Delivery
 from app.incidents.models import Incident
 from app.main import create_app
+from app.operations.monitor.k8s_models import K8sMonitorTarget
 from app.runtime.health import STALE_AFTER, beat
 from app.runtime.worker import store_beats
 
@@ -85,6 +87,62 @@ async def test_external_worker_must_publish_current_heartbeats(system_app, syste
         body = (await system_client.get('/api/v1/system')).json()
         assert body['workers']['delivery']['status'] == 'stale'
         assert body['status'] == 'degraded'
+
+
+async def test_external_cluster_reader_must_progress_independently_of_hosts(
+    system_app, system_client, session_factory, monkeypatch,
+):
+    monkeypatch.setattr('app.runtime.health._heartbeats', {})
+    beat('k8s_monitor')
+    system_app.state.external_worker = True
+    now = utcnow()
+    beats = {name: now for name in STALE_AFTER if name != 'k8s_monitor'}
+    async with session_factory.kw['bind'].connect() as conn:
+        for tick, state in ((None, 'unknown'), (now - timedelta(minutes=2), 'stale'), (now, 'healthy')):
+            if tick:
+                beats['k8s_monitor'] = tick
+            await store_beats(conn, beats)
+            ready = await system_client.get('/readyz')
+            assert ready.status_code == (200 if state == 'healthy' else 503)
+            assert ready.json()['workers']['k8s_monitor']['status'] == state
+            body = (await system_client.get('/api/v1/system')).json()
+            assert body['workers']['monitor']['status'] == 'healthy'
+            assert body['status'] == ('healthy' if state == 'healthy' else 'degraded')
+            metrics = (await system_client.get('/metrics')).text
+            assert 'senvt_worker_monitor_up 1\n' in metrics
+            assert f'senvt_worker_k8s_monitor_up {int(state == "healthy")}\n' in metrics
+            assert f'senvt_ready {int(state == "healthy")}\n' in metrics
+
+
+async def test_cluster_queue_counts_overdue_and_stale_targets_but_not_paused_or_new_ones(
+    system_client, db_session, asset_service,
+):
+    cluster = await asset_service.create_k8s_cluster(db_session, K8sClusterCreate(
+        name='queue', env='dev', allowed_namespaces=['due', 'stale', 'paused', 'new'],
+        diagnostic_kubeconfig='diagnostic-only',
+    ))
+    now = utcnow()
+    old = now - timedelta(minutes=4)
+    for namespace, due, last in [('due', old, None), ('stale', now + timedelta(seconds=30), old),
+                                 ('paused', None, old), ('new', now, None)]:
+        db_session.add(K8sMonitorTarget(cluster_id=cluster.id, namespace=namespace,
+                                        next_due=due, last_scheduled_at=last))
+    await db_session.commit()
+    body = (await system_client.get('/api/v1/system')).json()
+    assert body['status'] == 'degraded' and body['ready']
+    assert body['queues']['monitor']['overdue'] == 0
+    assert body['queues']['k8s_monitor'] == {'enabled': 3, 'overdue': 1, 'stale': 1, 'failed': 0}
+    assert body['queues']['overdue'] == 1
+    metrics = (await system_client.get('/metrics')).text
+    assert 'senvt_overdue_jobs 1\n' in metrics
+    assert 'senvt_k8s_monitor_enabled 3\n' in metrics
+    assert 'senvt_k8s_monitor_overdue 1\n' in metrics
+    assert 'senvt_k8s_monitor_stale 1\n' in metrics
+    overdue = await db_session.get(K8sMonitorTarget, (cluster.id, 'due'))
+    overdue.next_due = None
+    await db_session.commit()
+    body = (await system_client.get('/api/v1/system')).json()
+    assert body['queues']['overdue'] == 0 and body['status'] == 'degraded'
 
 
 @pytest.mark.parametrize('running', [True, False])

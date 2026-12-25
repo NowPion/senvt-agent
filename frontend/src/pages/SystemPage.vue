@@ -8,7 +8,8 @@ const data = shallowRef<SystemStatus>();
 const loading = ref(false);
 const error = ref('');
 const workerNames = {
-  monitor: '主机采集', application_probe: '应用探针', inspection: '巡检调度', backup: '备份调度', delivery: '通知投递',
+  monitor: '主机采集', k8s_monitor: 'Kubernetes 巡检', application_probe: '应用探针',
+  inspection: '巡检调度', backup: '备份调度', delivery: '通知投递',
 };
 const dependencyNames = { database: 'PostgreSQL', redis: 'Redis', model: '大模型' };
 const dependencyStates = { healthy: '正常', failed: '连接失败', configured: '已配置', not_configured: '未配置' };
@@ -16,6 +17,7 @@ const workerStates = { healthy: '正常', stale: '失联', unknown: '未收到�
 const kinds = ['inspection', 'backup'] as const;
 const probes = computed(() => data.value?.checks.application_probes);
 const messages = computed(() => data.value?.queues.deliveries);
+const clusters = computed(() => data.value?.queues.k8s_monitor);
 const workers = computed(() => {
   const current = data.value?.workers;
   if (!current) return [];
@@ -94,7 +96,8 @@ onBeforeUnmount(() => {
           <dl v-else>
             <div v-for="worker in workers" :key="worker.key" class="row">
               <dt>{{ worker.label }}</dt>
-              <dd :class="{ risk: worker.status !== 'healthy' }">{{ workerStates[worker.status] }}</dd>
+              <dd v-if="worker.key === 'k8s_monitor' && worker.status === 'healthy' && clusters?.enabled === 0">空闲（无启用目标）</dd>
+              <dd v-else :class="{ risk: worker.status !== 'healthy' }">{{ workerStates[worker.status] }}</dd>
               <dd class="muted">
                 <span v-if="worker.age_seconds !== null" :title="worker.last_beat_at ? localTime(worker.last_beat_at) : ''">{{ worker.age_seconds }} 秒未更新 · </span>
                 超过 {{ worker.stale_after_seconds }} 秒判为失联
@@ -115,13 +118,25 @@ onBeforeUnmount(() => {
               <dd :class="{ risk: data.queues.monitor.overdue }">积压 {{ data.queues.monitor.overdue }}</dd>
               <dd class="muted">已启用 {{ data.queues.monitor.enabled }} 台</dd>
             </div>
+            <div v-if="clusters" class="row">
+              <dt><RouterLink to="/k8s">{{ workerNames.k8s_monitor }}</RouterLink></dt>
+              <dd :class="{ risk: clusters.overdue }">积压 {{ clusters.overdue }}</dd>
+              <dd class="muted">
+                已启用 {{ clusters.enabled }} 个目标 ·
+                <span :class="{ risk: clusters.stale }">记录过期 {{ clusters.stale }}</span> ·
+                <span :class="{ risk: clusters.failed }">采集异常 {{ clusters.failed }}</span>
+              </dd>
+            </div>
             <div v-if="messages" class="row">
               <dt><RouterLink to="/alerts?tab=deliveries">通知记录</RouterLink></dt>
               <dd :class="{ risk: messages.failed || messages.overdue }">失败 {{ messages.failed }} · 积压 {{ messages.overdue }}</dd>
               <dd class="muted">待发送 {{ messages.pending }} · 发送中 {{ messages.sending }} · 等待重试 {{ messages.retry }}</dd>
             </div>
           </dl>
-          <p class="note muted">积压指到期后仍未领取的任务。采集与通知宽限 2 分钟，巡检与备份宽限 17 分钟。</p>
+          <div class="note muted">
+            <p>积压指到期后仍未领取的任务。主机采集、Kubernetes 巡检与通知宽限 2 分钟，巡检调度与备份调度宽限 17 分钟。</p>
+            <p v-if="clusters?.enabled">Kubernetes 定时巡检记录 3 分钟未更新即过期。采集异常指尚未恢复的采集告警，手动巡检不计入。</p>
+          </div>
         </section>
       </div>
       <section v-if="probes" class="panel" aria-labelledby="probes-title">

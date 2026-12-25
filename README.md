@@ -306,6 +306,7 @@ uv run --frozen python -m app.evaluation compare v1.json v2.json --max-slowdown-
 | 现象 | 检查位置 |
 | --- | --- |
 | `/healthz` 正常，`/readyz` 返回 503 | `/healthz` 只检查 API 是否存活。查看 `/readyz` 的 `checks` 和 `workers`，定位数据库、Redis 或缺失的心跳。独立进程每 5 秒发布进度，超过 30 秒无更新会提示心跳缺失。 |
+| 主机采集正常，Kubernetes 巡检未更新 | 在「系统状态」查看独立的 Kubernetes 巡检心跳。未启用目标时显示空闲；超过 45 秒无进度视为失联。已启用的目标到期超过 2 分钟仍未领取算积压，定时记录超过 3 分钟未更新算过期。采集异常与后台任务失联分别显示。 |
 | 有故障记录，没收到通知 | 在 **基础设施** 配置飞书、企业微信、钉钉或通用 Webhook，发送测试消息，再到 **告警中心 → 通知记录** 查看结果。 |
 | 收到了重复消息 | 逐渠道核对故障编号。投递超时或发送期间重启可能产生重复消息。首次失败后按 30 秒、2 分钟、10 分钟重试，最终失败可手动重发。 |
 | 故障仍未恢复 | 未恢复时每 30 分钟提醒一次。可对当前故障静默 30 分钟、2 小时或 8 小时。静默不影响恢复和下次复发。 |
@@ -314,6 +315,8 @@ uv run --frozen python -m app.evaluation compare v1.json v2.json --max-slowdown-
 <summary>接入 Prometheus 和 Alertmanager</summary>
 
 [Prometheus 配置](deploy/prometheus/prometheus.yml) 从 `/metrics` 采集指标。[默认规则](deploy/prometheus/rules/senvt_default_rules.yml) 覆盖 API 中断、控制台未就绪和任务积压。
+
+`senvt_worker_k8s_monitor_up` 表示巡检循环是否正常推进；`senvt_k8s_monitor_enabled`、`senvt_k8s_monitor_overdue`、`senvt_k8s_monitor_stale`、`senvt_k8s_monitor_failed` 分别表示启用、积压、记录过期和采集异常的目标数。
 
 Alertmanager 向 `/api/v1/webhooks/alertmanager` 发送告警，请使用 `Authorization: Bearer <WEBHOOK_TOKEN>` 并启用恢复推送。保留指纹、标签、`startsAt` 和 `endsAt`，便于归并告警、区分复发与延迟消息。原信号恢复时，尚未执行的待审批方案会取消。
 
