@@ -3,7 +3,7 @@ from datetime import UTC
 import json
 import re
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
@@ -17,7 +17,7 @@ from app.assets.schemas import DatasourceCreate
 from app.copilot.service import CopilotService
 from app.db import utcnow
 from app.gateway.host_tools import HostReadonlyToolset
-from app.incidents.models import Incident
+from app.incidents.models import AgentRunTrace, Incident
 from app.operations.automation import daily
 from app.operations.automation.models import PlanRequest, Review, ReviewRequest
 from app.operations.automation.service import generate_review, propose
@@ -309,6 +309,29 @@ async def test_report_alias_only_names_the_recorded_target_even_when_a_name_was_
     application_only = await ModelContext.inventory(db_session, {})
     assert application_only.text(rig.host.name) == '[主机]'
     assert privacy.report_text(f'{recorded} 告警，h1 未检查') == f'{rig.host.name} 告警，h1 未检查'
+
+
+async def test_review_rebinds_only_diagnosis_aliases_before_inventory_projection(rig, db_session):
+    host = rig.host
+    other = AssetHost(id=UUID(int=1), name='gateway', env=EnvironmentType.STAGING, username='reader',
+                      ip='192.0.2.17', port=22, auth_type='password', secret_id=host.secret_id, use_sudo=False)
+    case = Incident(title='gateway 访问慢', source='manual', host_id=host.id, rca_report={'summary': 'h1 根盘超限'})
+    db_session.add_all([other, case])
+    await db_session.flush()
+    db_session.add_all([
+        AgentRunTrace(incident_id=case.id, agent_role='Host & Docker Specialist', tool_name='host_disk_inode',
+                      summary='h1占用 94%，api-h1 与 h1.test 未检查'),
+        AgentRunTrace(incident_id=case.id, agent_role='Controlled Executor', tool_name='execute_approved_action',
+                      summary='容器 h1 已退出'),
+    ])
+    await db_session.commit()
+    rig.model.answers = [dict(summary='h2 根盘超限', analysis='h1 访问慢', next_steps=[], unknowns=[], evidence_ids=[1])]
+    review = await generate_review(rig, ReviewRequest(kind='incident', source_id=case.id))
+    prompt = rig.model.transcript(host)
+    assert 'h2占用 94%' in prompt and 'h2 根盘超限' in prompt
+    assert 'api-h1 与 h1.test 未检查' in prompt and '容器 h1 已退出' in prompt
+    assert review.summary == f'{host.name} 根盘超限' and review.analysis == 'gateway 访问慢'
+    assert 'h1占用 94%' in str(review.evidence) and 'h1 根盘超限' in str(review.evidence)
 
 
 async def test_model_cannot_name_unmentioned_inventory_by_guessing_report_aliases(rig, db_session):

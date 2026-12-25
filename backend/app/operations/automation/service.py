@@ -5,13 +5,14 @@ import re
 from uuid import UUID
 
 from fastapi import HTTPException
-from openai import OpenAIError
 from langchain_core.messages import HumanMessage, SystemMessage
+from openai import OpenAIError
+from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.prompts import CHINESE_OUTPUT_RULE, UNTRUSTED_DATA_RULE
-from app.agents.tools import invoke_structured
+from app.agents.tools import ROLE_LABELS, invoke_structured
 from app.approvals.models import ApprovalTicket
 from app.assets.models import AssetHost
 from app.deployments.models import Application
@@ -23,7 +24,7 @@ from app.operations.automation.models import (
 )
 from app.operations.inspections.service import get_report
 from app.runtime.container import AppContainer
-from app.security.model_context import ModelContext
+from app.security.model_context import REPORT_ALIAS, ModelContext
 from app.security.vault import scrub_sensitive_text
 
 
@@ -110,16 +111,38 @@ async def propose(services: AppContainer, body: PlanRequest) -> Plan:
     return Plan(targets=[inventory[k] for k in keys], thresholds=selected.thresholds, summary=clean(selected.summary, 500))
 
 
+class _BoundEvidence(Evidence):
+    # Store the original text in the report. Only the model copy uses review-local identities.
+    host_id: UUID = Field(exclude=True)
+
+    def model_text(self, privacy: ModelContext) -> str:
+        # Diagnosis always numbers its single host h1. Reviews number the full inventory.
+        return REPORT_ALIAS.sub(lambda m: (privacy.alias_for(self.host_id) or '[主机]')
+                                if m[0].lower() == 'h1' else m[0], self.text)
+
+
 async def _incident(session: AsyncSession, key: UUID) -> tuple[str, str, list[Evidence]]:
     incident = await session.get(Incident, key)
     if not incident:
         raise HTTPException(404, '未找到该事件')
     events = [Evidence(at=incident.created_at, text=f'{incident.env.value} · 事件开始 · {clean(incident.title)}')]
-    traces = await session.execute(select(AgentRunTrace.created_at, AgentRunTrace.tool_name, AgentRunTrace.summary)
+
+    def diagnosis(at, prefix, summary):
+        original = clean(prefix + summary)
+        if not incident.host_id:
+            return Evidence(at=at, text=original)
+        return _BoundEvidence(at=at, text=original, host_id=incident.host_id)
+
+    traces = await session.execute(select(AgentRunTrace.created_at, AgentRunTrace.agent_role,
+                                          AgentRunTrace.tool_name, AgentRunTrace.summary)
                                    .where(AgentRunTrace.incident_id == key).order_by(AgentRunTrace.created_at.desc()).limit(30))
     conclusion = (incident.rca_report or {}).get('summary')
-    for at, tool, summary in traces:
-        events.append(Evidence(at=at, text=clean(f'诊断 · {tool} · {summary}')))
+    for at, role, tool, summary in traces:
+        prefix = f'诊断 · {tool} · '
+        if tool in {'triage_decision', 'generate_remediation_plan'} or role in ROLE_LABELS.values():
+            events.append(diagnosis(at, prefix, summary))
+        else:
+            events.append(Evidence(at=at, text=clean(prefix + summary)))
         if conclusion and tool == 'generate_remediation_plan' and summary == scrub_sensitive_text(conclusion):
             conclusion = None
     duties = await session.scalars(select(IncidentDutyEvent).where(IncidentDutyEvent.incident_id == key)
@@ -150,7 +173,7 @@ async def _incident(session: AsyncSession, key: UUID) -> tuple[str, str, list[Ev
         events.append(Evidence(at=incident.resolved_at, text='事件关闭'))
     events.sort(key=lambda e: e.at)
     if conclusion:
-        events.append(Evidence(at=None, text=clean(f'已有诊断研判（时间未知，需核实）· {conclusion}')))
+        events.append(diagnosis(None, '已有诊断研判（时间未知，需核实）· ', conclusion))
     return clean(incident.title, 140), incident.state.value, events
 
 
@@ -189,7 +212,9 @@ async def generate_review(services: AppContainer, body: ReviewRequest) -> Review
             title, state, evidence, snapshots = await _inspection(session, body.source_id)
         privacy = await ModelContext.inventory(session, snapshots)
     facts = {'title': title, 'state': state, 'kind': body.kind, 'evidence': [
-        {'id': i, **entry.model_dump(mode='json')} for i, entry in enumerate(evidence, 1)
+        {'id': i, 'at': entry.at.isoformat() if entry.at else None,
+         'text': entry.model_text(privacy) if isinstance(entry, _BoundEvidence) else entry.text}
+        for i, entry in enumerate(evidence, 1)
     ]}
     answer = await _ask(services, Analysis, _REVIEW, body.focus, facts, privacy)
     review = Review(kind=body.kind, source_id=body.source_id, title=title, state=state,
