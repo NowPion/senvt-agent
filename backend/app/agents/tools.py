@@ -14,6 +14,7 @@ from app.assets.models import AssetDatasource
 from app.deployments.models import Application
 from app.gateway.host_turn import TurnRejected
 from app.gateway.policy import sanitize_and_wrap_tool_output
+from app.security.model_context import ModelContext, NO_HOST
 
 ROLE_LABELS = {
     'prometheus': 'Prometheus Specialist',
@@ -102,7 +103,8 @@ def _error(call_id, reason):
 
 
 async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blocked=None, finished=None,
-                    replay_args=None, error_text=str, rejected=None, reuse_reads=False, invoke=None) -> str:
+                    replay_args=None, error_text=str, rejected=None, reuse_reads=False, invoke=None,
+                    privacy: ModelContext = NO_HOST) -> str:
     """One protocol for chat and specialists. Policies own the scope, audit and stop conditions."""
     registry = {t.name: t for t in tools}
     bound = llm.bind_tools(list(registry.values())) if registry else llm
@@ -128,7 +130,7 @@ async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blo
             tool = registry.get(call['name'])
             args = call.get('args') or {}
             safe = replay_args(tool, args) if replay_args else args
-            replay.append({**call, 'args': safe if tool else {}})
+            replay.append({**call, 'args': privacy.data(safe) if tool else {}})
         messages.append(AIMessage(content='', tool_calls=replay, invalid_tool_calls=[
             {'id': c['id'], 'name': c.get('name') or 'invalid_tool', 'args': '{}', 'error': None} for c in invalid
         ]))
@@ -157,14 +159,19 @@ async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blo
                     raw = await invoke(tool, args) if invoke else await tool.ainvoke(args)
                     output = _ensure_wrapped_tool_output(str(raw))
                     result = ToolMessage(tool_call_id=cid, content=output)
-                    if reuse_reads and _unwrap_tool_output(output):
-                        cached[key] = output
                 except TurnRejected as exc:
                     result = _error(cid, str(exc))
                 except Exception as exc:
                     result = _error(cid, f'工具执行失败：{error_text(exc)}')
             duration = max(1, int((time.perf_counter() - before) * 1000))
-            record(name, tool, args, result.status == 'success', _unwrap_tool_output(result.content), duration)
+            local_output = _unwrap_tool_output(result.content)
+            record(name, tool, args, result.status == 'success', local_output, duration)
+            # Never alter the arguments passed to the real tool, local audit or approval payload.
+            projected = privacy.text(local_output)
+            if projected != local_output:
+                result.content = sanitize_and_wrap_tool_output(projected)
+            if reuse_reads and result.status == 'success' and local_output:
+                cached[key] = result.content
             messages.append(result)
         for call in invalid:
             messages.append(_error(call['id'], '工具参数不是有效的 JSON，本次未执行。'))
@@ -186,11 +193,12 @@ async def execute_bounded_tool_loop(
     max_tool_calls: int = 8,
     role_label: str = 'Specialist',
     observe: Callable[[str, bool, str, int], None] | None = None,
+    privacy: ModelContext = NO_HOST,
 ) -> SpecialistEvidence:
     started = time.perf_counter()
     messages: list[Any] = [
         SystemMessage(content=system_prompt),
-        HumanMessage(content=json.dumps(user_payload, ensure_ascii=False)),
+        HumanMessage(content=privacy.json(user_payload)),
     ]
     used_tools: list[str] = []
     collected_outputs: list[str] = []
@@ -210,7 +218,7 @@ async def execute_bounded_tool_loop(
 
     if tools:
         await run_tools(llm=llm, messages=messages, tools=tools, budget=max_tool_calls,
-                        record=record, rejected=rejected)
+                        record=record, rejected=rejected, privacy=privacy)
 
     if not collected_outputs:
         return SpecialistEvidence(agent_role=role_label, tool_name=', '.join(used_tools) or 'readonly_inspect',

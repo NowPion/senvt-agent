@@ -45,6 +45,7 @@ REMEDIATION_PLANNER_PROMPT = f"""你是 senvt-agent 智能运维平台的「根�
 请综合已核实的只读证据，输出结构化 RCAReport（全部用简体中文清晰表达结论与证据）。
 仅当确实存在已证实的故障且需要变更修复时，才设置 requires_mutation=true 并从受控目录 RemediationActionType 中选择影响面最小的动作（若由近期发布引发，优先推荐 app_rollback_release）。
 推荐回滚只能选择当前应用早于当前版本、status=succeeded 且 health.healthy=true 的版本。没有符合要求的记录时，说明缺少健康证据，交由值班人员核实。
+主机或 Docker 操作只限已绑定的 host_alias，action.host_id 留空，由平台绑定。不得把别名当作地址、容器名或命令参数。
 若检查结果正常或仅为只读巡检查询且无故障，设置 requires_mutation=false 且 action=null。
 若存在人工驳回意见（rejection_guidance），必须严格遵循操作员意见重新规划方案。
 {CHINESE_OUTPUT_RULE}

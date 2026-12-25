@@ -1,4 +1,3 @@
-import json
 import re
 import time
 from typing import Any
@@ -56,7 +55,16 @@ from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.host_turn import HostReadTurn, NOT_EXECUTED
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
 from app.gateway.policy import RemediationActionType, sanitize_and_wrap_tool_output
+from app.security.model_context import ModelContext, NO_HOST
 from app.security.vault import scrub_sensitive_text
+
+
+async def _model_context(session, chat_session, database) -> ModelContext:
+    ids = [chat_session.host_id]
+    if database and database.profile.ssh:
+        ids.append(database.profile.ssh.host_id)
+    hosts = [host for key in dict.fromkeys(ids) if key and (host := await session.get(AssetHost, key))]
+    return ModelContext(hosts) if hosts else NO_HOST
 
 
 class CopilotService:
@@ -420,7 +428,8 @@ class CopilotService:
                 recalled = await knowledge.retrieve(session, context[0], goal, database)
                 catalog.knowledge = knowledge.context(recalled)
             try:
-                result = await investigate(session, llm, catalog, checkpoint, previous, preferences)
+                privacy = await _model_context(session, chat_session, database) if llm is not None else NO_HOST
+                result = await investigate(session, llm, catalog, checkpoint, previous, preferences, privacy=privacy)
                 if isinstance(result, Clarification):
                     question = result
                     reply_text = question.question
@@ -499,12 +508,13 @@ class CopilotService:
             host_obj = await session.get(AssetHost, chat_session.host_id)
             if host_obj is not None:
                 host_env = host_obj.env
-                host_context_desc = f'目标主机：{host_obj.name} ({host_obj.ip}:{host_obj.port}, 环境={host_obj.env.value}, 用户={host_obj.username})'
+                host_context_desc = (f'目标主机别名：h1（环境={host_env.value}）。平台已绑定实际主机，'
+                                     '不要索要连接信息，不把别名当作地址、容器名或命令参数。')
                 tools, container_tools = host_catalog(self.host_toolset, session, host_obj, turn)
                 host_tools = {tool.name for tool in tools}
                 host_context_desc += ('\n容器异常先查状态、退出码、OOM 标志及专用日志工具。SSH 断连由系统控制重试，'
                                       '不要改行数重复取证，禁止用通用命令替代被拒绝的检查。仅按工具说明读取配置，'
-                                      '不读取 /root。日志缺失时区分观察与推测，不把断连当成容器失败原因。')
+                                      '不读取管理员家目录。日志缺失时区分观察与推测，不把断连当成容器失败原因。')
                 if container_tools:
                     host_context_desc += ('\n容器诊断可查看进程、应用目录、非敏感配置、应用日志和文件系统用量。'
                                           '文件相关工具需要容器内的 Python 3，失败时说明限制，不要尝试任意命令。')
@@ -535,7 +545,8 @@ class CopilotService:
         elif database and llm is None:
             reply_text = '未配置模型，本轮未查询数据库。可在「数据库管理」中手动进行只读查询。'
         elif llm is not None:
-            prompt = database.prompt() if database else f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'
+            privacy = await _model_context(session, chat_session, database)
+            prompt = privacy.text(database.prompt()) if database else f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'
             if cluster:
                 prompt = (f'你是 Kubernetes 专业运维排查助手。目标仅限当前集群的 {cluster.namespace} 命名空间和集群节点状态。'
                           '可按需调用所给工具：先用 k8s_overview 摸清 Pod/Deployment/节点摘要，再用 k8s_describe_pod 查探针/挂载/事件明细、'
@@ -563,16 +574,17 @@ class CopilotService:
                 if corrected and (str(h.id) in corrected or (h.tool_runs or [{}])[0].get('reply_id') in corrected):
                     continue
                 if h is user_msg and recalled:
-                    hints = json.dumps(knowledge.context(recalled), ensure_ascii=False)
+                    hints = privacy.json(knowledge.context(recalled))
                     messages.append(HumanMessage(content='历史参考：' + sanitize_and_wrap_tool_output(hints)))
                 if h.role == 'user':
-                    messages.append(HumanMessage(content=goal if h is user_msg else h.content))
+                    messages.append(HumanMessage(content=privacy.text(goal if h is user_msg else h.content)))
                 else:
                     extra = ''
                     if runs := [r for r in h.tool_runs or [] if 'tool_name' in r]:
-                        summary_runs = '; '.join(f"{r.get('tool_name')}={str(r.get('output', ''))[:160]}" for r in runs[:3])
+                        summary_runs = '; '.join(f"{r['tool_name']}={privacy.text(str(r.get('output', '')))[:160]}"
+                                                 for r in runs[:3])
                         extra = f'\n[历史工具结果摘要：{summary_runs}]'
-                    messages.append(AIMessage(content=f'{h.content}{extra}'))
+                    messages.append(AIMessage(content=f'{privacy.text(h.content)}{extra}'))
 
             def interrupt(calls):
                 nonlocal question
@@ -639,7 +651,7 @@ class CopilotService:
                 try:
                     last_text = await run_tools(llm=llm, tools=tools, messages=messages, budget=self.max_tool_calls,
                         interrupt=interrupt, blocked=blocked, record=record, replay_args=replay,
-                        error_text=error_text, finished=finished, invoke=invoke, reuse_reads=bool(cluster))
+                        error_text=error_text, finished=finished, invoke=invoke, reuse_reads=bool(cluster), privacy=privacy)
                 except (OpenAIError, TimeoutError):
                     if created_ticket_ids:
                         last_text = '已生成审批工单，等待确认，尚未执行变更。'

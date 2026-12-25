@@ -1,5 +1,4 @@
 from dataclasses import dataclass
-import json
 from typing import Any
 from uuid import UUID
 
@@ -15,9 +14,35 @@ from app.agents.prompts import (
 )
 from app.agents.state import RCAReport, RemediationProposal, SpecialistEvidence, TriageDecision
 from app.agents.tools import ROLE_LABELS, datasource_for_state, execute_bounded_tool_loop, invoke_structured
+from app.assets.models import AssetHost
 from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
 from app.gateway.policy import RemediationActionType
+from app.security.model_context import ModelContext, NO_HOST
+
+
+def _alert_context(state: dict[str, Any]) -> dict:
+    # Alertmanager accepts arbitrary extra fields, including source URLs and connection labels.
+    context = state.get('alert_context', {})
+    alerts = []
+    for alert in context.get('raw_alerts', []):
+        labels = alert.get('labels', {})
+        annotations = alert.get('annotations', {})
+        alerts.append({
+            **{key: alert[key] for key in ('status', 'startsAt', 'endsAt', 'value') if key in alert},
+            'labels': {key: labels[key] for key in ('alertname', 'severity', 'job', 'namespace', 'pod',
+                                                     'deployment', 'container', 'service') if key in labels},
+            'annotations': {key: annotations[key] for key in ('summary', 'description') if key in annotations},
+        })
+    return {'user_query': context.get('user_query'), 'raw_alerts': alerts}
+
+
+async def _privacy(session, state: dict[str, Any]) -> ModelContext:
+    if state.get('host_id'):
+        host = await session.get(AssetHost, UUID(state['host_id']))
+        if host:
+            return ModelContext([host])
+    return NO_HOST
 
 
 @dataclass
@@ -28,8 +53,9 @@ class ModelBackend:
     host_toolset: HostReadonlyToolset | None
     max_tool_calls: int
 
-    async def _available_specialists(self, state: dict[str, Any]) -> list[str]:
+    async def triage(self, state: dict[str, Any]) -> TriageDecision:
         available = []
+        privacy = NO_HOST
         if state.get('host_id'):
             available.append('host')
         if state.get('cluster_id'):
@@ -38,10 +64,7 @@ class ModelBackend:
             async with self.session_factory() as session:
                 if await datasource_for_state(session, state) is not None:
                     available.append('prometheus')
-        return available
-
-    async def triage(self, state: dict[str, Any]) -> TriageDecision:
-        available = await self._available_specialists(state)
+                privacy = await _privacy(session, state)
         round_count = int(state.get('round_count', 0))
         evidences = state.get('evidences', [])
 
@@ -75,13 +98,15 @@ class ModelBackend:
             TriageDecision,
             [
                 SystemMessage(content=TRIAGE_PROMPT),
-                HumanMessage(content=json.dumps({
+                HumanMessage(content=privacy.json({
                     'title': state.get('title'),
+                    'host_alias': 'h1' if state.get('host_id') else None,
+                    'env': state.get('env'),
                     'round_count': round_count,
                     'available_specialists': available,
                     'recent_deploy_diffs': state.get('recent_deploy_diffs', []),
                     'evidences': evidences,
-                }, ensure_ascii=False)),
+                })),
             ],
             fallback_factory=_fallback_triage,
         )
@@ -104,6 +129,8 @@ class ModelBackend:
             'host': HOST_SPECIALIST_PROMPT,
         }
 
+        privacy = NO_HOST
+
         async def inspect(tools: list[BaseTool]) -> SpecialistEvidence:
             return await execute_bounded_tool_loop(
                 llm=self.llm,
@@ -111,8 +138,11 @@ class ModelBackend:
                 user_payload={
                     'title': state.get('title'),
                     'hypotheses': state.get('hypotheses', []),
-                    'alert_context': state.get('alert_context', {}),
+                    'alert_context': _alert_context(state),
+                    'host_alias': 'h1' if state.get('host_id') else None,
+                    'env': state.get('env'),
                 },
+                privacy=privacy,
                 tools=tools,
                 max_tool_calls=self.max_tool_calls,
                 role_label=ROLE_LABELS[role],
@@ -120,6 +150,7 @@ class ModelBackend:
 
         if self.session_factory is not None:
             async with self.session_factory() as session:
+                privacy = await _privacy(session, state)
                 if role == 'k8s' and state.get('cluster_id') and self.mcp_registry is not None:
                     async with self.mcp_registry.k8s_readonly_tools(session, UUID(state['cluster_id'])) as tools:
                         return await inspect(tools)
@@ -157,26 +188,39 @@ class ModelBackend:
                 action=None,
             )
 
+        privacy = NO_HOST
+        if self.session_factory is not None and state.get('host_id'):
+            async with self.session_factory() as session:
+                privacy = await _privacy(session, state)
         proposal = await invoke_structured(
             self.llm,
             RemediationProposal,
             [
                 SystemMessage(content=REMEDIATION_PLANNER_PROMPT),
-                HumanMessage(content=json.dumps({
+                HumanMessage(content=privacy.json({
                     'title': state.get('title'),
+                    'host_alias': 'h1' if state.get('host_id') else None,
+                    'env': state.get('env'),
                     'app_id': state.get('app_id'),
                     'active_version': state.get('active_version'),
-                    'healthcheck_url': state.get('healthcheck_url'),
-                    'host_id': state.get('host_id'),
+                    'has_healthcheck': bool((state.get('healthcheck_url') or '').strip()),
                     'cluster_id': state.get('cluster_id'),
                     'recent_deploy_diffs': state.get('recent_deploy_diffs', []),
                     'evidences': state.get('evidences', []),
                     'rejection_guidance': state.get('rejection_guidance'),
-                }, ensure_ascii=False)),
+                })),
             ],
             fallback_factory=_fallback_planner,
         )
         action = proposal.action
+        if action and action.action_type in {
+            RemediationActionType.DOCKER_RESTART_CONTAINER, RemediationActionType.HOST_SYSTEMCTL_RESTART,
+            RemediationActionType.HOST_CLEAN_LOG_DIR, RemediationActionType.HOST_CUSTOM_COMMAND,
+        }:
+            if not state.get('host_id'):
+                return RemediationProposal(rca=proposal.rca, requires_mutation=False)
+            # The incident, never a model-generated ID, determines the actual SSH target.
+            action.host_id = UUID(state['host_id'])
         if action and action.action_type == RemediationActionType.APP_ROLLBACK_RELEASE:
             if not (state.get('healthcheck_url') or '').strip():
                 return RemediationProposal(rca=RCAReport(

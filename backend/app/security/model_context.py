@@ -1,0 +1,116 @@
+"""Per-request host aliases. Only project model inputs, never stored evidence or tool calls."""
+from collections.abc import Iterable
+from ipaddress import IPv6Address
+import json
+import re
+from typing import Protocol
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.assets.models import AssetHost, EnvironmentType
+from app.security.vault import scrub_sensitive_text
+
+
+# An SSH port is also a perfectly ordinary counter, status, version or business ID.
+# Match it only in endpoints, SSH options or labelled port fields, never as a bare number.
+_PORT = re.compile(
+    r'''(?ix)(?P<label>(?:(?<![a-z])(?:ssh[_ -]?)?port|端口|(?<!\S)-p)["']?\s*[:=：]?\s*["']?'''
+    r'''|(?:\]|\*|::|(?:\d{1,3}\.){3}\d{1,3}|h\d+):)(?P<number>\d{1,5})(?!\d)'''
+)
+_CONNECTION = re.compile(r'''(?i)\b(?:ssh|sftp)://[^\s"'<>，。]+|\b[\w+.-]+://[^/\s"'<>]+@[^/\s"'<>]+''')
+_SSH_ENV = re.compile(r'''(?i)\b(SSH_(?:CLIENT|CONNECTION|AUTH_SOCK)|passphrase|secret_material)["']?\s*[:=]\s*'''
+                      r'''(?:"[^"\n]*"|'[^'\n]*'|\S+ \d+ (?:\S+ )?\d+|[^\s,;}]+)''')
+_PRIVATE_FIELD = re.compile(r'(?i)^(?:ssh[_-]?(?:user(?:name)?|port|key|host)|host_key_fingerprint|'
+                            r'password|passwd|passphrase|secret|secret_material|token|api[_-]?key|private[_-]?key|authorization)$')
+
+
+class _Host(Protocol):
+    id: UUID
+    name: str
+    env: EnvironmentType
+    ip: str
+    port: int
+    username: str
+    host_key_fingerprint: str | None
+    secret_id: UUID
+
+
+class ModelContext:
+    def __init__(self, hosts: Iterable[_Host] = (), *, snapshots: dict[UUID, str] | None = None):
+        aliases = {}
+        identities: dict[str, dict[str, None]] = {}
+        replacements = {}
+        self.ports = set()
+        self.host_hint = ''
+        for host in hosts:
+            alias = aliases.setdefault(host.id, f'h{len(aliases) + 1}')
+            if len(aliases) == 1:
+                self.host_hint = f'主机别名 {alias}，环境 {host.env}。'
+            for value in (host.name, host.ip, str(host.id)):
+                identities.setdefault(value.strip().casefold(), {})[alias] = None
+            if ':' in host.ip:
+                try:
+                    address = IPv6Address(host.ip)
+                except ValueError:
+                    pass  # AssetHost also accepts DNS names and noncanonical address strings.
+                else:
+                    for value in (address.compressed, address.exploded):
+                        identities.setdefault(value, {})[alias] = None
+            replacements.setdefault(host.username.strip().casefold(), '[SSH用户]')
+            if host.host_key_fingerprint:
+                replacements[host.host_key_fingerprint.casefold()] = '[指纹]'
+            replacements[str(host.secret_id)] = '[凭据]'
+            self.ports.add(str(host.port))
+        for key, name in (snapshots or {}).items():
+            alias = aliases.setdefault(key, f'h{len(aliases) + 1}')
+            identities.setdefault(name.strip().casefold(), {})[alias] = None
+        # A shared name must not silently resolve to the first host in another environment.
+        replacements.update((name, '、'.join(codes)) for name, codes in identities.items())
+        # ASCII token boundaries allow adjacent Chinese prose, but keep e.g. ops-worker intact for user ops.
+        tokens = sorted((s for s in replacements if s and not s.isdecimal()), key=len, reverse=True)
+        self._pattern = re.compile(r'(?<![a-z0-9_-])(?:' + '|'.join(map(re.escape, tokens)) + r')(?![a-z0-9_-])',
+                                   re.I | re.ASCII) if tokens else None
+        self._replacements = replacements
+
+    @classmethod
+    async def inventory(cls, session: AsyncSession, snapshots: dict[UUID, str] | None = None):
+        # Reviews and daily digests can mention multiple assets in free-form records.
+        rows = await session.execute(select(AssetHost.id, AssetHost.name, AssetHost.env, AssetHost.ip, AssetHost.port,
+            AssetHost.username, AssetHost.host_key_fingerprint, AssetHost.secret_id).order_by(AssetHost.id))
+        return cls(rows, snapshots=snapshots)
+
+    def text(self, value: str) -> str:
+        value = _SSH_ENV.sub(r'\1=[REDACTED]', _CONNECTION.sub('[连接]', value))
+        value = scrub_sensitive_text(value)
+        if self._pattern:
+            value = self._pattern.sub(lambda m: self._replacements[m[0].casefold()], value)
+        if self.ports:
+            value = _PORT.sub(lambda m: m['label'] + '[SSH端口]' if m['number'] in self.ports else m[0], value)
+        return value
+
+    def data(self, value, *, protocol: bool = False):
+        """Project structured values before JSON encoding, preserving numeric evidence and schema keys."""
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, list):
+            return [self.data(item, protocol=protocol) for item in value]
+        if isinstance(value, dict):
+            projected = {}
+            for key, item in value.items():
+                # Only our own envelopes have fixed labels; never exempt arbitrary tool arguments.
+                if protocol and key in {'code', 'kind', 'env', 'host_alias', 'role', 'available_specialists', 'depends_on'}:
+                    projected[key] = item
+                elif _PRIVATE_FIELD.fullmatch(key) or (key == 'port' and str(item) in self.ports):
+                    projected[key] = '[REDACTED]'
+                else:
+                    projected[key] = self.data(item, protocol=protocol)
+            return projected
+        return value
+
+    def json(self, value) -> str:
+        return json.dumps(self.data(value, protocol=True), ensure_ascii=False)
+
+
+NO_HOST = ModelContext()

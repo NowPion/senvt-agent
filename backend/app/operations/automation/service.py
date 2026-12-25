@@ -1,7 +1,6 @@
 import asyncio
 from collections import defaultdict
 from datetime import datetime
-import json
 import re
 from uuid import UUID
 
@@ -24,6 +23,7 @@ from app.operations.automation.models import (
 )
 from app.operations.inspections.service import get_report
 from app.runtime.container import AppContainer
+from app.security.model_context import ModelContext
 from app.security.vault import scrub_sensitive_text
 
 
@@ -44,14 +44,14 @@ def clean(value: str, limit: int = 320) -> str:
                   scrub_sensitive_text(value)).replace('\x00', '')[:limit]
 
 
-async def _ask(services: AppContainer, schema, prompt: str, instruction: str, facts: dict):
+async def _ask(services: AppContainer, schema, prompt: str, instruction: str, facts: dict, privacy: ModelContext):
     model = services.copilot_service.build_llm()
     if model is None:
         raise HTTPException(503, '尚未配置模型，请检查 LLM_API_KEY、LLM_BASE_URL 和 LLM_MODEL')
     system = f'{prompt}\n{CHINESE_OUTPUT_RULE}\n{UNTRUSTED_DATA_RULE}\n只返回指定的结构化对象。'
     # Preserve the first evidence IDs even for 100 multi-byte inspection summaries.
-    evidence = sanitize_and_wrap_tool_output(json.dumps(facts, ensure_ascii=False), max_bytes=256_000)
-    messages = [SystemMessage(content=system), HumanMessage(content=f'要求：{clean(instruction, 1200)}\n{evidence}')]
+    evidence = sanitize_and_wrap_tool_output(privacy.json(facts), max_bytes=256_000)
+    messages = [SystemMessage(content=system), HumanMessage(content=f'要求：{clean(privacy.text(instruction), 1200)}\n{evidence}')]
     try:
         async with asyncio.timeout(90):
             answer = await invoke_structured(model, schema, messages, fallback_factory=lambda _: None)
@@ -67,10 +67,11 @@ async def _ask(services: AppContainer, schema, prompt: str, instruction: str, fa
 async def propose(services: AppContainer, body: PlanRequest) -> Plan:
     inventory: dict[str, Target] = {}
     host_groups = defaultdict(set)
+    host_rows = []
     details = []
     async with services.session_factory() as session:
-        hosts = select(AssetHost.id, AssetHost.name, AssetHost.env, AssetHost.username, AssetHost.ip, AssetHost.port).where(
-            AssetHost.host_key_fingerprint.is_not(None))
+        hosts = select(AssetHost.id, AssetHost.name, AssetHost.env, AssetHost.username, AssetHost.ip, AssetHost.port,
+                       AssetHost.host_key_fingerprint, AssetHost.secret_id).where(AssetHost.host_key_fingerprint.is_not(None))
         apps = select(Application.id, Application.name, Application.env, Application.slug).outerjoin(
             AssetHost, AssetHost.id == Application.host_id,
         ).where(Application.healthcheck_url.is_not(None),
@@ -84,6 +85,7 @@ async def propose(services: AppContainer, body: PlanRequest) -> Plan:
                 code = f'{kind[0]}{n}'
                 name = clean(row.name, 120).strip()
                 if kind == 'host':
+                    host_rows.append(row)
                     host_groups[row.env, name.casefold()].add(code)
                     address = f'[{row.ip}]' if ':' in row.ip else row.ip
                     identifier = f'{row.username}@{address}:{row.port}'
@@ -92,11 +94,13 @@ async def propose(services: AppContainer, body: PlanRequest) -> Plan:
                 # Connection details are for the local confirmation screen only.
                 target = Target(kind=kind, id=row.id, name=name, env=row.env, identifier=identifier)
                 inventory[code] = target
-                details.append({'code': code, 'kind': kind, 'name': target.name, 'env': target.env,
-                                'slug': row.slug if kind == 'app' else None})
+                detail = {'code': code, 'kind': kind, 'env': target.env}
+                if kind == 'app':
+                    detail.update(name=target.name, slug=row.slug)
+                details.append(detail)
     if not inventory:
         raise HTTPException(422, '当前范围内没有可巡检的目标，请先验证主机或配置应用探针')
-    selected = await _ask(services, Selection, _PLAN, body.instruction, {'inventory': details})
+    selected = await _ask(services, Selection, _PLAN, body.instruction, {'inventory': details}, ModelContext(host_rows))
     keys = selected.targets
     chosen = set(keys)
     if not keys or len(keys) != len(chosen) or not chosen <= inventory.keys():
@@ -150,7 +154,7 @@ async def _incident(session: AsyncSession, key: UUID) -> tuple[str, str, list[Ev
     return clean(incident.title, 140), incident.state.value, events
 
 
-async def _inspection(session: AsyncSession, key: UUID) -> tuple[str, str, list[Evidence]]:
+async def _inspection(session: AsyncSession, key: UUID) -> tuple[str, str, list[Evidence], dict[UUID, str]]:
     report = await get_report(session, key)
     if not report:
         raise HTTPException(404, '巡检报告不存在或已过期')
@@ -159,7 +163,9 @@ async def _inspection(session: AsyncSession, key: UUID) -> tuple[str, str, list[
     labels = {'ok': '正常', 'critical': '严重', 'warning': '警告', 'skipped': '已跳过', 'unknown': '未知', 'pending': '未执行'}
     entries = [Evidence(at=row.checked_at,
                         text=clean(f'{row.name} · {labels[row.status]} · {row.summary} · {row.metrics}')) for row in report.items]
-    return f'巡检 #{str(key)[-6:]} · {report.completed}/{report.total} 项', report.status, entries
+    # Names survive inventory renames and deletions in inspection snapshots.
+    snapshots = {row.target_id: row.name for row in report.items if row.kind == 'host'}
+    return f'巡检 #{str(key)[-6:]} · {report.completed}/{report.total} 项', report.status, entries, snapshots
 
 
 def validated_analysis(answer: Analysis, evidence_count: int) -> dict:
@@ -172,12 +178,16 @@ def validated_analysis(answer: Analysis, evidence_count: int) -> dict:
 
 async def generate_review(services: AppContainer, body: ReviewRequest) -> Review:
     async with services.session_factory() as session:
-        collect = _incident if body.kind == 'incident' else _inspection
-        title, state, evidence = await collect(session, body.source_id)
+        snapshots = None
+        if body.kind == 'incident':
+            title, state, evidence = await _incident(session, body.source_id)
+        else:
+            title, state, evidence, snapshots = await _inspection(session, body.source_id)
+        privacy = await ModelContext.inventory(session, snapshots)
     facts = {'title': title, 'state': state, 'kind': body.kind, 'evidence': [
         {'id': i, **entry.model_dump(mode='json')} for i, entry in enumerate(evidence, 1)
     ]}
-    answer = await _ask(services, Analysis, _REVIEW, body.focus, facts)
+    answer = await _ask(services, Analysis, _REVIEW, body.focus, facts, privacy)
     review = Review(kind=body.kind, source_id=body.source_id, title=title, state=state,
                     evidence=[item.model_dump(mode='json') for item in evidence],
                     **validated_analysis(answer, len(evidence)))

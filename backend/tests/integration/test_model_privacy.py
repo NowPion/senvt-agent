@@ -1,0 +1,197 @@
+"""Capture the actual LangChain inputs; no model, SSH peer or external service is needed."""
+from datetime import UTC
+import json
+import re
+from types import SimpleNamespace
+from uuid import uuid4
+
+from langchain_core.messages import AIMessage
+import pytest
+
+from app.agents.model import ModelBackend
+from app.approvals.models import ApprovalTicket
+from app.approvals.service import ApprovalService
+from app.assets.models import AssetHost, EnvironmentType
+from app.copilot.service import CopilotService
+from app.db import utcnow
+from app.gateway.host_tools import HostReadonlyToolset
+from app.incidents.models import Incident
+from app.operations.automation import daily
+from app.operations.automation.models import PlanRequest, ReviewRequest
+from app.operations.automation.service import generate_review, propose
+from app.operations.inspections.models import InspectionItem, InspectionRun
+from app.security.model_context import ModelContext
+
+
+class Capture:
+    def __init__(self):
+        self.requests = []
+        self.answers = []
+
+    def bind_tools(self, tools):
+        return self
+
+    def with_structured_output(self, schema, **options):
+        return self
+
+    async def ainvoke(self, messages):
+        self.requests.append([m.model_dump(mode='json') for m in messages])
+        return self.answers.pop(0)
+
+    def transcript(self, host):
+        text = json.dumps(self.requests, ensure_ascii=False)
+        for private in (host.name, host.ip, host.username, host.host_key_fingerprint, str(host.id),
+                        'pw-do-not-send', 'operator-private', 'probe.internal.invalid'):
+            assert private.lower() not in text.lower()
+        assert not re.search(r'\b39207\b', text.replace('RestartCount=39207', ''))
+        return text
+
+
+def call(name, **args):
+    return AIMessage(content='', tool_calls=[dict(name=name, args=args, id='request-' + name)])
+
+
+@pytest.fixture
+async def rig(db_session, session_factory, sample_prod_host, asset_service):
+    host = await db_session.get(AssetHost, sample_prod_host.id)
+    host.name, host.ip, host.username = '私有节点-Blue', 'Edge42.example.invalid', 'ssh_mgr17'
+    host.port, host.host_key_fingerprint = 39207, 'SHA256:private-fingerprint'
+    await db_session.commit()
+    model, executed = Capture(), []
+
+    def runner(host_id):
+        async def run(command):
+            executed.append((host_id, command))
+            return (f'{host.name} {host.username}@{host.ip.upper()}:{host.port} ssh_port={host.port} '
+                    f'{host.host_key_fingerprint} password=pw-do-not-send HTTP 503 cpu=22% :8080 '
+                    f'RestartCount={host.port} ssh://operator-private@other.invalid:40404')
+        return run
+
+    tools = HostReadonlyToolset(asset_service, runner_factory=runner)
+    service = CopilotService(settings=None, asset_service=asset_service, deployment_service=None,
+        approval_service=ApprovalService(signing_key='test'), executor=None, host_toolset=tools,
+        llm_factory=lambda: model, session_factory=session_factory, max_tool_calls=2)
+    return SimpleNamespace(host=host, model=model, executed=executed, copilot_service=service,
+                           tools=tools, session_factory=session_factory)
+
+
+@pytest.mark.parametrize('address', ['203.0.113.48', '2001:db8::51', 'Edge42.example.invalid'])
+async def test_chat_masks_clarification_tool_replay_summary_and_history_but_keeps_local_target(rig, db_session, address):
+    host, model, service = rig.host, rig.model, rig.copilot_service
+    host.ip = address
+    await db_session.commit()
+    chat = await service.create_session(db_session, host_id=host.id)
+    display = f'重启 biz-web（{host.name}）'
+    model.answers = [call('ask_user', question='要看哪个容器？'), call('host_network_ports'),
+                     call('propose_remediation_action', action_type='docker_restart_container',
+                          container_name='biz-web', display_command=display),
+                     AIMessage(content='已生成审批单'), AIMessage(content='上轮 HTTP 503')]
+    first = await service.send_message(db_session, chat.id, f'请查看{host.name}的容器及端口')
+    assert first.clarification
+    reply = await service.send_message(db_session, chat.id, f'biz-web，{host.username}@[{host.ip}]:{host.port}',
+                                       clarification_id=first.id)
+    assert rig.executed == [(host.id, 'ss -tulnp')]
+    ticket = await db_session.get(ApprovalTicket, reply.proposed_ticket.id)
+    assert ticket.action_payload['host_id'] == str(host.id) and ticket.display_command == display
+    assert reply.tool_runs[0].target_host_id == host.id and host.name in reply.tool_runs[0].output
+    await service.send_message(db_session, chat.id, '刚才的结果呢？')
+    transcript = model.transcript(host)
+    assert 'prod' in model.requests[0][0]['content'] and 'h1' in model.requests[0][0]['content']
+    assert '补充：biz-web' in transcript and 'cpu=22%' in transcript and ':8080' in transcript
+    summary = model.requests[-2]
+    assert [m['tool_call_id'] for m in summary if m['type'] == 'tool'] == [
+        'request-host_network_ports', 'request-propose_remediation_action']
+    assert any('RestartCount=39207' in m['content'] for m in summary if m['type'] == 'tool')
+    assert any('HTTP 503' in m['content'] for m in model.requests[-1] if m['type'] == 'ai')
+
+
+async def test_investigation_masks_plan_prior_observations_and_review(rig, db_session):
+    host, model, service = rig.host, rig.model, rig.copilot_service
+    chat = await service.create_session(db_session, host_id=host.id)
+    model.answers = [dict(steps=[dict(role='host', objective='检查端口'),
+                                 dict(role='docker', objective='检查容器', depends_on=['host'])]),
+                     call('host_network_ports'), AIMessage(content='完成'),
+                     call('docker_ps_inspect'), AIMessage(content='完成'),
+                     dict(summary='容器异常', evidence_ids=[1, 2])]
+    reply = await service.send_message(db_session, chat.id, f'综合排查 {host.name} 和 {host.ip}')
+    assert reply.task.status == 'completed' and reply.task.evidence_ids == [1, 2]
+    model.transcript(host)
+    assert 'HTTP 503' in model.requests[3][-1]['content'] and 'HTTP 503' in model.requests[-1][-1]['content']
+    assert [key for key, _ in rig.executed] == [host.id, host.id]
+
+
+async def test_diagnosis_masks_alerts_diffs_tool_arguments_and_planner_retry_then_binds_locally(rig):
+    host, model = rig.host, rig.model
+    backend = ModelBackend(model, rig.session_factory, None, rig.tools, 1)
+    state = dict(title=f'{host.name} 失联', host_id=str(host.id), env='prod',
+                 healthcheck_url='https://probe.internal.invalid/status?token=pw-do-not-send',
+                 recent_deploy_diffs=[dict(version=22, note=f'{host.username}@{host.ip}:{host.port}')],
+                 alert_context={'raw_alerts': [{'labels': {'instance': f'{host.ip}:9100', 'alertname': 'HighCPU',
+                                                            'senvt_host_id': str(host.id)},
+                                                'generatorURL': 'https://probe.internal.invalid/dashboard',
+                                                'ssh_port': host.port, 'password': 'pw-do-not-send'}]})
+    plan = dict(rca=dict(summary='异常', root_cause='进程退出', confidence=0.8), requires_mutation=True,
+                action=dict(action_type='docker_restart_container', params=dict(container_name='biz-web'),
+                            display_command='docker restart biz-web'))
+    model.answers = [dict(need_more_evidence=True, dispatch_specialists=['host']),
+                     call('docker_logs_stats', container_name=host.username, tail=22),
+                     dict(agent_role='host', tool_name='logs', summary='HTTP 503'), None,
+                     AIMessage(content=json.dumps(plan))]
+    assert (await backend.triage(state)).dispatch_specialists == ['host']
+    evidence = await backend.specialist('host', state)
+    assert rig.executed == [(host.id, 'docker logs --tail 22 ssh_mgr17')]
+    proposal = await backend.planner(dict(state, evidences=[evidence.model_dump()], rejection_guidance=host.name))
+    transcript = model.transcript(host)
+    assert 'HighCPU' in transcript and 'HTTP 503' in model.requests[-1][1]['content']
+    assert proposal.action.host_id == host.id and proposal.action.params == {'container_name': 'biz-web'}
+
+
+def test_replay_retains_business_identifiers_counters_and_non_ssh_ports():
+    host = AssetHost(id=uuid4(), name='edge', username='ops', ip='203.0.113.3', port=22, secret_id=uuid4())
+    context = ModelContext([host])
+    output = context.text('ops@203.0.113.3:22 edge ops-worker edge-api 0.0.0.0:8080 CPU=22% 12:22:01 '
+                          'SSH_CONNECTION=192.0.2.9 50100 203.0.113.3 22 HTTP 502')
+    assert 'ops@' not in output and '203.0.113.3' not in output and '192.0.2.9' not in output
+    assert 'ops-worker edge-api 0.0.0.0:8080 CPU=22% 12:22:01' in output and 'HTTP 502' in output
+    args = {'code': 'edge', 'port': 22, 'limit': 22, 'query': {'user': 'ops', 'port': 8080}}
+    replay = context.data(args)
+    assert replay['code'] != 'edge' and replay['query']['user'] != 'ops' and replay['port'] != 22
+    assert replay['limit'] == 22 and replay['query']['port'] == 8080 and args['port'] == 22
+
+
+async def test_automation_same_name_in_two_environments_does_not_alias_only_the_first(rig, db_session):
+    host, model = rig.host, rig.model
+    db_session.add(AssetHost(name=host.name, env=EnvironmentType.STAGING, username='other', ip='192.0.2.18',
+                            port=22, auth_type='password', secret_id=host.secret_id, host_key_fingerprint='other',
+                            use_sudo=False))
+    await db_session.commit()
+    model.answers = [dict(targets=['h1', 'h2'], summary='检查两台主机')]
+    plan = await propose(rig, PlanRequest(instruction=f'检查所有叫{host.name}的主机'))
+    instruction = model.requests[0][1]['content'].splitlines()[0]
+    assert 'h1' in instruction and 'h2' in instruction and host.name not in instruction
+    assert {target.env for target in plan.targets} == {EnvironmentType.PROD, EnvironmentType.STAGING}
+
+
+async def test_automation_aliases_named_targets_but_keeps_confirmation_and_historical_evidence_local(rig, db_session):
+    host, model = rig.host, rig.model
+    review = dict(summary='需核实', analysis='磁盘不足', next_steps=[], unknowns=[], evidence_ids=[1])
+    model.answers = [dict(targets=['h1'], summary='检查主机'), review, review, review]
+    plan = await propose(rig, PlanRequest(instruction=f'只检查{host.name}的磁盘'))
+    assert plan.targets[0].id == host.id and plan.targets[0].identifier == f'{host.username}@{host.ip}:{host.port}'
+    assert '要求：只检查h1的磁盘' in model.requests[0][1]['content']
+    case = Incident(title=f'{host.name} 采集失联', host_id=host.id, source='monitor')
+    run = InspectionRun(status='completed', thresholds={})
+    db_session.add_all([run, case])
+    await db_session.flush()
+    db_session.add(InspectionItem(run_id=run.id, position=0, kind='host', target_id=uuid4(),
+        name='retired-vps', status='warning', summary='磁盘告警', metrics={'disk_pct': 92}))
+    await db_session.commit()
+    result = await generate_review(rig, ReviewRequest(kind='inspection', source_id=run.id))
+    assert 'retired-vps' in result.evidence[0]['text']
+    result = await generate_review(rig, ReviewRequest(kind='incident', source_id=case.id, focus=host.ip))
+    assert host.name in result.title
+    report = await daily.generate(rig, daily.Day(day=utcnow().astimezone(UTC).date(), timezone='UTC'))
+    assert any(host.name in row['text'] for row in report.facts['evidence'])
+    text = model.transcript(host)
+    assert 'retired-vps' not in text and '92' in model.requests[1][1]['content']
+    assert all('采集失联' in request[1]['content'] for request in model.requests[2:])
