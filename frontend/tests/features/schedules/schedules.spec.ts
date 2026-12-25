@@ -242,7 +242,7 @@ describe('定时任务中心', () => {
     await button('保存任务').trigger('click');
     await flushPromises();
     expect(api.createSchedule).toHaveBeenCalledWith(expect.objectContaining({
-      kind: 'backup', backup: { database_id: 'db-1', replica_directory: '/mnt/offsite/senvt' },
+      kind: 'backup', backup: { mode: 'archive', database_id: 'db-1', replica_directory: '/mnt/offsite/senvt' },
     }));
   });
 
@@ -264,6 +264,54 @@ describe('定时任务中心', () => {
     expect(button('保存任务').element.disabled).toBe(true);
     await target.setValue('');
     expect(button('保存任务').element.disabled).toBe(false);
+  });
+
+  it('saves the selected SQL mode and only describes a temporary container for restore', async () => {
+    await openPage();
+    await button('新建任务').trigger('click');
+    await button('数据库备份').trigger('click');
+    const mode = wrapper.get<HTMLSelectElement>('select[aria-label="备份模式"]');
+    expect(mode.element.value).toBe('archive');
+    expect(wrapper.get('#backup-mode-hint').text()).toMatch(/解码.*不新建容器/);
+    await mode.setValue('restore');
+    expect(wrapper.get('#backup-mode-hint').text()).toMatch(/断网.*临时.*还原/);
+    await mode.setValue('sql');
+    expect(wrapper.get('#backup-mode-hint').text()).toMatch(/psql.*不.*还原/);
+    await wrapper.get('input[aria-label="任务名称"]').setValue('导出数据');
+    await button('保存任务').trigger('click');
+    expect(api.createSchedule).toHaveBeenCalledWith(expect.objectContaining({
+      backup: { database_id: null, mode: 'sql', replica_directory: null },
+    }));
+  });
+
+  it('keeps historical checks distinct from the current mode, including failed runs', async () => {
+    const backup = { database_id: null, database_name: null, database: null, replica_directory: null, mode: 'restore' as const };
+    const completed: ScheduleRun = { ...run, kind: 'backup', status: 'completed', message: '已执行',
+      report_id: null, generated: true, verified: true, finished_at: timestamp };
+    vi.mocked(api.listSchedules).mockResolvedValue({ schedules: [
+      { ...paused, kind: 'backup', inspection: null, retention: 3, backup },
+    ], runs: [
+      { ...completed, mode: 'sql' },
+      { ...completed, id: 'archive', mode: 'archive' },
+      { ...completed, id: 'broken', mode: 'archive', verified: false, status: 'failed' },
+      { ...completed, id: 'legacy' },
+    ] });
+    await openPage();
+    const [sql, archive, broken, legacy] = wrapper.findAll('.history-list li');
+    expect(sql.text()).toContain('SQL 导出检查通过');
+    expect(archive.text()).toContain('归档解码通过');
+    expect(sql.text() + archive.text()).not.toMatch(/还原通过|严重问题/);
+    expect(broken.text()).toMatch(/严重问题.*文件已生成.*归档解码未通过/);
+    expect(legacy.text()).toContain('隔离还原通过');
+    expect(wrapper.get('article').text()).toContain('隔离还原');
+    await button('编辑').trigger('click');
+    const mode = wrapper.get<HTMLSelectElement>('select[aria-label="备份模式"]');
+    expect(mode.element.value).toBe('restore');
+    await mode.setValue('archive');
+    await button('保存任务').trigger('click');
+    expect(api.updateSchedule).toHaveBeenCalledWith('s1', expect.objectContaining({
+      backup: { database_id: null, mode: 'archive', replica_directory: null },
+    }));
   });
 
   it('shows file generation separately from a failed restore verification', async () => {
@@ -290,7 +338,7 @@ describe('定时任务中心', () => {
     await flushPromises();
     expect(api.createSchedule).toHaveBeenCalledWith(expect.objectContaining({
       name: '凌晨备份', kind: 'backup', retention: 4, inspection: null,
-      backup: { database_id: null, replica_directory: null },
+      backup: { mode: 'archive', database_id: null, replica_directory: null },
     }));
   });
 });

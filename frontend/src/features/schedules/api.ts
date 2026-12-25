@@ -9,7 +9,10 @@ export type ScheduleRule = {
   | { frequency: 'weekly'; at: string; weekday: number }
 );
 
+export type BackupMode = 'archive' | 'sql' | 'restore';
+
 export interface ScheduleBackupInput {
+  mode?: BackupMode;
   database_id: string | null;
   replica_directory: string | null;
 }
@@ -49,6 +52,7 @@ export interface ScheduleRun {
   message: string;
   report_id: string | null;
   backup_path: string | null;
+  mode?: BackupMode | null;
   generated: boolean | null;
   verified: boolean | null;
   replica_verified: boolean | null;

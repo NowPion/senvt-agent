@@ -8,7 +8,7 @@ from app.operations.schedules import backup
 
 
 @pytest.mark.parametrize('failure', ['kill', 'wait'])
-async def test_cancelled_archive_listing_survives_cleanup_errors(monkeypatch, tmp_path, caplog, failure):
+async def test_cancelled_archive_decode_survives_cleanup_errors(monkeypatch, tmp_path, caplog, failure):
     started = asyncio.Event()
 
     async def wait():
@@ -24,7 +24,7 @@ async def test_cancelled_archive_listing_survives_cleanup_errors(monkeypatch, tm
         process.kill.side_effect = OSError('private kill details')
     monkeypatch.setattr(backup.shutil, 'which', lambda _: 'pg_restore')
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
-    task = asyncio.create_task(backup._verify_archive(tmp_path / 'file.dump'))
+    task = asyncio.create_task(backup._verify_archive(tmp_path / 'file.dump', {}))
     await asyncio.wait_for(started.wait(), 2)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -49,7 +49,7 @@ async def test_docker_input_failure_closes_pipe_and_reaps_process(monkeypatch, t
     process = SimpleNamespace(stdin=pipe, returncode=None, kill=Mock(), wait=AsyncMock(return_value=-1))
     monkeypatch.setattr(backup.shutil, 'which', lambda _: 'docker')
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
-    task = asyncio.create_task(backup._docker(['exec', '-i', 'test'], input_file=archive, timeout=0.1))
+    task = asyncio.create_task(backup._docker(['exec', '-i', 'test'], client=['docker'], input_file=archive, timeout=0.1))
     try:
         if failure == 'cancel':
             await asyncio.wait_for(entered.wait(), 2)
@@ -66,15 +66,15 @@ async def test_docker_input_failure_closes_pipe_and_reaps_process(monkeypatch, t
     process.wait.assert_awaited_once_with()
 
 
-async def test_interrupted_docker_listing_removes_its_own_container(monkeypatch, tmp_path):
-    docker = AsyncMock(side_effect=[TimeoutError(), 0])
-    monkeypatch.setattr(backup.shutil, 'which', lambda tool: 'docker' if tool == 'docker' else None)
+async def test_interrupted_decode_does_not_remove_reused_container(monkeypatch, tmp_path):
+    docker = AsyncMock(side_effect=TimeoutError())
+    monkeypatch.setattr(backup.shutil, 'which', lambda tool: None)
     monkeypatch.setattr(backup, '_docker', docker)
+    container = backup._Container(['docker'], 'a' * 64, '5432')
     with pytest.raises(TimeoutError):
-        await backup._verify_archive(tmp_path / 'file.dump')
-    run, cleanup = [call.args[0] for call in docker.await_args_list]
-    assert 'pg_restore' in run and '--list' in run
-    assert cleanup == ['rm', '--force', run[run.index('--name') + 1]]
+        await backup._verify_archive(tmp_path / 'file.dump', {}, container)
+    command, = [call.args[0] for call in docker.await_args_list]
+    assert command == ['exec', '-i', container.id, 'pg_restore', '--file=-']
 
 
 @pytest.mark.parametrize('cleanup', [1, OSError('private cleanup details')])
@@ -92,13 +92,13 @@ async def test_docker_restore_requires_cleanup_and_preserves_cancellation(monkey
             raise asyncio.CancelledError
         return 0
 
-    monkeypatch.setattr(backup.shutil, 'which', lambda tool: 'docker' if tool == 'docker' else None)
+    monkeypatch.setattr(backup, '_docker_client', AsyncMock(return_value=['docker']))
     monkeypatch.setattr(backup, '_docker', docker)
     if cancel:
         with pytest.raises(asyncio.CancelledError):
-            await backup._verify_archive(tmp_path / 'file.dump')
+            await backup._restore_archive(tmp_path / 'file.dump')
     else:
-        verified, details = await backup._verify_archive(tmp_path / 'file.dump')
+        verified, details = await backup._restore_archive(tmp_path / 'file.dump')
         assert not verified and '清理失败' in details and 'private' not in details
     run = next(command for command in calls if '--detach' in command)
     assert calls[-1] == ['rm', '--force', run[run.index('--name') + 1]]

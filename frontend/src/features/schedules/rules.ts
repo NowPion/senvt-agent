@@ -1,5 +1,11 @@
 import type { HostGate, InspectionRequest } from '../inspections/types';
-import type { ScheduleRule } from './api';
+import type { BackupMode, ScheduleRule } from './api';
+
+export const backupChecks: Record<BackupMode, string> = {
+  archive: '归档解码',
+  sql: 'SQL 导出检查',
+  restore: '隔离还原',
+};
 
 export const hostGateLabels: Record<HostGate, string> = {
   all_ok: '全部主机正常才继续',

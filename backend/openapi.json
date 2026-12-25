@@ -6528,6 +6528,16 @@
       },
       "BackupInput": {
         "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "archive",
+              "sql",
+              "restore"
+            ],
+            "title": "Mode",
+            "default": "archive"
+          },
           "database_id": {
             "anyOf": [
               {
@@ -6559,6 +6569,16 @@
       },
       "BackupRead": {
         "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "archive",
+              "sql",
+              "restore"
+            ],
+            "title": "Mode",
+            "default": "archive"
+          },
           "database_id": {
             "anyOf": [
               {
@@ -6606,12 +6626,6 @@
           }
         },
         "type": "object",
-        "required": [
-          "database_id",
-          "database_name",
-          "database",
-          "replica_directory"
-        ],
         "title": "BackupRead"
       },
       "CatalogItem": {
@@ -13036,6 +13050,22 @@
               }
             ],
             "title": "Backup Path"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "archive",
+                  "sql",
+                  "restore"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
           },
           "generated": {
             "anyOf": [

@@ -23,7 +23,7 @@ async def test_rotation_counts_only_fully_verified_archives(tmp_path, monkeypatc
         stdout.write(next(payloads))
         return SimpleNamespace(wait=AsyncMock(return_value=0))
 
-    async def verify(path):
+    async def verify(path, *_args):
         passed = failure != 'restore' or path.read_bytes() != b'PGDMP-B'
         return passed, '校验结果'
 

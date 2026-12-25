@@ -124,7 +124,7 @@ async def collect(session: AsyncSession, scope: Day) -> Facts:
 
     run, proof = ScheduleRun, ScheduleRunResult
     for kind, label in [('inspection', '巡检任务'), ('backup', '备份任务')]:
-        tasks = select(run.created_at, run.finished_at, run.status, run.name, proof.generated, proof.verified,
+        tasks = select(run.created_at, run.finished_at, run.status, run.name, proof.mode, proof.generated, proof.verified,
                        proof.replica_verified).outerjoin(proof, proof.run_id == run.id).where(
                            run.kind == kind, within(run.created_at))
         for row in await entries(label, tasks, run.created_at, run.id):
@@ -132,11 +132,12 @@ async def collect(session: AsyncSession, scope: Day) -> Facts:
             status = _STATUS[row.status] if finished else '截止时未结束'
             if kind == 'backup' and finished:
                 if row.generated is None:
-                    status += ' · 无还原记录'
+                    status += ' · 无校验记录'
                 elif not row.generated:
-                    status += ' · 未生成归档'
+                    status += ' · 未生成备份文件'
                 else:
-                    status += ' · 已生成归档 · ' + ('还原通过' if row.verified else '还原未通过')
+                    check = {'archive': '归档解码', 'sql': 'SQL 导出检查', 'restore': '隔离还原'}[row.mode]
+                    status += f' · 已生成文件 · {check}' + ('通过' if row.verified else '未通过')
                 if row.replica_verified is not None:
                     status += ' · ' + ('副本通过' if row.replica_verified else '副本未通过')
             add(row.created_at, f'{label} · {row.name} · {status}')

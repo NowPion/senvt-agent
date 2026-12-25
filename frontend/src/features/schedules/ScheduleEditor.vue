@@ -3,8 +3,8 @@ import { computed, onMounted, ref, shallowRef, watch } from 'vue';
 import { api } from '../../app/api';
 import type { HostGate, InspectionRequest } from '../inspections/types';
 import type { DatabaseProfile } from '../databases/api';
-import type { Schedule, ScheduleInput, ScheduleRule } from './api';
-import { hostGateLabels, weekdays } from './rules';
+import type { BackupMode, Schedule, ScheduleInput, ScheduleRule } from './api';
+import { backupChecks, hostGateLabels, weekdays } from './rules';
 
 const props = defineProps<{
   initial?: Schedule;
@@ -31,6 +31,7 @@ const minutes = ref(rule?.frequency === 'interval' ? rule.minutes : 30);
 const timezone = ref(rule?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'Asia/Shanghai');
 const zones = [...new Set([timezone.value, 'Asia/Shanghai', 'UTC', ...(Intl.supportedValuesOf?.('timeZone') ?? [])])];
 const retention = ref(original?.retention ?? 7);
+const backupMode = ref<BackupMode>(original?.backup?.mode ?? 'archive');
 const backupDatabaseId = ref(original?.backup?.database_id ?? '');
 const replicaDirectory = ref(original?.backup?.replica_directory ?? '');
 const databases = shallowRef<DatabaseProfile[]>([]);
@@ -112,6 +113,7 @@ function save() {
     } : null,
     retention: kind.value === 'backup' ? retention.value : null,
     backup: kind.value === 'backup' ? {
+      mode: backupMode.value,
       database_id: backupDatabaseId.value || null,
       replica_directory: replicaDirectory.value.trim() || null,
     } : null,
@@ -226,16 +228,29 @@ onMounted(() => {
             </select>
           </label>
           <p v-if="databaseLoadError" role="alert" class="text-[var(--warning)]">{{ databaseLoadError }} <el-button link type="primary" @click="loadDatabases">重试</el-button></p>
+          <label class="field">备份模式
+            <select v-model="backupMode" aria-label="备份模式" aria-describedby="backup-mode-hint">
+              <option v-for="(label, mode) in backupChecks" :key="mode" :value="mode">
+                {{ label }}（{{ mode === 'sql' ? '.sql' : '.dump' }}）
+              </option>
+            </select>
+          </label>
+          <p id="backup-mode-hint" class="muted" role="status">
+            <template v-if="backupMode === 'archive'">用 pg_restore 完整解码归档，不新建容器，也不执行还原。</template>
+            <template v-else-if="backupMode === 'sql'">导出可用 psql 导入的 SQL 脚本，只检查导出结果和文件首尾，不新建容器，也不执行还原。</template>
+            <template v-else>每次都会启动断网的临时 PostgreSQL 容器，完整还原归档并读取表数据，再移除容器。需要本机 Docker。</template>
+          </p>
           <label class="field">异地副本目录（可选）
             <input v-model="replicaDirectory" type="text" aria-label="异地副本目录" maxlength="4096"
                    placeholder="后端可访问的已挂载本机目录" autocomplete="off" />
           </label>
-          <label class="field">保留最近几份（1–90）
+          <label class="field">每种模式保留最近几份（1–90）
             <input v-model.number="retention" type="number" aria-label="保留份数" min="1" max="90" required />
           </label>
           <div class="hint space-y-1">
             <p>仅支持直连 PostgreSQL，SSH 内网和容器连接无法用于本机备份。不选时沿用控制台数据库。凭据只从受管连接读取，不写入任务。</p>
-            <p>先校验归档，再用无网络、无端口、无卷挂载的临时 PostgreSQL 容器还原，并读取恢复库中的表数据。验证通过后才轮换最后有效备份。</p>
+            <p>优先使用本机 PostgreSQL 客户端。缺少工具时，仅对本机回环地址复用发布端口匹配的运行中 PostgreSQL 容器。</p>
+            <p>所选检查和已配置的副本校验都通过后，才清理同一模式的旧备份。切换模式不会删除其他模式的文件。</p>
             <p>文件保存在后端用户的 <span class="mono">~/.senvt-agent/backups/</span>。异地目录可在此设置，也可由后端环境变量 <span class="mono">SENVT_BACKUP_REPLICA_DIR</span> 提供默认值；复制后会校验 SHA-256。</p>
             <p>备份文件未额外加密，请妥善保管，并单独保存控制台的主加密密钥。</p>
           </div>

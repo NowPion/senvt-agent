@@ -72,6 +72,26 @@ async def test_legacy_cluster_audit_has_no_invented_outcome(session_factory):
             assert tuple(row) == (True, None)
 
 
+async def test_legacy_jobs_stop_creating_containers_but_keep_prior_restore_evidence(session_factory):
+    async with empty_database(session_factory) as engine:
+        await migrate(engine, '0003_cluster_outcomes')
+        async with engine.begin() as conn:
+            await conn.execute(text("""INSERT INTO schedules (id, created_at, name, kind, rule)
+                VALUES (gen_random_uuid(), now(), 'existing', 'backup', '{}')"""))
+            await conn.execute(text('INSERT INTO schedule_backups (id, created_at, schedule_id) '
+                                    'SELECT gen_random_uuid(), now(), id FROM schedules'))
+            await conn.execute(text("""INSERT INTO schedule_runs
+                (id, created_at, schedule_id, name, kind, timezone, trigger, status, message)
+                SELECT gen_random_uuid(), now(), id, name, kind, 'UTC', 'timer', 'completed', 'ok' FROM schedules"""))
+            await conn.execute(text("""INSERT INTO schedule_run_results
+                (id, created_at, run_id, generated, verified, details)
+                SELECT gen_random_uuid(), now(), id, true, true, 'ok' FROM schedule_runs"""))
+        await migrate(engine)
+        async with engine.connect() as conn:
+            assert await conn.scalar(text('SELECT mode FROM schedule_backups')) == 'archive'
+            assert await conn.scalar(text('SELECT mode FROM schedule_run_results')) == 'restore'
+
+
 async def test_incompatible_unversioned_table_is_not_silently_adopted(session_factory):
     async with empty_database(session_factory) as engine:
         async with engine.begin() as conn:

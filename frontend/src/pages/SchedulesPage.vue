@@ -7,7 +7,7 @@ import { ApiError } from '../shared/api/http';
 import AppIcon from '../shared/AppIcon.vue';
 import ScheduleEditor from '../features/schedules/ScheduleEditor.vue';
 import type { Schedule, ScheduleInput, SchedulePage, ScheduleRun } from '../features/schedules/api';
-import { consumeDraft, describeInspection, describeRule, inZone } from '../features/schedules/rules';
+import { backupChecks, consumeDraft, describeInspection, describeRule, inZone } from '../features/schedules/rules';
 import type { InspectionRequest } from '../features/inspections/types';
 
 const route = useRoute();
@@ -31,7 +31,7 @@ const active = computed(() => new Map(page.value?.runs.filter((run) => ['running
 function hasSeriousProblem(run: ScheduleRun): boolean {
   return run.status === 'failed' || run.status === 'interrupted' ||
     (run.kind === 'backup' && run.status === 'completed' &&
-      (run.verified !== true || run.replica_verified === false));
+      (run.generated !== true || run.verified !== true || run.replica_verified === false));
 }
 
 const statuses: Record<ScheduleRun['status'], string> = {
@@ -194,7 +194,7 @@ onUnmounted(() => {
         <div v-if="!page" class="empty-state" role="status">{{ loading ? '正在加载…' : '请刷新任务列表' }}</div>
         <div v-else-if="!page.schedules.length" class="empty-state space-y-3">
           <h2 class="font-semibold text-base">还没有定时任务</h2>
-          <p>为选定的主机和应用安排巡检，或定期备份控制台数据库。</p>
+          <p>为选定的主机和应用安排巡检，或定期备份 PostgreSQL 数据库。</p>
           <el-button type="primary" @click="edit()">创建第一个任务</el-button>
         </div>
         <article v-for="task in page?.schedules" :key="task.id" class="entry space-y-3">
@@ -202,7 +202,10 @@ onUnmounted(() => {
             <div>
               <h3 class="font-semibold text-base">{{ task.name }}</h3>
               <p v-if="task.inspection" class="muted mt-1">{{ describeInspection(task.inspection) }}</p>
-              <p v-else class="muted mt-1">{{ task.backup?.database_name ? `${task.backup.database_name} · ${task.backup.database}` : '控制台数据库' }}备份，保留 {{ task.retention }} 份{{ task.backup?.replica_directory ? '，配置了异地副本' : '' }}</p>
+              <p v-else class="muted mt-1">
+                {{ task.backup?.database_name ? `${task.backup.database_name} · ${task.backup.database}` : '控制台数据库' }} ·
+                {{ backupChecks[task.backup?.mode ?? 'archive'] }}，保留 {{ task.retention }} 份{{ task.backup?.replica_directory ? '，配置了异地副本' : '' }}
+              </p>
             </div>
             <el-tag :type="active.has(task.id) ? 'primary' : task.enabled ? 'success' : 'info'">
               {{ active.has(task.id) ? statuses[active.get(task.id)!] : task.enabled ? '已启用' : '已暂停' }}
@@ -244,10 +247,13 @@ onUnmounted(() => {
               </div>
               <p class="muted text-[13px]">{{ run.trigger === 'timer' ? '定时' : '手动' }} · {{ run.finished_at ? '结束' : run.started_at ? '开始' : '排队' }}于 {{ inZone(run.finished_at || run.started_at || run.created_at, run.timezone) }} {{ run.timezone }}</p>
               <p>{{ run.message }}</p>
-              <p v-if="run.kind === 'backup' && run.status === 'completed'" class="text-sm"
+              <p v-if="run.kind === 'backup' && run.mode && (run.status === 'queued' || run.status === 'running')" class="muted text-sm">
+                备份模式：{{ backupChecks[run.mode] }}
+              </p>
+              <p v-if="run.kind === 'backup' && (run.status === 'completed' || run.status === 'failed' || run.status === 'interrupted')" class="text-sm"
                  :class="hasSeriousProblem(run) ? 'text-[var(--danger)]' : 'text-[var(--success)]'">
                 文件{{ run.generated === null ? '状态未知' : run.generated ? '已生成' : '未生成' }} ·
-                隔离还原{{ run.verified === null ? '未核验' : run.verified ? '通过' : '未通过' }} ·
+                {{ backupChecks[run.mode ?? 'restore'] }}{{ !run.generated || run.verified === null ? '未核验' : run.verified ? '通过' : '未通过' }} ·
                 异地副本{{ run.replica_verified === null ? '未配置或旧记录' : run.replica_verified ? '已校验' : '未校验或失败' }}
               </p>
               <p v-if="run.kind === 'backup' && run.verification_details && run.verification_details !== run.message" class="muted text-sm">{{ run.verification_details }}</p>
@@ -259,8 +265,9 @@ onUnmounted(() => {
         </section>
         <details class="panel restore">
           <summary class="font-semibold">如何恢复 PostgreSQL 备份？</summary>
-          <p>在后端所在电脑上按执行记录查找 .dump 文件。历史路径可能已因保留策略失效。</p>
-          <p>先准备空的 PostgreSQL 数据库，用 pg_restore 选择该文件和空库作为目标，或在 pgAdmin 中选择「恢复」并指定自定义格式。</p>
+          <p>在后端所在电脑上按执行记录查找文件。历史路径可能已因保留策略失效。先准备独立的 PostgreSQL 空库。</p>
+          <p>对于 .sql 文件，用 psql 连接空库并通过 -f 导入脚本，建议加上 -X -v ON_ERROR_STOP=1。</p>
+          <p>对于 .dump 文件，用 pg_restore 将归档还原到空库，或在 pgAdmin 中选择「恢复」并指定自定义格式。解码通过不代表已验证还原。</p>
           <p>核对数据后再切换业务连接。恢复控制台时，请使用原主加密密钥并检查启用的定时任务。避免覆盖正在使用的数据库。</p>
         </details>
       </div>

@@ -9,6 +9,7 @@ from app.operations.schedules.rules import Rule
 from app.security.vault import scrub_sensitive_text
 
 Kind = Literal['inspection', 'backup']
+BackupMode = Literal['archive', 'sql', 'restore']
 
 
 class Switch(BaseModel):
@@ -18,6 +19,7 @@ class Switch(BaseModel):
 
 class BackupInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    mode: BackupMode = 'archive'
     database_id: UUID | None = None
     replica_directory: str | None = Field(default=None, max_length=4096)
 
@@ -34,10 +36,12 @@ class BackupInput(BaseModel):
 
 
 class BackupRead(BaseModel):
-    database_id: UUID | None
-    database_name: str | None
-    database: str | None
-    replica_directory: str | None
+    model_config = ConfigDict(from_attributes=True)
+    mode: BackupMode = 'archive'
+    database_id: UUID | None = None
+    database_name: str | None = None
+    database: str | None = None
+    replica_directory: str | None = None
 
 
 class ScheduleInput(Switch):
@@ -62,7 +66,7 @@ class ScheduleInput(Switch):
             if self.inspection is None or self.retention is not None or self.backup is not None:
                 raise ValueError('巡检任务只接受巡检目标和阈值')
         elif self.inspection is not None or self.retention is None:
-            raise ValueError('备份任务只接受备份数据库、异地目录和保留份数')
+            raise ValueError('备份任务只接受备份模式、数据库、异地目录和保留份数')
         return self
 
 
@@ -94,6 +98,7 @@ class RunRead(BaseModel):
     message: str
     report_id: UUID | None
     backup_path: str | None
+    mode: BackupMode | None = None
     generated: bool | None = None
     verified: bool | None = None
     replica_verified: bool | None = None

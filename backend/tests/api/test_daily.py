@@ -55,6 +55,20 @@ async def test_calendar_boundaries_and_unverified_backups_are_reported_without_a
     assert (await client.get(BASE + '/daily', params={**DAY, 'timezone': 'Bad/Zone'})).status_code == 422
 
 
+@pytest.mark.parametrize('mode,label', [('archive', '归档解码通过'), ('sql', 'SQL 导出检查通过')])
+async def test_daily_does_not_claim_a_dry_check_restored_the_database(reporting, db_session, mode, label):
+    client, _ = reporting
+    run = ScheduleRun(schedule_id=uuid4(), kind='backup', name='测试库', trigger='timer', status='completed',
+                      created_at=START, finished_at=START + timedelta(minutes=1), timezone='UTC', message='检查完成')
+    db_session.add(run)
+    await db_session.flush()
+    db_session.add(ScheduleRunResult(run_id=run.id, generated=True, verified=True, mode=mode,
+                                     replica_verified=None, details='检查完成'))
+    await db_session.commit()
+    result = await client.get(BASE + '/daily', params=DAY)
+    assert label in result.text and '还原通过' not in result.text
+
+
 async def test_daily_does_not_report_unconfirmed_changes_as_failures(reporting, db_session):
     client, _ = reporting
     for state in ('submitted', 'unconfirmed'):

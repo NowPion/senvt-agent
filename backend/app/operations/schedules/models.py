@@ -41,6 +41,7 @@ class ScheduleRun(Record):
 
 class ScheduleBackup(Record):
     __tablename__ = 'schedule_backups'
+    mode: Mapped[str] = mapped_column(server_default='archive')
     schedule_id: Mapped[UUID] = mapped_column(ForeignKey('schedules.id', ondelete='CASCADE'), unique=True)
     database_id: Mapped[UUID | None]
     database_name: Mapped[str | None]
@@ -51,6 +52,7 @@ class ScheduleBackup(Record):
 
 class ScheduleRunResult(Record):
     __tablename__ = 'schedule_run_results'
+    mode: Mapped[str] = mapped_column(server_default='restore')
     run_id: Mapped[UUID] = mapped_column(ForeignKey('schedule_runs.id', ondelete='CASCADE'), unique=True)
     generated: Mapped[bool]
     verified: Mapped[bool]

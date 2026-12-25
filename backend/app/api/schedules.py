@@ -11,8 +11,8 @@ from app.db import utcnow
 from app.operations.databases.models import DatabaseConnection
 from app.operations.schedules.models import Schedule, ScheduleBackup, ScheduleRun, ScheduleRunResult
 from app.operations.schedules.rules import next_time
-from app.operations.schedules.schemas import BackupRead, RunRead, ScheduleInput, SchedulePage, ScheduleRead, Switch
-from app.operations.schedules.service import ACTIVE, RUN_ORDER, backup_identity, new_run
+from app.operations.schedules.schemas import BackupMode, BackupRead, RunRead, ScheduleInput, SchedulePage, ScheduleRead, Switch
+from app.operations.schedules.service import ACTIVE, RUN_ORDER, backup_identity, backup_mode, new_run
 
 
 class ScheduleRoute(APIRoute):
@@ -31,6 +31,7 @@ class ScheduleRoute(APIRoute):
                     'rule': '请检查执行时间、星期、间隔和时区是否有效',
                     'inspection': '请选择 1–100 个不重复的目标并检查阈值。先主机后应用需同时选择主机、应用和主机门槛',
                     'retention': '请设置保留 1–90 份备份',
+                    'backup': '请检查备份模式、数据库和异地副本目录',
                 }.get(field, '任务参数无效，请检查任务类型和设置')
                 raise HTTPException(422, message) from None
 
@@ -81,16 +82,24 @@ async def _configure(session: AsyncSession, task: Schedule, body: ScheduleInput)
         await _check_retained_backup(session, task.id)
     elif body.kind == 'backup':
         await session.flush()
-        database = await _direct_database(session, body.backup.database_id) if body.backup.database_id else None
         config = await session.scalar(select(ScheduleBackup).where(ScheduleBackup.schedule_id == task.id))
         if config is None:
-            config = ScheduleBackup(schedule_id=task.id)
+            config = ScheduleBackup(schedule_id=task.id, mode=body.backup.mode)
             session.add(config)
-        config.database_id = body.backup.database_id
-        config.database_name = database.name if database else None
-        config.database = database.database if database else None
-        config.target_identity = backup_identity(database) if database else None
-        config.replica_directory = body.backup.replica_directory
+        # Omission by a legacy client is not a request to change mode or revert to the console database.
+        fields = body.backup.model_fields_set
+        if 'mode' in fields:
+            config.mode = body.backup.mode
+        if 'database_id' in fields:
+            database = await _direct_database(session, body.backup.database_id) if body.backup.database_id else None
+            config.database_id = body.backup.database_id
+            config.database_name = database.name if database else None
+            config.database = database.database if database else None
+            config.target_identity = backup_identity(database) if database else None
+        elif config.database_id is not None:
+            await _direct_database(session, config.database_id)
+        if 'replica_directory' in fields:
+            config.replica_directory = body.backup.replica_directory
 
 
 async def _schedule_reads(session: AsyncSession, tasks: list[Schedule]) -> list[ScheduleRead]:
@@ -100,20 +109,17 @@ async def _schedule_reads(session: AsyncSession, tasks: list[Schedule]) -> list[
     return [ScheduleRead.model_validate({
         'id': task.id, 'name': task.name, 'kind': task.kind, 'rule': task.rule, 'enabled': task.enabled,
         'inspection': task.inspection, 'retention': task.retention, 'next_run_at': task.next_run_at,
-        'backup': BackupRead(database_id=(entry.database_id if entry else None),
-                             database_name=(entry.database_name if entry else None),
-                             database=(entry.database if entry else None),
-                             replica_directory=(entry.replica_directory if entry else None))
-                  if task.kind == 'backup' else None,
+        'backup': (BackupRead.model_validate(entry) if entry else BackupRead()) if task.kind == 'backup' else None,
     }) for task in tasks for entry in [configs.get(task.id)]]
 
 
-async def _run_reads(session: AsyncSession, runs: list[ScheduleRun]) -> list[RunRead]:
+async def _run_reads(session: AsyncSession, runs: list[ScheduleRun], modes: dict[UUID, BackupMode]) -> list[RunRead]:
     rows = await session.scalars(select(ScheduleRunResult).where(
         ScheduleRunResult.run_id.in_([run.id for run in runs]))) if runs else []
     results = {result.run_id: result for result in rows}
     return [RunRead.model_validate({
         **{field: getattr(run, field) for field in RunRead.model_fields if hasattr(run, field)},
+        'mode': result.mode if result else modes.get(run.schedule_id) if run.status in ACTIVE else None,
         'generated': result.generated if result else None,
         'verified': result.verified if result else None,
         'replica_verified': result.replica_verified if result else None,
@@ -126,8 +132,9 @@ async def list_schedules(response: Response, session: AsyncSession = Depends(get
     response.headers['Cache-Control'] = 'no-store'
     tasks = await session.scalars(select(Schedule).order_by(Schedule.next_run_at.asc().nulls_last(), Schedule.created_at))
     runs = await session.scalars(select(ScheduleRun).order_by(*RUN_ORDER))
-    return SchedulePage(schedules=await _schedule_reads(session, list(tasks)),
-                        runs=await _run_reads(session, list(runs)))
+    schedules = await _schedule_reads(session, list(tasks))
+    modes = {task.id: task.backup.mode for task in schedules if task.backup}
+    return SchedulePage(schedules=schedules, runs=await _run_reads(session, list(runs), modes))
 
 
 @router.post('', status_code=201)
@@ -168,8 +175,11 @@ async def run_schedule(schedule_id: UUID, session: AsyncSession = Depends(get_se
     task = await _available(session, schedule_id)
     run = new_run(task, manual=True)
     session.add(run)
+    mode = await backup_mode(session, task.id) if task.kind == 'backup' else None
     await session.commit()
-    return RunRead.model_validate(run)
+    response = RunRead.model_validate(run)
+    response.mode = mode
+    return response
 
 
 @router.delete('/{schedule_id}', status_code=204)

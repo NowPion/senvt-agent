@@ -15,7 +15,7 @@ from app.operations.inspections.checks import Finding
 from app.operations.inspections.schemas import StartInspection
 from app.operations.inspections.service import start_report
 from app.operations.schedules import backup
-from app.operations.schedules.models import Schedule, ScheduleBackup, ScheduleRun
+from app.operations.schedules.models import Schedule, ScheduleBackup, ScheduleRun, ScheduleRunResult
 from app.operations.schedules.rules import Rule, next_time
 from app.operations.schedules.service import run_once
 
@@ -331,6 +331,105 @@ async def test_manual_on_paused_uses_inventory_and_thresholds_then_keeps_history
     assert page['schedules'] == [] and page['runs'][0]['name'] == '晨间巡检'
 
 
+@pytest.fixture
+async def managed_backup(client):
+    # The test database can be reached over a Unix socket; exercise the TCP export path
+    # against a separate, explicit profile, never the database running the tests.
+    response = await client.post('/api/v1/databases', json={
+        'name': '备份测试库', 'engine': 'postgresql', 'host': 'db.test', 'port': 5432,
+        'username': 'backup', 'database': 'orders', 'tls': False,
+    })
+    assert response.status_code == 201, response.text
+    return {'database_id': response.json()['id']}
+
+
+async def test_backup_modes_persist_per_execution_and_keep_legacy_targets(client, plane, managed_backup, monkeypatch):
+    calls = []
+
+    async def dump(url, *args, mode, **kwargs):
+        calls.append((url.database, mode))
+        return backup.BackupResult('test.sql' if mode == 'sql' else 'test.dump', True, True, None, 'ok')
+
+    monkeypatch.setattr('app.operations.schedules.service.dump_database', dump)
+    body = dict(name='业务库备份', enabled=False, kind='backup', rule=INTERVAL, retention=2)
+    bad = await client.post(BASE, json={**body, 'backup': {'mode': 'token=private'}})
+    assert bad.status_code == 422 and 'private' not in bad.text
+    created = (await client.post(BASE, json={**body, 'backup': managed_backup})).json()
+    assert created['backup']['mode'] == 'archive'
+    url = f"{BASE}/{created['id']}"
+    for mode in ('archive', 'sql', 'restore'):
+        if mode != 'archive':
+            edited = await client.put(url, json={**body, 'backup': {'mode': mode}})
+            assert edited.json()['backup']['database_id'] == managed_backup['database_id']
+        # An older editor doesn't know the mode, even if it sends a backup target.
+        for fields in ({}, {'backup': managed_backup}):
+            edited = await client.put(url, json={**body, **fields})
+            assert edited.json()['backup']['mode'] == mode
+        queued = (await client.post(f'{url}/run')).json()
+        assert queued['mode'] == mode
+        assert (await client.get(BASE)).json()['runs'][0]['mode'] == mode
+        assert await run_once(plane.state.container, 'backup')
+    assert calls == [('orders', 'archive'), ('orders', 'sql'), ('orders', 'restore')]
+    assert (await client.delete(url)).status_code == 204
+    runs = (await client.get(BASE)).json()['runs']
+    assert [(run['mode'], run['status']) for run in runs] == [
+        ('restore', 'completed'), ('sql', 'completed'), ('archive', 'completed'),
+    ]
+
+
+async def test_legacy_backup_defaults_to_decode_but_old_evidence_is_restore(client, plane, db_session, monkeypatch):
+    body = dict(name='旧任务', enabled=False, kind='backup', rule=INTERVAL, retention=2)
+    task = (await client.post(BASE, json=body)).json()
+    assert task['backup']['mode'] == 'archive'
+    old = ScheduleRun(schedule_id=UUID(task['id']), name='旧任务', kind='backup', timezone='UTC',
+                      trigger='timer', status='completed', message='还原成功', finished_at=utcnow())
+    db_session.add(old)
+    await db_session.flush()
+    db_session.add(ScheduleRunResult(run_id=old.id, generated=True, verified=True, details='还原成功'))
+    await db_session.commit()
+
+    async def dump(url, *args, mode, **kwargs):
+        assert mode == 'archive'
+        return backup.BackupResult('partial.dump', True, False, None, '解码失败')
+
+    monkeypatch.setattr('app.operations.schedules.service.dump_database', dump)
+    assert (await client.post(f"{BASE}/{task['id']}/run")).status_code == 202
+    assert await run_once(plane.state.container, 'backup')
+    latest, historical = (await client.get(BASE)).json()['runs']
+    assert latest['mode'] == 'archive' and latest['generated'] and not latest['verified']
+    assert latest['status'] == 'failed' and latest['backup_path'] == 'partial.dump'
+    assert historical['mode'] == 'restore' and historical['verified']
+
+
+async def test_backup_preserves_mode_when_target_changes_or_copy_fails(client, plane, managed_backup, monkeypatch):
+    from app.operations.databases.models import DatabaseConnection
+
+    calls = []
+
+    async def dump(url, *args, mode, **kwargs):
+        calls.append((url.database, mode))
+        return backup.BackupResult('test.sql', True, True, False, '副本失败')
+
+    monkeypatch.setattr('app.operations.schedules.service.dump_database', dump)
+    body = dict(name='订单导出', enabled=False, kind='backup', rule=INTERVAL, retention=2,
+                backup={**managed_backup, 'mode': 'sql'})
+    task = (await client.post(BASE, json=body)).json()
+    url = f"{BASE}/{task['id']}/run"
+    assert (await client.post(url)).status_code == 202
+    assert await run_once(plane.state.container, 'backup')
+    run, = (await client.get(BASE)).json()['runs']
+    assert run['mode'] == 'sql' and run['status'] == 'failed'
+    assert run['generated'] and run['verified'] and not run['replica_verified']
+    async with plane.state.container.session_factory.begin() as session:
+        profile = await session.get(DatabaseConnection, UUID(managed_backup['database_id']))
+        profile.database = 'another'
+    assert (await client.post(url)).status_code == 202
+    assert await run_once(plane.state.container, 'backup')
+    run = (await client.get(BASE)).json()['runs'][0]
+    assert run['mode'] == 'sql' and run['status'] == 'failed' and not run['generated']
+    assert '改变' in run['message'] and calls == [('orders', 'sql')]
+
+
 async def test_backup_accepts_managed_postgres_id_and_fails_closed_after_profile_deletion(
     client, plane, monkeypatch,
 ):
@@ -497,8 +596,7 @@ async def test_backup_rejects_ambiguous_socket_target_before_writing(tmp_path, m
 async def test_backup_streams_private_archive_and_only_rotates_own_files(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('USERPROFILE', str(tmp_path))
-    monkeypatch.setattr(backup.shutil, 'which', lambda name: '/bin/docker' if name == 'docker' else None)
-    monkeypatch.setattr(backup.sys, 'platform', 'darwin')
+    monkeypatch.setattr(backup.shutil, 'which', lambda name: '/bin/pg_dump' if name == 'pg_dump' else None)
     url = URL.create('postgresql+asyncpg', username='console', password='test-only', host='127.0.0.1',
                      port=5555, database='service')
 
@@ -507,16 +605,16 @@ async def test_backup_streams_private_archive_and_only_rotates_own_files(tmp_pat
             return 0
 
     async def launch(*args, stdout, env, **kwargs):
-        assert 'postgres:16-alpine' in args and 'pg_dump' in args and '--format=custom' in args
+        assert args[0] == '/bin/pg_dump' and '--format=custom' in args
         assert 'test-only' not in str(args)
-        assert env['PGHOST'] == 'host.docker.internal' and env['PGPORT'] == '5555'
+        assert env['PGHOST'] == '127.0.0.1' and env['PGPORT'] == '5555'
         assert env['PGPASSWORD'] == url.password
         stdout.write(b'PGDMParchive')
         return Process()
 
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
     key = uuid4()
-    monkeypatch.setattr(backup, '_verify_archive', lambda _path: asyncio.sleep(0, result=(True, 'verified')))
+    monkeypatch.setattr(backup, '_verify_archive', lambda *_args: asyncio.sleep(0, result=(True, 'verified')))
     first = Path((await backup.dump_database(url, key, 1)).path)
     unrelated = first.parent / 'other.dump'
     unrelated.write_bytes(b'keep')
@@ -545,7 +643,7 @@ async def test_unverified_archive_never_rotates_last_verified_backup(tmp_path, m
         stdout.write(next(payloads))
         return Process()
 
-    async def verify(path):
+    async def verify(path, *_args):
         return (path.read_bytes() == b'PGDMPvalid-old', '校验结果')
 
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
@@ -654,7 +752,7 @@ async def test_windows_backup_preserves_cancellation_if_cleanup_fails(caplog):
     assert 'OSError' in caplog.text and 'cleanup details' not in caplog.text
 
 
-async def test_cancel_local_restore_list_reaps_process(tmp_path, monkeypatch):
+async def test_cancel_local_decode_reaps_process(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock, Mock
     from types import SimpleNamespace
 
@@ -662,7 +760,7 @@ async def test_cancel_local_restore_list_reaps_process(tmp_path, monkeypatch):
     process = SimpleNamespace(returncode=None, kill=Mock(), wait=AsyncMock(side_effect=[asyncio.CancelledError(), -1]))
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process))
     with pytest.raises(asyncio.CancelledError):
-        await backup._verify_archive(tmp_path / 'file.dump')
+        await backup._verify_archive(tmp_path / 'file.dump', {})
     process.kill.assert_called_once_with()
     assert process.wait.await_count == 2
 
@@ -683,9 +781,9 @@ async def test_corrupt_archive_stops_before_isolated_container(tmp_path, monkeyp
         return Process()
 
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
-    verified, details = await backup._verify_archive(archive)
-    assert not verified and '目录校验失败' in details
-    assert launched and '--list' in launched[0]
+    verified, details = await backup._verify_archive(archive, {})
+    assert not verified and '解码' in details
+    assert len(launched) == 1 and '--file=-' in launched[0] and '--list' not in launched[0]
 
 
 def assert_private(path):
@@ -722,7 +820,7 @@ def test_replica_copy_is_verified_and_does_not_overwrite_existing_backup(tmp_pat
     assert not backup._copy_replica(source, str(replica))
 
 
-async def test_shutdown_stops_local_dump_and_releases_task(client, plane, tmp_path, monkeypatch):
+async def test_shutdown_stops_local_dump_and_releases_task(client, plane, tmp_path, monkeypatch, managed_backup):
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('USERPROFILE', str(tmp_path))
     monkeypatch.setattr(backup.shutil, 'which', lambda name: '/bin/pg_dump')
@@ -745,7 +843,7 @@ async def test_shutdown_stops_local_dump_and_releases_task(client, plane, tmp_pa
 
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
     task = (await client.post(BASE, json={'name': '关闭测试', 'kind': 'backup', 'enabled': False,
-                                         'rule': INTERVAL, 'retention': 3})).json()
+                                         'rule': INTERVAL, 'retention': 3, 'backup': managed_backup})).json()
     url = f"{BASE}/{task['id']}/run"
     await client.post(url)
     worker = asyncio.create_task(run_once(plane.state.container, 'backup'))
@@ -765,7 +863,7 @@ async def test_shutdown_stops_local_dump_and_releases_task(client, plane, tmp_pa
     ('export', False), ('restore', False), ('restore', True), ('replica', False), ('replica', True),
 ])
 async def test_backup_history_tracks_published_archive_on_interruption(
-    client, plane, tmp_path, monkeypatch, phase, shutdown,
+    client, plane, tmp_path, monkeypatch, phase, shutdown, managed_backup,
 ):
     from app.operations.schedules import service
 
@@ -806,11 +904,11 @@ async def test_backup_history_tracks_published_archive_on_interruption(
         return False
 
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
-    monkeypatch.setattr(backup, '_verify_archive', verify)
+    monkeypatch.setattr(backup, '_restore_archive', verify)
     monkeypatch.setattr(backup, '_copy_replica', copy)
     task = (await client.post(BASE, json={
         'name': '跨阶段中断', 'kind': 'backup', 'enabled': False, 'rule': INTERVAL, 'retention': 2,
-        'backup': {'replica_directory': str(tmp_path) if phase == 'replica' else None},
+        'backup': {**managed_backup, 'mode': 'restore', 'replica_directory': str(tmp_path) if phase == 'replica' else None},
     })).json()
     url = f"{BASE}/{task['id']}/run"
     assert (await client.post(url)).status_code == 202
@@ -830,6 +928,7 @@ async def test_backup_history_tracks_published_archive_on_interruption(
     run, = (await client.get(BASE)).json()['runs']
     assert run['status'] == ('interrupted' if shutdown else 'failed')
     assert ('中断' if shutdown else '超时') in run['message']
+    assert run['mode'] == 'restore'
     assert run['generated'] is (phase != 'export')
     assert run['verified'] is (phase == 'replica')
     assert not list(tmp_path.rglob('*.partial')) and not list(tmp_path.rglob('*.verified'))
@@ -844,7 +943,7 @@ async def test_backup_history_tracks_published_archive_on_interruption(
     assert (await client.post(url)).status_code == 202
 
 
-async def test_failed_dump_is_not_published_or_logged_with_credentials(client, plane, tmp_path, monkeypatch, caplog):
+async def test_failed_dump_is_not_published_or_logged_with_credentials(client, plane, tmp_path, monkeypatch, caplog, managed_backup):
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('USERPROFILE', str(tmp_path))
     monkeypatch.setattr(backup.shutil, 'which', lambda name: '/bin/pg_dump')
@@ -855,7 +954,7 @@ async def test_failed_dump_is_not_published_or_logged_with_credentials(client, p
 
     monkeypatch.setattr(backup.asyncio, 'create_subprocess_exec', launch)
     task = (await client.post(BASE, json={'name': '本机备份', 'kind': 'backup', 'enabled': False,
-                                         'rule': INTERVAL, 'retention': 3})).json()
+                                         'rule': INTERVAL, 'retention': 3, 'backup': managed_backup})).json()
     await client.post(f"{BASE}/{task['id']}/run")
     assert await run_once(plane.state.container, 'backup')
     run, = (await client.get(BASE)).json()['runs']

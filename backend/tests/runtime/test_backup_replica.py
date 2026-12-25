@@ -53,6 +53,24 @@ def test_replica_conflict_keeps_existing_partial_file(tmp_path, replica):
     assert not (replica / source.name).exists()
 
 
+def test_replica_publish_cannot_overwrite_a_concurrent_writer(tmp_path, replica, monkeypatch):
+    source = tmp_path / 'copy.sql'
+    source.write_bytes(b'new export')
+    destination = replica / source.name
+    digest = backup._digest
+
+    def publish_other_after_check(path, stop):
+        checksum = digest(path, stop)
+        if path.suffix == '.partial':
+            destination.write_bytes(b'other writer')
+        return checksum
+
+    monkeypatch.setattr(backup, '_digest', publish_other_after_check)
+    assert backup._copy_replica(source, str(replica)) is False
+    assert destination.read_bytes() == b'other writer'
+    assert not destination.with_suffix('.partial').exists()
+
+
 def test_replica_write_failure_only_removes_own_temporary_file(tmp_path, replica, monkeypatch):
     source = tmp_path / 'copy.dump'
     source.write_bytes(b'PGDMPnew')
