@@ -7,11 +7,18 @@ from datetime import timedelta
 
 import pytest
 from asyncpg import TooManyConnectionsError
-from sqlalchemy import text, update
+from sqlalchemy import func, select, text, update
 
 from app.db import utcnow
+from app.deployments.models import ApplicationHealthSample, ApplicationProbeState
+from app.incidents.ingest import IncidentIngestService
+from app.incidents.models import Incident
+from app.incidents.prober import HealthProberService
 from app.operations.inspections.schemas import StartInspection
 from app.operations.inspections.service import start_report
+from app.operations.monitor.models import MonitorTarget
+from app.operations.monitor.service import collect_due
+from app.runtime.lifespan import MonitoringLoop
 from app.runtime.worker import WorkerProgress, worker_owner, read_beats, store_beats
 from app.runtime import health, worker
 
@@ -70,6 +77,112 @@ async def test_lost_session_stops_old_jobs_before_reacquiring_the_lock(session_f
                     pytest.fail('断线恢复不能丢失独占锁')
         assert stopped == [first, second]
         assert not health.worker_beats()
+
+
+async def test_takeover_fences_old_probes_and_new_claims_before_the_next_heartbeat(
+    session_factory, db_session, deployed_v1_v2_app,
+):
+    engine = session_factory.kw['bind']
+    app = deployed_v1_v2_app
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def failing_probe(url):
+        calls.append(url)
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+        return False, 'HTTP 503'
+
+    services = SimpleNamespace(session_factory=session_factory,
+                               prober_service=HealthProberService(IncidentIngestService(), probe_fn=failing_probe))
+    monitor = MonitoringLoop(services, 60)
+
+    # Both tasks inherit the old ownership, including one which has not begun its transaction.
+    async def late_claim():
+        await release.wait()
+        await collect_due(services)
+
+    async with asyncio.timeout(5), worker_owner(engine) as old:
+        stale = asyncio.create_task(monitor._probe(app.id))
+        claim = asyncio.create_task(late_claim())
+        try:
+            await started.wait()
+            await old.invalidate()
+            async with worker_owner(engine) as replacement:
+                due = utcnow()
+                async with session_factory.begin() as session:
+                    session.add(MonitorTarget(host_id=app.host_id, next_due=due))
+                # Let the older observation finish first: timestamp ordering alone cannot protect this.
+                release.set()
+                results = await asyncio.gather(stale, claim, return_exceptions=True)
+                assert all(isinstance(item, asyncio.CancelledError) for item in results)
+                assert (await db_session.get(MonitorTarget, app.host_id)).next_due == due
+                assert await db_session.scalar(select(func.count()).select_from(ApplicationHealthSample)) == 0
+                await monitor._probe(app.id)
+                assert (await db_session.get(ApplicationProbeState, app.id)).consecutive_failures == 1
+                assert await db_session.scalar(select(func.count()).select_from(ApplicationHealthSample)) == 1
+                assert await db_session.scalar(select(Incident.id)) is None
+                assert calls == [app.healthcheck_url, app.healthcheck_url]
+                now = utcnow()
+                await store_beats(replacement, {'monitor': now})
+                assert await read_beats(session_factory) == {'monitor': now}
+        finally:
+            for task in (stale, claim):
+                task.cancel()
+            await asyncio.gather(stale, claim, return_exceptions=True)
+
+
+async def test_late_heartbeat_cannot_replace_the_new_generation(session_factory):
+    engine = session_factory.kw['bind']
+    ready = asyncio.Event()
+
+    async def publish_stale():
+        await ready.wait()
+        async with engine.connect() as conn:
+            await store_beats(conn, {'delivery': utcnow()})
+
+    async with worker_owner(engine) as first:
+        pending = asyncio.create_task(publish_stale())
+        try:
+            await first.invalidate()
+            async with worker_owner(engine) as replacement:
+                now = utcnow()
+                await store_beats(replacement, {'monitor': now})
+                ready.set()
+                with pytest.raises(ConnectionError):
+                    await pending
+                assert await read_beats(session_factory) == {'monitor': now}
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_lost_owner_cannot_commit_a_transaction_opened_before_the_handoff(session_factory):
+    engine = session_factory.kw['bind']
+    opened, finish = asyncio.Event(), asyncio.Event()
+
+    async def write_late():
+        async with session_factory.begin() as session:
+            session.add(Incident(title='过期结果', source='manual'))
+            await session.flush()
+            opened.set()
+            await finish.wait()
+
+    async with asyncio.timeout(5), worker_owner(engine) as first:
+        pending = asyncio.create_task(write_late())
+        try:
+            await opened.wait()
+            await first.invalidate()
+            async with worker_owner(engine):
+                finish.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+                async with session_factory() as reader:
+                    assert await reader.scalar(select(Incident.id)) is None
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
 
 async def test_shutdown_during_reconnect_does_not_restart_or_clear_new_owners_progress(session_factory, monkeypatch):

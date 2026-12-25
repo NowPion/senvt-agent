@@ -2,17 +2,18 @@
 import asyncio
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 import logging
+from uuid import UUID
 
 from asyncpg import CannotConnectNowError, PostgresConnectionError, TooManyConnectionsError
-from sqlalchemy import JSON, delete, func, select
+from sqlalchemy import JSON, delete, event, func, insert, select, update
 from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db import Base, utcnow
+from app.db import Base, ConsoleSession, utcnow
 from app.runtime.health import reset_beats, worker_beats
 
 logger = logging.getLogger(__name__)
@@ -30,13 +31,42 @@ class WorkerProgress(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
     updated_at: Mapped[datetime]
     beats: Mapped[dict] = mapped_column(JSON)
+    generation: Mapped[UUID] = mapped_column(server_default=func.gen_random_uuid())
+
+
+# Job tasks inherit the generation, not the owner's connection. API tasks never inherit it.
+_generation = ContextVar[UUID | None]('worker_generation', default=None)
+
+
+def _check_owner(connection, generation: UUID, *, publishing: bool) -> None:
+    query = select(WorkerProgress.id).where(WorkerProgress.id == 1, WorkerProgress.generation == generation)
+    if publishing:
+        # The successor deletes this row before starting. Serialize only the commit,
+        # never a remote probe, against that handoff. Heartbeat updates remain compatible.
+        query = query.with_for_update(read=True, key_share=True)
+    if connection.scalar(query) is None:
+        raise asyncio.CancelledError('后台任务执行权已转移')
+
+
+@event.listens_for(ConsoleSession, 'after_begin')
+def _admit_job(session, transaction, connection):
+    if generation := _generation.get():
+        _check_owner(connection, generation, publishing=False)
+
+
+@event.listens_for(ConsoleSession, 'before_commit')
+def _publish_job(session):
+    if generation := _generation.get():
+        _check_owner(session.connection(), generation, publishing=True)
 
 
 async def store_beats(conn: AsyncConnection, beats: dict[str, datetime]) -> None:
-    values = {'updated_at': utcnow(), 'beats': {name: tick.isoformat() for name, tick in beats.items()}}
-    await conn.execute(insert(WorkerProgress).values(id=1, **values).on_conflict_do_update(
-        index_elements=[WorkerProgress.id], set_=values,
-    ))
+    written = await conn.scalar(update(WorkerProgress).where(
+        WorkerProgress.id == 1, WorkerProgress.generation == _generation.get(),
+    ).values(updated_at=utcnow(), beats={name: tick.isoformat() for name, tick in beats.items()})
+        .returning(WorkerProgress.id))
+    if written is None:
+        raise ConnectionError('后台任务执行权已转移')
     await conn.commit()
 
 
@@ -65,18 +95,27 @@ async def worker_owner(engine: AsyncEngine):
         # 18401–18404 are transaction locks for inspection and schedule admission.
         if not await conn.scalar(select(func.pg_try_advisory_lock(lock_id, 18405))):
             raise WorkerBusy('已有后台进程在执行采集和调度，请检查 EXTERNAL_WORKER 设置')
+        generation = None
         try:
             await conn.execute(delete(WorkerProgress))
+            generation = await conn.scalar(insert(WorkerProgress).values(
+                id=1, updated_at=utcnow(), beats={},
+            ).returning(WorkerProgress.generation))
             await conn.commit()
-            yield conn
+            token = _generation.set(generation)
+            try:
+                yield conn
+            finally:
+                _generation.reset(token)
         finally:
             # Session advisory locks survive a rollback and must not return to the pool.
             if not conn.invalidated:
                 try:
                     async with asyncio.timeout(5):
                         await conn.rollback()
-                        await conn.execute(delete(WorkerProgress))
-                        await conn.commit()
+                        if generation is not None:
+                            await conn.execute(delete(WorkerProgress).where(WorkerProgress.generation == generation))
+                            await conn.commit()
                 finally:
                     await conn.invalidate()
 

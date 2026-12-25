@@ -13,7 +13,7 @@ from app.main import create_app
 from app.operations.monitor import k8s_service
 from app.operations.monitor.k8s_models import K8sMonitorTarget
 from app.runtime.health import STALE_AFTER, beat
-from app.runtime.worker import store_beats
+from app.runtime.worker import store_beats, worker_owner
 
 
 @pytest.fixture
@@ -80,7 +80,7 @@ async def test_external_worker_must_publish_current_heartbeats(system_app, syste
     assert (await system_client.get('/readyz')).status_code == 503
     now = utcnow()
     beats = dict.fromkeys(STALE_AFTER, now)
-    async with session_factory.kw['bind'].connect() as conn:
+    async with worker_owner(session_factory.kw['bind']) as conn:
         await store_beats(conn, beats)
         assert (await system_client.get('/readyz')).status_code == 200
         await store_beats(conn, {**beats, 'delivery': now - timedelta(minutes=3)})
@@ -98,7 +98,7 @@ async def test_external_cluster_reader_must_progress_independently_of_hosts(
     system_app.state.external_worker = True
     now = utcnow()
     beats = {name: now for name in STALE_AFTER if name != 'k8s_monitor'}
-    async with session_factory.kw['bind'].connect() as conn:
+    async with worker_owner(session_factory.kw['bind']) as conn:
         for tick, state in ((None, 'unknown'), (now - timedelta(minutes=2), 'stale'), (now, 'healthy')):
             if tick:
                 beats['k8s_monitor'] = tick

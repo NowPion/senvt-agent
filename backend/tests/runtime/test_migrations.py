@@ -92,6 +92,21 @@ async def test_legacy_jobs_stop_creating_containers_but_keep_prior_restore_evide
             assert await conn.scalar(text('SELECT mode FROM schedule_run_results')) == 'restore'
 
 
+async def test_worker_takeover_after_upgrade_replaces_old_heartbeat_without_reusing_its_owner(session_factory):
+    from app.runtime.worker import worker_owner
+
+    async with empty_database(session_factory) as engine:
+        await migrate(engine, '0005_k8s_monitor_coverage')
+        async with engine.begin() as conn:
+            await conn.execute(text("INSERT INTO worker_progress VALUES (1, now(), '{\"delivery\":\"2025-01-01\"}')"))
+        await migrate(engine)
+        async with worker_owner(engine) as conn:
+            generation, beats = (await conn.execute(text('SELECT generation, beats FROM worker_progress'))).one()
+            assert generation is not None and beats == {}
+        async with worker_owner(engine) as conn:
+            assert await conn.scalar(text('SELECT generation FROM worker_progress')) != generation
+
+
 async def test_incompatible_unversioned_table_is_not_silently_adopted(session_factory):
     async with empty_database(session_factory) as engine:
         async with engine.begin() as conn:
