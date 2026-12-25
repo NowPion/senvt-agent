@@ -26,7 +26,7 @@ _PRIVATE_FIELD = re.compile(r'(?i)^(?:ssh[_-]?(?:user(?:name)?|port|key|host)|ho
                             r'password|passwd|passphrase|secret|secret_material|token|api[_-]?key|private[_-]?key|authorization)$')
 
 
-_REPORT_ALIAS = re.compile(r'(?<![a-z0-9_.-])h[0-9]+(?![a-z0-9_-]|\.[a-z0-9])', re.ASCII | re.I)
+REPORT_ALIAS = re.compile(r'(?<![a-z0-9_.-])h[0-9]+(?![a-z0-9_-]|\.[a-z0-9])', re.ASCII | re.I)
 
 # Skip quoted expressions and comments before considering exact PromQL matchers.
 _MATCHER = re.compile(
@@ -55,7 +55,6 @@ class ModelContext:
         labels, private = set(), set()
         self.ports = set()
         self.host_hint = ''
-        self._aliases = aliases
         self._instances: dict[str, str] = {}
         self._label_refs: dict[tuple[str, str], str] = {}
         self._names: dict[str, str] = {}
@@ -88,8 +87,15 @@ class ModelContext:
             alias = aliases.setdefault(key, f'h{len(aliases) + 1}')
             self._names[alias] = name
             identities.setdefault(name.strip().casefold(), {})[alias] = None
-        # A shared name must not silently resolve to the first host in another environment.
-        replacements.update((name, '、'.join(codes)) for name, codes in identities.items())
+        # Keep masking the whole inventory, but never cite a machine outside the inspection.
+        if snapshots is not None:
+            aliases = {key: aliases[key] for key in snapshots}
+            allowed = set(aliases.values())
+            for codes in identities.values():
+                for code in codes.keys() - allowed:
+                    del codes[code]
+        self._aliases = aliases
+        replacements.update((name, '、'.join(codes) or '[主机]') for name, codes in identities.items())
         # ASCII token boundaries allow adjacent Chinese prose, but keep e.g. ops-worker intact for user ops.
         tokens = sorted((s for s in replacements if s and not s.isdecimal()), key=len, reverse=True)
         self._pattern = re.compile(r'(?<![a-z0-9_-])(?:' + '|'.join(map(re.escape, tokens)) + r')(?![a-z0-9_-])',
@@ -131,7 +137,7 @@ class ModelContext:
                 return match[0]
             return self._names[alias].strip() or match[0]
 
-        return _REPORT_ALIAS.sub(display, value)
+        return REPORT_ALIAS.sub(display, value)
 
     def text(self, value: str) -> str:
         value = _SSH_ENV.sub(r'\1=[REDACTED]', _CONNECTION.sub('[连接]', value))

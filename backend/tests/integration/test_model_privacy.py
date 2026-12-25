@@ -303,7 +303,11 @@ async def test_report_alias_only_names_the_recorded_target_even_when_a_name_was_
     retired = uuid4()
     privacy = await ModelContext.inventory(db_session, {retired: rig.host.name})
     recorded = privacy.alias_for(retired)
-    assert recorded and privacy.alias_for(uuid4()) is None
+    assert recorded and privacy.alias_for(rig.host.id) is None
+    assert privacy.text(rig.host.name) == recorded
+    assert privacy.text(rig.host.ip) == '[主机]'
+    application_only = await ModelContext.inventory(db_session, {})
+    assert application_only.text(rig.host.name) == '[主机]'
     assert privacy.report_text(f'{recorded} 告警，h1 未检查') == f'{rig.host.name} 告警，h1 未检查'
 
 
