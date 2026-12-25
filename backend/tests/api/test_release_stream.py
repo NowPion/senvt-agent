@@ -85,6 +85,35 @@ async def test_backlogged_release_stream_bounds_output_without_losing_the_receip
     assert 'masked_artifact' not in frames[-1]['release']
 
 
+async def test_delete_conflicts_until_disconnected_release_finishes(client, session_factory, deployment_service,
+                                                                    deployed_v1_v2_app, monkeypatch):
+    proceed = asyncio.Event()
+    original = deployment_service.compose_deployer.apply
+
+    async def gated(*args, **kwargs):
+        await kwargs['log_cb']('applying')
+        await proceed.wait()
+        await original(*args, **kwargs)
+
+    monkeypatch.setattr(deployment_service.compose_deployer, 'apply', gated)
+    container = SimpleNamespace(session_factory=session_factory, deployment_service=deployment_service, running_releases=set())
+    app_id = deployed_v1_v2_app.id
+    path = f'/api/v1/apps/{app_id}'
+    async with asyncio.timeout(3):
+        response = await deploy_release_stream(app_id, ReleaseCreate(artifact_content='services: {web: {image: web:v3}}'),
+                                               container=container)
+        try:
+            assert json.loads(await anext(response.body_iterator))['line'] == 'applying'
+            await response.body_iterator.aclose()
+            assert (await client.delete(path)).status_code == 409
+        finally:
+            proceed.set()
+            await asyncio.gather(*container.running_releases)
+    assert (await client.get(path + '/releases/history')).json()['active_version'] == 3
+    assert (await client.delete(path)).status_code == 204
+    assert (await client.get(path + '/releases/history')).status_code == 404
+
+
 async def test_shutdown_after_disconnect_waits_for_deployment_and_its_audit(
     session_factory, db_session, deployment_service, deployed_v1_v2_app, fake_lock_mgr, monkeypatch, master_key,
 ):

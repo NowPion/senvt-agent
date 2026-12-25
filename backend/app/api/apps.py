@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 import json
 from uuid import UUID
@@ -408,14 +409,20 @@ async def probe_app_now(
 async def delete_app(
     app_id: UUID,
     session: AsyncSession = Depends(get_session),
+    container: AppContainer = Depends(get_container),
 ):
     from app.incidents.models import Incident
 
-    app_obj = await session.get(Application, app_id, with_for_update=True)
-    if app_obj is None:
-        raise HTTPException(status_code=404, detail='Application does not exist')
-    await retire_probe(session, app_id)
-    await session.execute(update(Incident).where(Incident.app_id == app_id).values(app_id=None))
-    await session.execute(delete(DeploymentRelease).where(DeploymentRelease.app_id == app_id))
-    await session.execute(delete(Application).where(Application.id == app_id))
-    await session.commit()
+    locks = container.deployment_service.lock_mgr
+    try:
+        async with locks.hold(app_id) if locks is not None else nullcontext():
+            app_obj = await session.get(Application, app_id, with_for_update=True)
+            if app_obj is None:
+                raise HTTPException(status_code=404, detail='Application does not exist')
+            await retire_probe(session, app_id)
+            await session.execute(update(Incident).where(Incident.app_id == app_id).values(app_id=None))
+            await session.execute(delete(DeploymentRelease).where(DeploymentRelease.app_id == app_id))
+            await session.execute(delete(Application).where(Application.id == app_id))
+            await session.commit()
+    except DeploymentLockConflictError:
+        raise HTTPException(409, '应用变更仍在执行，请核对结果后再删除') from None
