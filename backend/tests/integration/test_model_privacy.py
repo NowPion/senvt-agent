@@ -153,6 +153,42 @@ async def test_prometheus_resolves_only_exact_instance_matchers_locally(rig, db_
     assert f'{alias}:9100' in model.transcript(host)
 
 
+async def test_prometheus_copied_selector_queries_the_original_series(rig, db_session, asset_service):
+    host, model, service = rig.host, rig.model, rig.copilot_service
+    host.name, host.ip = 'node', '192.0.2.10'
+    await db_session.commit()
+    await asset_service.create_datasource(db_session, DatasourceCreate(
+        name='metrics', url='https://metrics.invalid', host_id=host.id,
+    ))
+    original = 'up{job="node",instance="node:9100"} + up{instance="192.0.2.10:9100"}'
+    received = []
+
+    async def query(query: str):
+        received.append(query)
+        return '1'
+
+    async def tools(session, key):
+        return [StructuredTool.from_function(coroutine=query, name='execute_query', description='metrics')]
+
+    service.mcp_registry = SimpleNamespace(get_prometheus_readonly_tools=tools)
+    chat = await service.create_session(db_session, host_id=host.id)
+    projected = []
+
+    async def copy_selector(messages):
+        if messages[-1].type == 'human':
+            projected.append(messages[-1].content)
+            return call('execute_query', query=projected[-1])
+        assert messages[-2].tool_calls[0]['args']['query'] == projected[-1]
+        return AIMessage(content='查询成功')
+
+    model.ainvoke = copy_selector
+    reply = await service.send_message(db_session, chat.id, original)
+    assert 'node' not in projected[0] and host.ip not in projected[0]
+    assert received == [original] and reply.tool_runs[0].args['query'] == original
+    # A subsequent request may not resolve request-local label references.
+    assert 'node' not in ModelContext([host]).prometheus_query(projected[0])
+
+
 def test_promql_preserves_literals_unknown_aliases_and_other_labels():
     host = AssetHost(id=uuid4(), name='edge', username='ops', ip='192.0.2.1', port=22, secret_id=uuid4())
     privacy = ModelContext([host])

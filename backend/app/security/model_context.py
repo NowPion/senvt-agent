@@ -29,10 +29,10 @@ _PRIVATE_FIELD = re.compile(r'(?i)^(?:ssh[_-]?(?:user(?:name)?|port|key|host)|ho
 _REPORT_ALIAS = re.compile(r'(?<![a-z0-9_.-])h[0-9]+(?![a-z0-9_-]|\.[a-z0-9])', re.ASCII | re.I)
 
 # Skip quoted expressions and comments before considering exact PromQL matchers.
-_INSTANCE = re.compile(
+_MATCHER = re.compile(
     r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|\#[^\n]*)'''
-    r'''|(?<=[{,])\s*instance\s*=\s*(?P<quote>["'`])(?P<host>h[0-9]+|\[h[0-9]+\])'''
-    r'''(?P<port>:[0-9]{1,5})?(?P=quote)(?=\s*[,}])'''
+    r'''|(?<=[{,])\s*(?P<label>[a-zA-Z_][a-zA-Z_0-9]*)\s*=\s*(?P<quote>["'`])'''
+    r'''(?P<host>[\w.-]+|\[[\w.:-]+\])(?P<port>:[0-9]{1,5})?(?P=quote)(?=\s*[,}])'''
 )
 
 
@@ -57,6 +57,7 @@ class ModelContext:
         self.host_hint = ''
         self._aliases = aliases
         self._instances: dict[str, str] = {}
+        self._label_refs: dict[tuple[str, str], str] = {}
         self._names: dict[str, str] = {}
         self._mentioned: set[str] | None = None
         for host in hosts:
@@ -136,25 +137,50 @@ class ModelContext:
         value = _SSH_ENV.sub(r'\1=[REDACTED]', _CONNECTION.sub('[连接]', value))
         value = scrub_sensitive_text(value)
         if self._pattern:
+            if self._mentioned is None and self._instances and '{' in value and '=' in value:
+                value = _MATCHER.sub(self._project_label, value)
             value = self._pattern.sub(self._replace, value)
         if self.ports:
             value = _PORT.sub(lambda m: m['label'] + '[SSH端口]' if m['number'] in self.ports else m[0], value)
         return value
 
+    def _project_label(self, match: re.Match) -> str:
+        host = match['host']
+        if not host:
+            return match[0]
+        alias = self._replacements.get(host.strip('[]').casefold())
+        if alias not in self._instances or (match['port'] and match['port'][1:] in self.ports):
+            return match[0]
+        # h1 denotes the address for new queries. An explicit host name can identify a
+        # different time series, even on the same port. Keep its spelling and label key.
+        if match['label'] == 'instance' and host.strip('[]') == self._instances[alias]:
+            return match[0]
+        key = (match['label'], host)
+        ref = self._label_refs.setdefault(key, f'__label_{len(self._label_refs) + 1}__')
+        start, end = match.span('host')
+        return match.string[match.start():start] + ref + match.string[end:match.end()]
+
     def prometheus_query(self, query: str) -> str:
-        """Resolve exact instance labels only for the selected hosts, never arbitrary PromQL text."""
-        if not self._instances or 'instance' not in query:
+        """Resolve only exact matchers; never rewrite regexes, comments or quoted expressions."""
+        if not self._instances or '=' not in query:
             return query
+
+        labels = {(label, ref): original for (label, original), ref in self._label_refs.items()} if self._label_refs else None
 
         def resolve(match: re.Match) -> str:
             host = match['host']
-            if not host or not (address := self._instances.get(host.strip('[]'))):
+            if not host:
                 return match[0]
-            if ':' in address and (match['port'] or host.startswith('[')):
-                address = f'[{address}]'
-            return match[0].replace(host, address, 1)
+            address = labels and labels.get((match['label'], host))
+            if address is None:
+                if match['label'] != 'instance' or not (address := self._instances.get(host.strip('[]'))):
+                    return match[0]
+                if ':' in address and (match['port'] or host.startswith('[')):
+                    address = f'[{address}]'
+            start, end = match.span('host')
+            return match.string[match.start():start] + address + match.string[end:match.end()]
 
-        return _INSTANCE.sub(resolve, query)
+        return _MATCHER.sub(resolve, query)
 
     def resource(self, value: str) -> str:
         """Only for identifiers in known resource fields, never user prose, logs or arbitrary tool arguments."""
