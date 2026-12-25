@@ -21,7 +21,7 @@ class Record(Base):
 
 
 def database(url: str, **kwargs):
-    engine = create_async_engine(url, hide_parameters=True, **kwargs)
+    engine = create_async_engine(url, hide_parameters=True, pool_pre_ping=True, **kwargs)
     return engine, async_sessionmaker(engine, expire_on_commit=False)
 
 

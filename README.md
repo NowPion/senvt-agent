@@ -297,7 +297,7 @@ uv run --frozen python -m app.evaluation compare v1.json v2.json --max-slowdown-
 
 ## 后台任务与告警
 
-默认由 API 运行应用探针、主机采集、巡检、备份和通知投递。需要独立运行时，将 `.env` 中的 `EXTERNAL_WORKER` 改为 `true`，重启后端，再在同一环境运行 `make worker`。同一数据库只允许一套后台任务。持续值守需要常开设备。
+默认由 API 运行应用探针、主机采集、巡检、备份和通知投递。需要独立运行时，将 `.env` 中的 `EXTERNAL_WORKER` 改为 `true`，重启后端，再在同一环境运行 `make worker`。同一数据库只允许一套后台任务。运行中与 PostgreSQL 失联时暂停后台任务，逐步延长重连间隔（最长 30 秒），重新取得独占锁后才恢复调度。中断的任务需核对执行记录，不要重复提交。持续值守需要常开设备。
 
 | 现象 | 检查位置 |
 | --- | --- |

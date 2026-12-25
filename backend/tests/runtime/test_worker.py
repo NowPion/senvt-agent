@@ -12,6 +12,7 @@ from app.db import utcnow
 from app.operations.inspections.schemas import StartInspection
 from app.operations.inspections.service import start_report
 from app.runtime.worker import WorkerProgress, worker_owner, read_beats, store_beats
+from app.runtime import health, worker
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows signal handling')
@@ -34,6 +35,74 @@ def test_windows_worker_stops_and_restores_handlers(monkeypatch):
         router=SimpleNamespace(lifespan_context=lifespan)))
     asyncio.run(asyncio.wait_for(worker.main(), timeout=2), loop_factory=asyncio.SelectorEventLoop)
     assert exited and signal.getsignal(signal.SIGTERM) == before
+
+
+async def test_lost_session_stops_old_jobs_before_reacquiring_the_lock(session_factory, monkeypatch):
+    engine = session_factory.kw['bind']
+    monkeypatch.setattr(worker, 'HEARTBEAT_INTERVAL', 0.02)
+    monkeypatch.setattr(worker, 'RECONNECT_DELAY', 0.02)
+    monkeypatch.setattr(health, '_heartbeats', {})
+    sessions = asyncio.Queue()
+    stopped = []
+
+    @asynccontextmanager
+    async def jobs(connection):
+        assert not health.worker_beats()
+        pid = await connection.scalar(text('SELECT pg_backend_pid()'))
+        await connection.commit()
+        health.beat('monitor')
+        sessions.put_nowait(pid)
+        try:
+            yield
+        finally:
+            stopped.append(pid)
+
+    async with asyncio.timeout(4):
+        async with worker.supervise(engine, jobs):
+            first = await sessions.get()
+            async with engine.begin() as other:
+                assert await other.scalar(text('SELECT pg_terminate_backend(:pid)'), {'pid': first})
+            second = await sessions.get()
+            assert stopped == [first] and second != first
+            with pytest.raises(RuntimeError, match='已有'):
+                async with worker_owner(engine):
+                    pytest.fail('断线恢复不能丢失独占锁')
+        assert stopped == [first, second]
+        assert not health.worker_beats()
+
+
+async def test_shutdown_during_reconnect_does_not_restart_or_clear_new_owners_progress(session_factory, monkeypatch):
+    engine = session_factory.kw['bind']
+    monkeypatch.setattr(worker, 'RECONNECT_DELAY', 60)
+    monkeypatch.setattr(health, '_heartbeats', {})
+    disconnected = asyncio.Event()
+    lose_session = asyncio.Event()
+
+    async def disconnect(conn):
+        await lose_session.wait()
+        await conn.invalidate()
+        raise ConnectionError('lost heartbeat')
+
+    @asynccontextmanager
+    async def jobs(connection):
+        health.beat('monitor')
+        try:
+            yield
+        finally:
+            disconnected.set()
+
+    monkeypatch.setattr(worker, '_publish', disconnect)
+    async with asyncio.timeout(3):
+        async with worker.supervise(engine, jobs):
+            lose_session.set()
+            await disconnected.wait()
+            async with worker_owner(engine) as owner:
+                now = utcnow()
+                await store_beats(owner, {'monitor': now})
+                assert await read_beats(session_factory) == {'monitor': now}
+                assert not health.worker_beats()
+        async with worker_owner(engine):
+            assert await read_beats(session_factory) == {}
 
 
 async def test_duplicate_worker_is_rejected_and_clean_shutdown_releases_ownership(session_factory):

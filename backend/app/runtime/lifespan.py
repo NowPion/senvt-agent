@@ -13,9 +13,9 @@ from app.incidents.delivery import delivery_loop
 from app.operations.monitor.service import monitor_loop
 from app.operations.schedules.service import scheduler_loop
 from app.runtime.container import AppContainer
-from app.runtime.health import beat, reset_beats
+from app.runtime.health import beat
 from app.runtime.migrations import upgrade_schema
-from app.runtime.worker import worker_owner
+from app.runtime.worker import supervise
 
 logger = logging.getLogger(__name__)
 
@@ -104,16 +104,23 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
                         runner = services.diagnosis_runner
                         runner.checkpointer = saver
                         runner.graph = runner._compile_graph()
+
+            @asynccontextmanager
+            async def jobs(_connection):
+                async with AsyncExitStack() as active:
+                    if engine is not None and run_workers:
+                        tasks = [asyncio.create_task(loop(services), name=loop.__name__)
+                                 for loop in (scheduler_loop, monitor_loop, delivery_loop)]
+                        active.push_async_callback(_stop_personal_tasks, tasks)
+                    if run_prober:
+                        monitor = MonitoringLoop(services, interval_seconds)
+                        active.push_async_callback(monitor.stop, asyncio.create_task(monitor.run()))
+                    yield
+
             if engine is not None and run_workers:
-                await stack.enter_async_context(worker_owner(engine))
-                reset_beats()
-                # Persistent workers run only in the process holding the owner lock.
-                tasks = [asyncio.create_task(loop(services), name=loop.__name__)
-                         for loop in (scheduler_loop, monitor_loop, delivery_loop)]
-                stack.push_async_callback(_stop_personal_tasks, tasks)
-            if run_prober:
-                monitor = MonitoringLoop(services, interval_seconds)
-                stack.push_async_callback(monitor.stop, asyncio.create_task(monitor.run()))
+                await stack.enter_async_context(supervise(engine, jobs))
+            elif run_prober:
+                await stack.enter_async_context(jobs(None))
             yield
 
     return lifespan
