@@ -4,12 +4,13 @@ import json
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, StrictBool
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.api.deps import get_container, get_session
+from app.api.logs import LogResponse
 from app.runtime.container import AppContainer
 from app.assets.models import EnvironmentType
 from app.approvals.models import AuditLog
@@ -65,20 +66,38 @@ class HealthHistoryRead(BaseModel):
     samples: list[HealthSampleRead]
 
 
-class ReleaseRead(BaseModel):
+class ReleaseReceipt(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     app_id: UUID
     version: int
     status: ReleaseStatus
-    rollback_from_version: int | None
     health: HealthRead | None = None
-    masked_artifact: str
-    artifact_unified_diff: str
+
+
+class ReleaseSummary(ReleaseReceipt):
+    rollback_from_version: int | None
     secret_change_flags: dict[str, str]
     operator: str
     note: str
     created_at: datetime
+
+
+class ReleaseRead(ReleaseSummary):
+    masked_artifact: str
+    artifact_unified_diff: str
+
+
+class ReleasePage(BaseModel):
+    active_version: int
+    items: list[ReleaseSummary]
+    has_more: bool
+
+
+class ReleasePrefill(BaseModel):
+    version: int
+    status: ReleaseStatus
+    masked_artifact: str
 
 
 class RollbackRequest(BaseModel):
@@ -112,6 +131,49 @@ async def list_releases(
     container: AppContainer = Depends(get_container),
 ):
     return await container.deployment_service.list_releases(session, app_id)
+
+
+@router.get('/{app_id}/releases/history', response_model=ReleasePage)
+async def release_history(
+    app_id: UUID,
+    before_version: int | None = Query(None, ge=1),
+    limit: int = Query(20, ge=1, le=50),
+    session: AsyncSession = Depends(get_session),
+):
+    active = await session.scalar(select(Application.active_version).where(Application.id == app_id))
+    if active is None:
+        raise HTTPException(404, '应用不存在')
+    query = select(DeploymentRelease).where(DeploymentRelease.app_id == app_id).options(
+        defer(DeploymentRelease.encrypted_snapshot), defer(DeploymentRelease.secret_hashes),
+        defer(DeploymentRelease.masked_artifact), defer(DeploymentRelease.artifact_unified_diff),
+    )
+    if before_version is not None:
+        query = query.where(DeploymentRelease.version < before_version)
+    rows = (await session.scalars(query.order_by(DeploymentRelease.version.desc()).limit(limit + 1))).all()
+    return {'active_version': active, 'items': rows[:limit], 'has_more': len(rows) > limit}
+
+
+@router.get('/{app_id}/releases/prefill', response_model=ReleasePrefill | None)
+async def release_prefill(app_id: UUID, session: AsyncSession = Depends(get_session)):
+    # A usable manifest may precede many failed or redacted releases, even on older pages.
+    result = await session.execute(select(
+        DeploymentRelease.version, DeploymentRelease.status, DeploymentRelease.masked_artifact,
+    ).where(
+        DeploymentRelease.app_id == app_id,
+        DeploymentRelease.status == ReleaseStatus.SUCCEEDED,
+        ~DeploymentRelease.masked_artifact.contains('[REDACTED]'),
+    ).order_by(DeploymentRelease.version.desc()).limit(1))
+    return result.mappings().one_or_none()
+
+
+@router.get('/{app_id}/releases/{version}', response_model=ReleaseRead)
+async def release_detail(app_id: UUID, version: int, session: AsyncSession = Depends(get_session)):
+    release = await session.scalar(select(DeploymentRelease).where(
+        DeploymentRelease.app_id == app_id, DeploymentRelease.version == version,
+    ).options(defer(DeploymentRelease.encrypted_snapshot), defer(DeploymentRelease.secret_hashes)))
+    if release is None:
+        raise HTTPException(404, '未找到对应的发布版本')
+    return release
 
 
 @router.post('/{app_id}/releases/preview')
@@ -161,49 +223,82 @@ async def get_recent_diffs(
     return await container.deployment_service.get_recent_deployments_and_diff(session, app_id, lookback_hours=lookback_hours)
 
 
+# Keep a strong reference until the mutation (including verification and audit) is finished.
+_running_releases: set[asyncio.Task] = set()
+
+
+def _log_line(line: str) -> str:
+    return line if len(line) <= 8192 else line[:8186] + '…[已截断]'
+
+
 @router.post('/{app_id}/releases/stream')
 async def deploy_release_stream(
     app_id: UUID,
     body: ReleaseCreate,
     operator: str = 'operator',
+    summary: bool = False,
     container: AppContainer = Depends(get_container),
 ):
-    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+    queue: asyncio.Queue[dict] | None = asyncio.Queue(maxsize=128)
+    skipped = 0
+
+    def offer(frame: dict):
+        nonlocal skipped
+        if queue is None:
+            return
+        # Never let a slow or disconnected reader stall a mutation under its lock.
+        if queue.full():
+            queue.get_nowait()
+            skipped += 1
+        queue.put_nowait(frame)
 
     async def push_log(line: str):
-        await queue.put({'type': 'log', 'line': line})
+        if queue is not None:
+            offer({'type': 'log', 'line': _log_line(line)})
 
     async def worker():
         try:
             async with container.session_factory() as session:
-                rel = await container.deployment_service.deploy_release(
-                    session,
-                    app_id,
-                    body,
-                    operator=operator,
-                    log_callback=push_log,
+                release = await container.deployment_service.deploy_release(
+                    session, app_id, body, operator=operator, log_callback=push_log,
                 )
-                await queue.put({
-                    'type': 'release',
-                    'release': ReleaseRead.model_validate(rel).model_dump(mode='json'),
-                })
-        except Exception as exc:
-            await queue.put({'type': 'error', 'detail': str(exc)})
-        finally:
-            await queue.put(None)
+                if queue is None:
+                    return
+                model = ReleaseReceipt if summary else ReleaseRead
+                receipt = model.model_validate(release).model_dump(mode='json')
+            offer({'type': 'release', 'release': receipt})
+        except (DeploymentFailed, DeploymentLockConflictError, LookupError, ValueError) as exc:
+            offer({'type': 'error', 'detail': _log_line(str(exc))})
+        except Exception:
+            offer({'type': 'error', 'detail': '发布结果未确认，请核对发布历史和目标服务状态。'})
 
     async def ndjson_generator():
-        task = asyncio.create_task(worker())
+        nonlocal skipped, queue
         try:
             while True:
-                frame = await queue.get()
-                if frame is None:
-                    break
+                try:
+                    async with asyncio.timeout(5):
+                        frame = await queue.get()
+                except TimeoutError:
+                    if task.done() and queue.empty():
+                        task.result()
+                        return
+                    yield '\n'
+                    continue
+                if skipped:
+                    count, skipped = skipped, 0
+                    yield json.dumps({'type': 'log', 'line': f'已省略 {count} 条较早的发布日志'}, ensure_ascii=False) + '\n'
                 yield json.dumps(frame, ensure_ascii=False) + '\n'
+                if frame['type'] != 'log':
+                    return
         finally:
-            await task
+            queue = None
 
-    return StreamingResponse(ndjson_generator(), media_type='application/x-ndjson')
+    task = asyncio.create_task(worker())
+    _running_releases.add(task)
+    task.add_done_callback(_running_releases.discard)
+    return LogResponse(ndjson_generator(), media_type='application/x-ndjson',
+                       headers={'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no'})
 
 
 @router.post('/{app_id}/rollback', response_model=ReleaseRead)

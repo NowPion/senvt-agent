@@ -5,11 +5,11 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_container, get_session
+from app.api.logs import LogResponse
 from app.runtime.container import AppContainer
 from app.approvals.models import TicketStatus
 from app.approvals.queue import TicketSource
@@ -273,6 +273,9 @@ async def stream_incident_traces(
                     yield ': keepalive\n\n'
                     continue
                 ev_type = item.get('event', 'trace')
+                if ev_type == 'replay':
+                    # End this GET so EventSource reconnects and replays durable traces.
+                    break
                 ev_data = item.get('data', {})
                 yield _format_sse(ev_type, ev_data)
                 if ev_type == 'state' and ev_data.get('state') in {
@@ -282,7 +285,7 @@ async def stream_incident_traces(
                 }:
                     break
 
-    return StreamingResponse(
+    return LogResponse(
         event_generator(),
         media_type='text/event-stream',
         headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},

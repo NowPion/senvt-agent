@@ -1,4 +1,5 @@
 import { request, responseError } from '../../shared/api/http';
+import { boundedLogLine, readNdjson } from './ndjson';
 
 export interface LogTarget { host_id: string; fingerprint: string }
 export type LogSource = LogTarget & (
@@ -34,35 +35,16 @@ export const logsApi = {
     });
     if (!response.ok) throw await responseError(response);
     if (!response.body) throw new Error('浏览器无法接收日志流');
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
     const finished = new Set<number>();
-    let pending = '';
-    try {
-      while (!signal.aborted) {
-        const { value, done } = await reader.read();
-        if (signal.aborted) return;
-        pending += decoder.decode(value, { stream: !done });
-        const frames = pending.split('\n');
-        pending = frames.pop() ?? '';
-        if (pending.length > 65536) throw new Error('日志行超出限制');
-        for (const frame of frames) {
-          if (!frame.trim()) continue;
-          const event: LogEvent = JSON.parse(frame);
-          if (!Number.isInteger(event.source) || !payload.sources[event.source] || finished.has(event.source)) {
-            throw new Error('日志来源与请求不一致');
-          }
-          if (event.type === 'end' || event.type === 'error') finished.add(event.source);
-          onEvent(event);
-        }
-        if (done) {
-          if (pending.trim() || finished.size !== payload.sources.length) throw new Error('日志连接意外中断');
-          return;
-        }
+    await readNdjson<LogEvent>(response.body, signal, (event) => {
+      if (!Number.isInteger(event.source) || !payload.sources[event.source] || finished.has(event.source)) {
+        throw new Error('日志来源与请求不一致');
       }
-    } finally {
-      if (!signal.aborted) await reader.cancel();
-      reader.releaseLock();
-    }
+      if (event.type === 'end' || event.type === 'error') finished.add(event.source);
+      if (event.type === 'line') event.text = boundedLogLine(event.text);
+      onEvent(event);
+      return finished.size === payload.sources.length;
+    });
+    if (!signal.aborted && finished.size !== payload.sources.length) throw new Error('日志连接意外中断');
   },
 };

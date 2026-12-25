@@ -1,26 +1,21 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef } from 'vue';
 import { api } from '../../app/api';
 import type { HostRead } from '../assets/types';
 import type { ApplicationRead } from '../applications/types';
-import type { ReleaseRead } from '../deployments/types';
+import ReleaseHistory from '../deployments/ReleaseHistory.vue';
 import type { ProjectStatus } from './api';
 import ProjectFiles from './ProjectFiles.vue';
 
 const props = defineProps<{ app: ApplicationRead; host: HostRead }>();
 const emit = defineEmits<{ writing: [state: boolean] }>();
-const releases = shallowRef<ReleaseRead[]>([]);
-const releaseIssue = ref('');
+const historyOpen = ref(false);
 const status = shallowRef<ProjectStatus>();
 const issue = ref('');
 const reading = ref(false);
 const request = new AbortController();
 const target = computed(() => ({ host_id: props.host.id, fingerprint: props.host.host_key_fingerprint || '', version: props.app.active_version }));
 onBeforeUnmount(() => { request.abort(); emit('writing', false); });
-onMounted(async () => {
-  try { releases.value = await api.listReleases(props.app.id); }
-  catch (e) { releaseIssue.value = e instanceof Error ? e.message : '版本读取失败'; }
-});
 async function loadStatus() {
   if (reading.value || !target.value.fingerprint) return;
   reading.value = true;
@@ -53,13 +48,9 @@ async function loadStatus() {
         </div>
         <p v-if="status.more" class="muted">仅展示前 200 个容器。</p>
       </template>
-      <details>
-        <summary>发布记录与脱敏差异 · {{ releases.length }}</summary>
-        <p v-if="releaseIssue" class="text-[var(--danger)]" role="alert">{{ releaseIssue }}</p>
-        <details v-for="release in releases" :key="release.id" class="mt-2">
-          <summary>v{{ release.version }} · {{ release.status === 'failed' ? '下发失败' : '已下发' }} · {{ new Date(release.created_at).toLocaleString('zh-CN') }}</summary>
-          <pre class="code-panel max-h-72 overflow-auto">{{ release.artifact_unified_diff || '与上个成功版本相比，清单无变化。' }}</pre>
-        </details>
+      <details @toggle="historyOpen = ($event.currentTarget as HTMLDetailsElement).open">
+        <summary>发布记录与脱敏差异</summary>
+        <ReleaseHistory v-if="historyOpen" :app-id="app.id" :active-version="app.active_version" />
       </details>
     </div>
   </section>

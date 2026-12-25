@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import { api } from '../../app/api';
 import type { ApplicationRead, AppProbeResult } from '../applications/types';
-import type { ReleaseRead } from './types';
+import type { ReleaseReceipt, ReleaseSummary } from './types';
 import HealthHistory from '../applications/HealthHistory.vue';
 import ProbeSettings from '../applications/ProbeSettings.vue';
 import HealthResult from './HealthResult.vue';
@@ -15,22 +15,21 @@ const props = defineProps<{ app: ApplicationRead; target: string; registry?: str
 const emit = defineEmits<{
   deleted: [id: string]; activated: [version: number]; busy: [value: boolean]; configured: [app: ApplicationRead];
 }>();
-const releases = shallowRef<ReleaseRead[]>([]);
-const loading = ref(true);
-const historyError = ref('');
+const history = ref<InstanceType<typeof ReleaseHistory>>();
+const loading = computed(() => history.value?.loading ?? true);
 const probe = shallowRef<AppProbeResult>();
 const probeError = ref('');
 const probing = ref(false);
 const probeRevision = ref(0);
 const configuring = ref(false);
 const drawerOpen = ref(false);
-const action = shallowRef<ReleaseRead | 'delete'>();
+const action = shallowRef<ReleaseSummary | 'delete'>();
 const confirmation = ref('');
 const confirmUnverified = ref(false);
 const targetUnverified = computed(() => action.value && action.value !== 'delete' && action.value.health?.healthy == null);
 const operationError = ref('');
 const busy = ref(false);
-const canChange = computed(() => !busy.value && !probing.value && !configuring.value && !loading.value && !historyError.value);
+const canChange = computed(() => !busy.value && !probing.value && !configuring.value && !!history.value?.ready);
 let disposed = false;
 
 // The parent keys this panel by application. Never apply work from its previous instance.
@@ -41,22 +40,6 @@ onBeforeRouteLeave(() => !busy.value);
 function setBusy(value: boolean) {
   busy.value = value;
   emit('busy', value);
-}
-
-async function loadHistory() {
-  loading.value = true;
-  historyError.value = '';
-  try {
-    const history = await api.listReleases(props.app.id);
-    if (disposed) return;
-    releases.value = history;
-    const latest = history.find((item) => item.status === 'succeeded');
-    if (latest && latest.version !== props.app.active_version) activate(latest.version);
-  } catch (reason) {
-    historyError.value = reason instanceof Error ? reason.message : '加载版本记录失败';
-  } finally {
-    loading.value = false;
-  }
 }
 
 async function probeNow() {
@@ -92,13 +75,13 @@ function configured(current: ApplicationRead) {
 }
 
 async function openDrawer() {
-  await loadHistory();
+  await history.value?.loadHistory();
   if (!disposed && canChange.value) drawerOpen.value = true;
 }
 
-function recordRelease(release: ReleaseRead) {
-  releases.value = [release, ...releases.value];
+function recordRelease(release: ReleaseReceipt) {
   if (release.status === 'succeeded') activate(release.version);
+  void history.value?.loadHistory();
 }
 
 async function confirmAction() {
@@ -120,7 +103,7 @@ async function confirmAction() {
     }
   } catch (reason) {
     operationError.value = reason instanceof Error ? reason.message : '操作失败';
-    if (!disposed && pending !== 'delete') void loadHistory();
+    if (!disposed && pending !== 'delete') void history.value?.loadHistory();
   } finally {
     action.value = undefined;
     confirmation.value = '';
@@ -129,7 +112,6 @@ async function confirmAction() {
   }
 }
 
-onMounted(loadHistory);
 </script>
 
 <template>
@@ -188,20 +170,8 @@ onMounted(loadHistory);
       :disabled="!app.healthcheck_url" :app-id="app.id" :active-version="app.active_version" :refresh-key="probeRevision"
     />
     <section class="panel">
-      <div class="panel-head">
-        <h2>发布历史</h2>
-        <span v-if="!loading && !historyError" class="muted text-[13px]">{{ releases.length }} 个版本</span>
-      </div>
-      <div v-if="loading" class="empty-state" role="status">正在加载版本记录…</div>
-      <div v-else-if="historyError" class="empty-state" role="alert">
-        <p class="mb-2">发布历史加载失败 · {{ historyError }}</p>
-        <el-button @click="loadHistory">重试</el-button>
-      </div>
-      <div v-else-if="!releases.length" class="empty-state">还没有发布记录。点击「发布新版本」编辑首份清单。</div>
-      <ReleaseHistory
-        v-else :releases="releases" :active-version="app.active_version" :disabled="!canChange"
-        @rollback="action = $event"
-      />
+      <ReleaseHistory ref="history" :app-id="app.id" :active-version="app.active_version" allow-rollback
+        :disabled="!canChange" @activated="activate" @rollback="action = $event" />
     </section>
     <el-dialog
       v-if="action" :model-value="true" :title="action === 'delete' ? '删除应用' : `确认回滚到 v${action.version}`"
@@ -233,8 +203,8 @@ onMounted(loadHistory);
       </template>
     </el-dialog>
     <DeployDrawer
-      v-if="drawerOpen" :app="app" :target="target" :releases="releases" @close="drawerOpen = false"
-      @busy="setBusy" @released="recordRelease" @failed="loadHistory"
+      v-if="drawerOpen" :app="app" :target="target" @close="drawerOpen = false"
+      @busy="setBusy" @released="recordRelease" @failed="history?.loadHistory()"
     />
   </div>
 </template>

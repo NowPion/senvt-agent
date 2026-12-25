@@ -34,32 +34,29 @@ export function subscribeIncidentStream(
     return () => {};
   }
   const source = new EventSource(`/api/v1/incidents/${incidentId}/stream`);
-  let reachedStopState = false;
+  let closed = false;
 
-  source.addEventListener('trace', (ev) => {
-    const data = JSON.parse((ev as MessageEvent).data) as TraceRead;
-    handlers.onTrace(data);
-  });
-  source.addEventListener('approval_ticket', () => {
-    handlers.onApprovalTicket?.();
-  });
-  source.addEventListener('state', (ev) => {
+  function trace(ev: Event) {
+    handlers.onTrace(JSON.parse((ev as MessageEvent).data) as TraceRead);
+  }
+  function ticket() { handlers.onApprovalTicket?.(); }
+  function state(ev: Event) {
     const data = JSON.parse((ev as MessageEvent).data) as { state: string; rca?: RCAReport };
-    if (STREAM_END_STATES.has(data.state)) {
-      reachedStopState = true;
-      source.close();
-    }
+    if (STREAM_END_STATES.has(data.state)) stop();
     handlers.onState(data.state, data.rca);
-  });
-  source.onerror = () => {
-    // Close cleanly only if server ended after reaching pause/terminal state;
-    // otherwise keep EventSource open so browser auto-reconnects on transient network drops.
-    if (reachedStopState) {
-      source.close();
-    }
-  };
-  return () => {
-    reachedStopState = true;
+  }
+  function stop() {
+    if (closed) return;
+    closed = true;
+    source.removeEventListener('trace', trace);
+    source.removeEventListener('approval_ticket', ticket);
+    source.removeEventListener('state', state);
     source.close();
-  };
+  }
+
+  // EventSource automatically reconnects this read-only GET until explicitly closed.
+  source.addEventListener('trace', trace);
+  source.addEventListener('approval_ticket', ticket);
+  source.addEventListener('state', state);
+  return stop;
 }

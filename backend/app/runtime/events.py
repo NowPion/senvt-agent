@@ -6,6 +6,8 @@ import json
 from typing import Any
 from uuid import UUID
 
+import anyio
+
 
 @asynccontextmanager
 async def _cleanup_on_exit(cleanup: Callable[..., Awaitable[Any]], *args: Any) -> AsyncIterator[None]:
@@ -13,11 +15,12 @@ async def _cleanup_on_exit(cleanup: Callable[..., Awaitable[Any]], *args: Any) -
     try:
         yield
     except BaseException:
-        with suppress(Exception):
+        with anyio.CancelScope(shield=True), suppress(Exception):
             await cleanup(*args)
         raise
     else:
-        await cleanup(*args)
+        with anyio.CancelScope(shield=True):
+            await cleanup(*args)
 
 
 class TraceEventBroker:
@@ -36,8 +39,14 @@ class TraceEventBroker:
         if self.redis_client is not None:
             await self.redis_client.publish(self._channel(incident_id), json.dumps(event, ensure_ascii=False))
             return
-        for queue in list(self._subscribers.get(incident_id, ())):
-            await queue.put(event)
+        for queue in self._subscribers.get(incident_id, ()):
+            if queue.full():
+                # A slow SSE client must not stall other subscribers or the diagnosis.
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait({'event': 'replay'})
+            else:
+                queue.put_nowait(event)
 
     @asynccontextmanager
     async def stream(self, incident_id: UUID) -> AsyncIterator[Callable[[float], Awaitable[dict[str, Any] | None]]]:
@@ -60,7 +69,7 @@ class TraceEventBroker:
                     yield _next_redis
             return
 
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
         self._subscribers[incident_id].add(queue)
 
         async def _next_local(timeout: float = 15.0) -> dict[str, Any] | None:

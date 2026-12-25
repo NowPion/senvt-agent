@@ -20,13 +20,20 @@ it('does not contact a host on entry and drops old remote data after navigating 
   vi.spyOn(api, 'listApps').mockResolvedValue([{ id: 'one', slug: 'api', name: '订单', target_type: 'docker_compose',
     host_id: 'host', active_version: 2 } as Awaited<ReturnType<typeof api.listApps>>[number]]);
   vi.spyOn(api, 'listHosts').mockResolvedValue([{ id: 'host', name: '主机甲', host_key_fingerprint: 'pin' } as Awaited<ReturnType<typeof api.listHosts>>[number]]);
-  vi.spyOn(api, 'listReleases').mockResolvedValue([]);
+  const releases = vi.spyOn(api, 'listReleases').mockResolvedValue({ items: [], active_version: 2, has_more: false });
   const status = vi.spyOn(api, 'projectStatus');
   const files = vi.spyOn(api, 'projectFiles').mockResolvedValue({ files: [{ name: 'web.conf', size: 10 }] });
   const { wrapper, router } = await open('/projects?appId=one');
   try {
     expect(files).not.toHaveBeenCalled();
     expect(status).not.toHaveBeenCalled();
+    expect(releases).not.toHaveBeenCalled();
+    const history = wrapper.get('details');
+    (history.element as HTMLDetailsElement).open = true;
+    await history.trigger('toggle');
+    await flushPromises();
+    expect(wrapper.text()).toContain('还没有发布记录');
+    expect(releases).toHaveBeenCalledOnce();
     await wrapper.findAll('button').find(item => item.text() === '读取文件列表')!.trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('web.conf');

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { api } from '../../../src/app/api';
 import type { ApplicationRead } from '../../../src/features/applications/types';
-import type { ReleaseRead } from '../../../src/features/deployments/types';
+import type { ReleasePage, ReleaseRead } from '../../../src/features/deployments/types';
 import AppsDeployPage from '../../../src/pages/AppsDeployPage.vue';
 
 const first: ApplicationRead = {
@@ -21,6 +21,10 @@ const release: ReleaseRead = {
   note: '支付通道更新', created_at: '2026-12-01T01:00:00Z',
   health: { healthy: null, detail: '探针超时', checked_at: '2026-12-01T01:01:00Z' },
 };
+
+function history(items: ReleaseRead[], active_version = 1, has_more = false): ReleasePage {
+  return { items, active_version, has_more };
+}
 
 async function openPage(appId: string) {
   vi.spyOn(api, 'listApps').mockResolvedValue([first, second]);
@@ -45,15 +49,16 @@ afterEach(() => { vi.restoreAllMocks(); });
 
 describe('application release context', () => {
   it('keeps the requested application and its investigation link when the previous history arrives late', async () => {
-    let finish!: (history: ReleaseRead[]) => void;
-    const pending = new Promise<ReleaseRead[]>((resolve) => { finish = resolve; });
-    vi.spyOn(api, 'listReleases').mockImplementation((id) => id === 'store' ? pending : Promise.resolve([release]));
+    let finish!: (page: ReleasePage) => void;
+    const pending = new Promise<ReleasePage>((resolve) => { finish = resolve; });
+    const list = vi.spyOn(api, 'listReleases').mockImplementation((id) => id === 'store' ? pending : Promise.resolve(history([release])));
     const { router, wrapper } = await openPage('store');
     try {
       expect(wrapper.text()).toContain('未配置探针');
       await router.push('/apps?appId=payments');
       await flushPromises();
-      finish([{ ...release, id: 'store-1', app_id: 'store', note: '订单服务更新' }]);
+      expect(list.mock.calls[0][1].aborted).toBe(true);
+      finish(history([{ ...release, id: 'store-1', app_id: 'store', note: '订单服务更新' }]));
       await flushPromises();
       expect(wrapper.text()).toContain('支付通道更新');
       expect(wrapper.text()).not.toContain('订单服务更新');
@@ -65,12 +70,44 @@ describe('application release context', () => {
     }
   });
 
+  it('loads only the selected release and never substitutes a previous version when navigating older pages', async () => {
+    const recent = { ...release, version: 2, id: 'v2', note: '最新版本', health: { ...release.health!, healthy: true } };
+    const list = vi.spyOn(api, 'listReleases').mockResolvedValueOnce(history([recent], 2, true))
+      .mockResolvedValueOnce(history([release], 2)).mockResolvedValue(history([recent], 2, true));
+    let complete!: (data: ReleaseRead) => void;
+    const read = vi.spyOn(api, 'getRelease').mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }))
+      .mockResolvedValue({ ...release, masked_artifact: 'older manifest' });
+    const { wrapper } = await openPage('payments');
+    const click = (name: string) => wrapper.findAll('button').find(button => button.text() === name)!.trigger('click');
+    try {
+      expect(read).not.toHaveBeenCalled();
+      await click('查看脱敏差异与清单');
+      await flushPromises();
+      await click('更早版本');
+      await flushPromises();
+      expect(list.mock.calls[1][2]).toBe(2);
+      expect(read.mock.calls[0][2].aborted).toBe(true);
+      expect(wrapper.text()).not.toContain('最新版本');
+      expect(wrapper.text()).toContain('回滚到 v1');
+      await click('查看脱敏差异与清单');
+      await flushPromises();
+      complete({ ...recent, masked_artifact: 'obsolete manifest' });
+      await flushPromises();
+      expect(wrapper.text()).toContain('older manifest');
+      expect(wrapper.text()).not.toContain('obsolete manifest');
+      await click('上一页');
+      await flushPromises();
+      expect(wrapper.text()).toContain('最新版本');
+      expect(wrapper.text()).not.toContain('older manifest');
+    } finally { wrapper.unmount(); }
+  });
+
   it('blocks unhealthy targets and clears explicit confirmation after cancelling an unverified rollback', async () => {
-    vi.spyOn(api, 'listReleases').mockResolvedValue([
+    vi.spyOn(api, 'listReleases').mockResolvedValue(history([
       { ...release, version: 3, id: 'v3', health: { ...release.health!, healthy: true } },
       { ...release, version: 2, id: 'v2', health: { ...release.health!, healthy: false } },
       { ...release, health: null },
-    ]);
+    ], 3));
     const { wrapper } = await openPage('payments');
     try {
       const button = (name: string) => wrapper.findAll('button').find(item => item.text() === name)!;
@@ -89,7 +126,7 @@ describe('application release context', () => {
   });
 
   it('preserves the typed address on conflict and enables checks after saving an unmonitored app', async () => {
-    vi.spyOn(api, 'listReleases').mockResolvedValue([]);
+    vi.spyOn(api, 'listReleases').mockResolvedValue(history([]));
     const address = 'docker://order-api';
     vi.spyOn(api, 'configureHealthcheck').mockRejectedValueOnce(new Error('配置已更新'))
       .mockResolvedValue({ ...first, healthcheck_url: address });
@@ -117,7 +154,7 @@ describe('application release context', () => {
   });
 
   it('refreshes probe samples after a manual check while keeping the release result intact', async () => {
-    vi.spyOn(api, 'listReleases').mockResolvedValue([release]);
+    vi.spyOn(api, 'listReleases').mockResolvedValue(history([release]));
     vi.spyOn(api, 'probeAppNow').mockResolvedValue({
       app_id: 'payments', healthcheck_url: second.healthcheck_url, healthy: true, detail: 'HTTP 200',
     });
@@ -139,7 +176,7 @@ describe('application release context', () => {
   });
 
   it('shows inconclusive post-release and manual checks as unknown on a direct application link', async () => {
-    vi.spyOn(api, 'listReleases').mockResolvedValue([release]);
+    vi.spyOn(api, 'listReleases').mockResolvedValue(history([release]));
     vi.spyOn(api, 'probeAppNow').mockResolvedValue({
       app_id: 'payments', healthcheck_url: second.healthcheck_url, healthy: null, detail: '探针不可用',
     });

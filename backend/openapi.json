@@ -2239,6 +2239,181 @@
         }
       }
     },
+    "/api/v1/apps/{app_id}/releases/history": {
+      "get": {
+        "tags": [
+          "apps"
+        ],
+        "summary": "Release History",
+        "operationId": "release_history_api_v1_apps__app_id__releases_history_get",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "App Id"
+            }
+          },
+          {
+            "name": "before_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before Version"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleasePage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/apps/{app_id}/releases/prefill": {
+      "get": {
+        "tags": [
+          "apps"
+        ],
+        "summary": "Release Prefill",
+        "operationId": "release_prefill_api_v1_apps__app_id__releases_prefill_get",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "App Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ReleasePrefill"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Release Prefill Api V1 Apps  App Id  Releases Prefill Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/apps/{app_id}/releases/{version}": {
+      "get": {
+        "tags": [
+          "apps"
+        ],
+        "summary": "Release Detail",
+        "operationId": "release_detail_api_v1_apps__app_id__releases__version__get",
+        "parameters": [
+          {
+            "name": "app_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "App Id"
+            }
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Version"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/apps/{app_id}/releases/preview": {
       "post": {
         "tags": [
@@ -2375,6 +2550,16 @@
               "type": "string",
               "default": "operator",
               "title": "Operator"
+            }
+          },
+          {
+            "name": "summary",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Summary"
             }
           }
         ],
@@ -12362,6 +12547,54 @@
         ],
         "title": "ReleaseHealthSummary"
       },
+      "ReleasePage": {
+        "properties": {
+          "active_version": {
+            "type": "integer",
+            "title": "Active Version"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ReleaseSummary"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "has_more": {
+            "type": "boolean",
+            "title": "Has More"
+          }
+        },
+        "type": "object",
+        "required": [
+          "active_version",
+          "items",
+          "has_more"
+        ],
+        "title": "ReleasePage"
+      },
+      "ReleasePrefill": {
+        "properties": {
+          "version": {
+            "type": "integer",
+            "title": "Version"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReleaseStatus"
+          },
+          "masked_artifact": {
+            "type": "string",
+            "title": "Masked Artifact"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version",
+          "status",
+          "masked_artifact"
+        ],
+        "title": "ReleasePrefill"
+      },
       "ReleasePreview": {
         "properties": {
           "active_version": {
@@ -12408,6 +12641,16 @@
           "status": {
             "$ref": "#/components/schemas/ReleaseStatus"
           },
+          "health": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HealthRead"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "rollback_from_version": {
             "anyOf": [
               {
@@ -12419,6 +12662,79 @@
             ],
             "title": "Rollback From Version"
           },
+          "secret_change_flags": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Secret Change Flags"
+          },
+          "operator": {
+            "type": "string",
+            "title": "Operator"
+          },
+          "note": {
+            "type": "string",
+            "title": "Note"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "masked_artifact": {
+            "type": "string",
+            "title": "Masked Artifact"
+          },
+          "artifact_unified_diff": {
+            "type": "string",
+            "title": "Artifact Unified Diff"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "app_id",
+          "version",
+          "status",
+          "rollback_from_version",
+          "secret_change_flags",
+          "operator",
+          "note",
+          "created_at",
+          "masked_artifact",
+          "artifact_unified_diff"
+        ],
+        "title": "ReleaseRead"
+      },
+      "ReleaseStatus": {
+        "type": "string",
+        "enum": [
+          "succeeded",
+          "failed",
+          "rolled_back"
+        ],
+        "title": "ReleaseStatus"
+      },
+      "ReleaseSummary": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "app_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "App Id"
+          },
+          "version": {
+            "type": "integer",
+            "title": "Version"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReleaseStatus"
+          },
           "health": {
             "anyOf": [
               {
@@ -12429,13 +12745,16 @@
               }
             ]
           },
-          "masked_artifact": {
-            "type": "string",
-            "title": "Masked Artifact"
-          },
-          "artifact_unified_diff": {
-            "type": "string",
-            "title": "Artifact Unified Diff"
+          "rollback_from_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rollback From Version"
           },
           "secret_change_flags": {
             "additionalProperties": {
@@ -12465,23 +12784,12 @@
           "version",
           "status",
           "rollback_from_version",
-          "masked_artifact",
-          "artifact_unified_diff",
           "secret_change_flags",
           "operator",
           "note",
           "created_at"
         ],
-        "title": "ReleaseRead"
-      },
-      "ReleaseStatus": {
-        "type": "string",
-        "enum": [
-          "succeeded",
-          "failed",
-          "rolled_back"
-        ],
-        "title": "ReleaseStatus"
+        "title": "ReleaseSummary"
       },
       "ResolutionNote": {
         "properties": {

@@ -1,4 +1,4 @@
-import type { ReleaseRead } from './types';
+import type { ReleasePrefill } from './types';
 
 export interface PrefillChoice {
   content: string;
@@ -6,7 +6,7 @@ export interface PrefillChoice {
   hadRedactedLatest: boolean;
 }
 
-export function pickSafePrefillArtifact(releases: ReleaseRead[], fallbackTemplate: string): PrefillChoice {
+export function pickSafePrefillArtifact(releases: ReleasePrefill[], fallbackTemplate: string): PrefillChoice {
   let hadRedactedLatest = false;
   // The API orders snapshots newest first. Failed releases never became active.
   for (const release of releases) {

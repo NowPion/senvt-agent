@@ -3,15 +3,16 @@ import { nextTick, onBeforeUnmount, reactive, ref, shallowRef } from 'vue';
 import { api } from '../../app/api';
 import { ApiError } from '../../shared/api/http';
 import type { ApplicationRead } from '../applications/types';
-import type { ReleasePayload, ReleasePreview, ReleaseRead } from './types';
+import type { ReleasePayload, ReleasePreview, ReleaseReceipt } from './types';
 import type { DeployWorkspace } from './deployWorkspace';
 import { pickSafePrefillArtifact } from './deployPrefill';
 import { prepareRelease, sampleManifest, type VariablePair } from './releaseDraft';
 import HealthResult from './HealthResult.vue';
 
-const props = defineProps<{ app: ApplicationRead; target: string; releases: ReleaseRead[] }>();
-const emit = defineEmits<{ close: []; busy: [value: boolean]; released: [release: ReleaseRead]; failed: [] }>();
-const prefill = pickSafePrefillArtifact(props.releases, '');
+const props = defineProps<{ app: ApplicationRead; target: string }>();
+const emit = defineEmits<{ close: []; busy: [value: boolean]; released: [release: ReleaseReceipt]; failed: [] }>();
+const sourceVersion = ref<number | null>(null);
+const skippedRedactions = ref(false);
 const groups = reactive([
   { label: '环境变量', secret: false, rows: [] as VariablePair[] },
   { label: '加密密钥', secret: true, rows: [] as VariablePair[] },
@@ -28,24 +29,32 @@ const needsRefresh = ref(false);
 const baseline = ref(props.app.active_version);
 let historyChanged = false;
 const deploying = ref(false);
-const result = shallowRef<ReleaseRead>();
+const result = shallowRef<ReleaseReceipt>();
 const deployError = ref('');
-const empty = ref(!prefill.content);
-let disposed = false;
+const empty = ref(true);
+const lifetime = new AbortController();
+let stream: AbortController | undefined;
+let editorListener: { dispose(): void } | undefined;
 
 async function openEditor() {
   editorError.value = '';
   try {
-    const { openWorkspace } = await import('./deployWorkspace');
-    if (disposed || !editorEl.value || !termEl.value) return;
+    const [{ openWorkspace }, candidate] = await Promise.all([
+      import('./deployWorkspace'), baseline.value ? api.getReleasePrefill(props.app.id, lifetime.signal) : null,
+    ]);
+    if (lifetime.signal.aborted || !editorEl.value || !termEl.value) return;
+    const prefill = pickSafePrefillArtifact(candidate ? [candidate] : [], '');
+    sourceVersion.value = prefill.sourceVersion;
+    skippedRedactions.value = prefill.hadRedactedLatest || (prefill.sourceVersion ?? 0) < baseline.value;
+    empty.value = !prefill.content;
     const session = openWorkspace(editorEl.value, termEl.value, prefill.content);
     workspace.value = session;
-    session.yaml.onDidChangeModelContent(() => {
+    editorListener = session.yaml.onDidChangeModelContent(() => {
       empty.value = session.yaml.getModel()?.getValueLength() === 0;
       draftError.value = '';
     });
   } catch (reason) {
-    editorError.value = reason instanceof Error ? reason.message : '无法加载编辑器';
+    if (!lifetime.signal.aborted) editorError.value = reason instanceof Error ? reason.message : '无法加载编辑器';
   }
 }
 
@@ -53,15 +62,16 @@ async function refreshBaseline() {
   reviewing.value = true;
   try {
     const latest = (await api.listApps()).find(app => app.id === props.app.id);
+    if (lifetime.signal.aborted) return;
     if (!latest) throw new Error('应用已被删除，无法继续发布');
     baseline.value = latest.active_version;
     needsRefresh.value = false;
     historyChanged = true;
     draftError.value = '';
   } catch (reason) {
-    draftError.value = reason instanceof Error ? reason.message : '无法更新版本基线';
+    if (!lifetime.signal.aborted) draftError.value = reason instanceof Error ? reason.message : '无法更新版本基线';
   } finally {
-    reviewing.value = false;
+    if (!lifetime.signal.aborted) reviewing.value = false;
   }
 }
 
@@ -74,14 +84,17 @@ async function review() {
   reviewing.value = true;
   workspace.value.yaml.updateOptions({ readOnly: true });
   try {
-    const preview = await api.previewRelease(props.app.id, payload);
-    if (!disposed) draft.value = { payload, preview };
+    const preview = await api.previewRelease(props.app.id, payload, lifetime.signal);
+    if (!lifetime.signal.aborted) draft.value = { payload, preview };
   } catch (reason) {
+    if (lifetime.signal.aborted) return;
     needsRefresh.value = reason instanceof ApiError && reason.status === 409;
     draftError.value = reason instanceof Error ? reason.message : '预检失败，请重新核对应用和清单';
   } finally {
-    reviewing.value = false;
-    if (!disposed) workspace.value.yaml.updateOptions({ readOnly: false });
+    if (!lifetime.signal.aborted) {
+      reviewing.value = false;
+      workspace.value.yaml.updateOptions({ readOnly: false });
+    }
   }
 }
 
@@ -89,6 +102,8 @@ async function submit() {
   const session = workspace.value;
   const payload = draft.value?.payload;
   if (!session || !payload || deploying.value) return;
+  const active = new AbortController();
+  stream = active;
   draft.value = undefined;
   deploying.value = true;
   emit('busy', true);
@@ -97,25 +112,30 @@ async function submit() {
   session.log(`开始发布 ${props.app.slug} · ${props.app.env}`);
   try {
     const release = await api.deployReleaseStream(props.app.id, payload, (line) => {
-      if (!disposed) session.log(line);
-    });
-    if (disposed) return;
+      if (stream === active && !active.signal.aborted) session.log(line);
+    }, active.signal);
+    active.signal.throwIfAborted();
     result.value = release;
+    historyChanged = false;
     emit('released', release);
     session.log(`v${release.version} · ${release.status}`);
     for (const group of groups) group.rows.length = 0;
   } catch (reason) {
-    if (disposed) return;
+    if (lifetime.signal.aborted) return;
     historyChanged = true;
     needsRefresh.value = true;
-    deployError.value = reason instanceof Error ? reason.message : '无法获取发布结果';
+    deployError.value = active.signal.aborted ? '已停止接收日志，服务端可能仍在执行发布。'
+      : reason instanceof Error ? reason.message : '无法获取发布结果';
     session.log(deployError.value);
     session.yaml.updateOptions({ readOnly: false });
   } finally {
-    deploying.value = false;
-    emit('busy', false);
-    await nextTick();
-    termEl.value?.scrollIntoView({ block: 'nearest' });
+    stream = undefined;
+    if (!lifetime.signal.aborted) {
+      deploying.value = false;
+      emit('busy', false);
+      await nextTick();
+      if (!lifetime.signal.aborted) termEl.value?.scrollIntoView?.({ block: 'nearest' });
+    }
   }
 }
 
@@ -125,7 +145,9 @@ function close() {
 }
 
 onBeforeUnmount(() => {
-  disposed = true;
+  lifetime.abort();
+  stream?.abort();
+  editorListener?.dispose();
   workspace.value?.dispose();
 });
 </script>
@@ -143,12 +165,12 @@ onBeforeUnmount(() => {
         <p class="mono mt-1">{{ target }}</p>
       </div>
       <el-alert
-        v-if="prefill.hadRedactedLatest" type="warning" :closable="false"
+        v-if="skippedRedactions" type="warning" :closable="false"
         title="已跳过含脱敏值的成功版本。请核对清单来源，并在加密密钥中补齐敏感值。"
       />
       <div>
         <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <h3 class="font-semibold">YAML 清单 {{ prefill.sourceVersion ? `· 取自 v${prefill.sourceVersion}` : '' }}</h3>
+          <h3 class="font-semibold">YAML 清单 {{ sourceVersion ? `· 取自 v${sourceVersion}` : '' }}</h3>
           <el-button
             v-if="empty && workspace" :disabled="deploying || !!result" @click="workspace?.yaml.setValue(sampleManifest(app))"
           >插入示例</el-button>
@@ -191,14 +213,18 @@ onBeforeUnmount(() => {
         </strong>
         <HealthResult label="发布后检查" :check="result.health" />
       </div>
-      <el-alert v-if="deployError" type="error" title="发布未完成，请核对发布历史后再重试" :description="deployError" :closable="false" />
+      <el-alert v-if="deployError" type="warning" title="发布结果未确认，请先核对发布历史，避免重复提交" :description="deployError" :closable="false" />
       <div>
         <h3 class="mb-2 font-semibold">实时发布日志</h3>
         <div class="overflow-hidden rounded-lg bg-[#152a3a] p-3"><div ref="termEl" /></div>
       </div>
     </div>
     <template #footer>
-      <el-button :disabled="deploying" @click="close">{{ result ? '返回发布历史' : '关闭' }}</el-button>
+      <div v-if="deploying" class="flex flex-wrap items-center justify-end gap-2">
+        <span class="muted text-sm">停止等待只会断开日志，不会取消已接收的发布。</span>
+        <el-button @click="stream?.abort()">停止等待</el-button>
+      </div>
+      <el-button v-else @click="close">{{ result || deployError ? '返回发布历史' : '关闭' }}</el-button>
     </template>
     <el-dialog
       v-if="draft" :model-value="true" title="确认发布" width="min(640px, 94vw)" append-to-body
