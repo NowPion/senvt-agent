@@ -65,6 +65,19 @@ async def _cancel_approvals(session: AsyncSession, incident: Incident, reason: s
     ).values(status=TicketStatus.REJECTED, decided_at=utcnow(), approver='告警中心', rejection_guidance=reason))
 
 
+async def handoff_interrupted_probes(session: AsyncSession) -> None:
+    """Only the initial probe diagnosis belongs to the Worker. A rejected plan resumes in the API."""
+    has_ticket = select(ApprovalTicket.id).where(ApprovalTicket.incident_id == Incident.id).exists()
+    interrupted = await session.scalars(update(Incident).where(
+        Incident.source == 'health_probe', ~has_ticket,
+        Incident.state.in_((IncidentState.DEDUPLICATING, IncidentState.TRIAGING,
+                            IncidentState.INVESTIGATING, IncidentState.PLANNING)),
+    ).values(state=IncidentState.ESCALATED).returning(Incident.id))
+    session.add_all(AgentRunTrace(incident_id=key, agent_role='应用探针', tool_name='diagnosis_interrupted',
+                                  summary='后台任务切换，自动诊断中断，未执行变更，请人工核对服务状态。')
+                    for key in interrupted)
+
+
 async def retire_probe(session: AsyncSession, app_id: UUID) -> None:
     """Changing a target makes its old evidence inconclusive, not recovered."""
     key = f'{app_id}:BuiltInHealthProbeFailed'

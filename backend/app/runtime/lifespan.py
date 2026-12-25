@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from app.deployments.models import Application
 from app.incidents.delivery import delivery_loop
+from app.incidents.signals import handoff_interrupted_probes
 from app.operations.monitor.service import monitor_loop
 from app.operations.schedules.service import scheduler_loop
 from app.runtime.container import AppContainer
@@ -109,6 +110,9 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
             async def jobs(_connection):
                 async with AsyncExitStack() as active:
                     if engine is not None and run_workers:
+                        if run_prober:
+                            async with services.session_factory.begin() as session:
+                                await handoff_interrupted_probes(session)
                         tasks = [asyncio.create_task(loop(services), name=loop.__name__)
                                  for loop in (scheduler_loop, monitor_loop, delivery_loop)]
                         active.push_async_callback(_stop_personal_tasks, tasks)
