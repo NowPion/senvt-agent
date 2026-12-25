@@ -42,6 +42,7 @@ class ModelContext:
         aliases = {}
         identities: dict[str, dict[str, None]] = {}
         replacements = {}
+        labels, private = set(), set()
         self.ports = set()
         self.host_hint = ''
         for host in hosts:
@@ -58,8 +59,11 @@ class ModelContext:
                 else:
                     for value in (address.compressed, address.exploded):
                         identities.setdefault(value, {})[alias] = None
+            labels.update((host.name.strip().casefold(), host.username.strip().casefold()))
+            private.update((host.ip.strip().casefold(), str(host.id), str(host.secret_id)))
             replacements.setdefault(host.username.strip().casefold(), '[SSH用户]')
             if host.host_key_fingerprint:
+                private.add(host.host_key_fingerprint.casefold())
                 replacements[host.host_key_fingerprint.casefold()] = '[指纹]'
             replacements[str(host.secret_id)] = '[凭据]'
             self.ports.add(str(host.port))
@@ -73,6 +77,8 @@ class ModelContext:
         self._pattern = re.compile(r'(?<![a-z0-9_-])(?:' + '|'.join(map(re.escape, tokens)) + r')(?![a-z0-9_-])',
                                    re.I | re.ASCII) if tokens else None
         self._replacements = replacements
+        # Only a complete, identifier-shaped name/login may also be a catalog label. Never an endpoint or credential.
+        self._resource_labels = {name for name in labels - private if re.fullmatch(r'\w[\w.$-]{0,127}', name)}
 
     @classmethod
     async def inventory(cls, session: AsyncSession, snapshots: dict[UUID, str] | None = None):
@@ -90,12 +96,16 @@ class ModelContext:
             value = _PORT.sub(lambda m: m['label'] + '[SSH端口]' if m['number'] in self.ports else m[0], value)
         return value
 
-    def data(self, value, *, protocol: bool = False):
+    def resource(self, value: str) -> str:
+        """Only for identifiers in known resource fields, never user prose, logs or arbitrary tool arguments."""
+        return scrub_sensitive_text(value) if value.casefold() in self._resource_labels else self.text(value)
+
+    def data(self, value, *, protocol: bool = False, resource_fields: dict | bool = False):
         """Project structured values before JSON encoding, preserving numeric evidence and schema keys."""
         if isinstance(value, str):
-            return self.text(value)
+            return self.resource(value) if resource_fields is True else self.text(value)
         if isinstance(value, list):
-            return [self.data(item, protocol=protocol) for item in value]
+            return [self.data(item, protocol=protocol, resource_fields=resource_fields) for item in value]
         if isinstance(value, dict):
             projected = {}
             for key, item in value.items():
@@ -105,7 +115,8 @@ class ModelContext:
                 elif _PRIVATE_FIELD.fullmatch(key) or (key == 'port' and str(item) in self.ports):
                     projected[key] = '[REDACTED]'
                 else:
-                    projected[key] = self.data(item, protocol=protocol)
+                    fields = resource_fields.get(key, False) if isinstance(resource_fields, dict) else False
+                    projected[key] = self.data(item, protocol=protocol, resource_fields=fields)
             return projected
         return value
 

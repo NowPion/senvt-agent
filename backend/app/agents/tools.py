@@ -1,5 +1,6 @@
 from collections.abc import Callable
 import json
+import re
 import time
 from typing import Any
 from uuid import UUID
@@ -21,6 +22,63 @@ ROLE_LABELS = {
     'k8s': 'Kubernetes Specialist',
     'host': 'Host & Docker Specialist',
 }
+
+# Only these paths are identifiers in DatabaseTurn's summaries and validated audit arguments.
+_TABLE = {'schema_name': True, 'table': True}
+_COUNT = {**_TABLE, 'condition': {'field': True}}
+_ROWS = {**_COUNT, 'columns': True, 'order': True}
+_DATABASE_ARGS = {'database_describe_table': _TABLE, 'database_count_rows': _COUNT, 'database_query_rows': _ROWS}
+_DATABASE_RESULTS = {
+    'database_list_tables': {'tables': _TABLE},
+    'database_describe_table': {'columns': {'name': True}},
+    'database_count_rows': {'table': True},
+    'database_query_rows': _ROWS,
+}
+
+# Match only the name column in the fixed formats emitted by HostReadonlyToolset, never Docker logs.
+_CONTAINER = r'([A-Za-z0-9][A-Za-z0-9_.-]{0,127})'
+_DOCKER_NAMES = {
+    'docker_ps_inspect': re.compile(r'[a-f0-9]+\t' + _CONTAINER + r'\t[^\t]+\t[a-z]+\t'),
+    'docker_stats_snapshot': re.compile(_CONTAINER + r'\tCPU=[^\t]+\tMEM=[^\t]+\tNET=[^\t]+\tPIDS='),
+    'docker_inspect_container': re.compile(r'Name=/?' + _CONTAINER + r' State=[a-z]+\b'),
+}
+
+
+class _ToolReplay:
+    """Project only the model copy. Discovery is scoped to this bounded loop, not shared ModelContext instances."""
+
+    def __init__(self, privacy: ModelContext):
+        self.privacy = privacy
+        self.containers: set[str] = set()
+
+    def arguments(self, name, args):
+        fields = _DATABASE_ARGS.get(name, False)
+        if name in {'docker_inspect_container', 'docker_logs_stats', 'propose_remediation_action'}:
+            container = args.get('container_name')
+            if isinstance(container, str) and container in self.containers:
+                fields = {'container_name': True}
+        return self.privacy.data(args, resource_fields=fields)
+
+    def output(self, name, output):
+        if self.privacy is NO_HOST:
+            return self.privacy.text(output)
+        if fields := _DATABASE_RESULTS.get(name):
+            try:
+                summary = json.loads(output)
+            except json.JSONDecodeError:  # A clipped result is no longer a structured summary.
+                return self.privacy.text(output)
+            return json.dumps(self.privacy.data(summary, resource_fields=fields), ensure_ascii=False)
+        if pattern := _DOCKER_NAMES.get(name):
+            lines = []
+            for line in output.splitlines():
+                if match := pattern.match(line):
+                    self.containers.add(match[1])
+                    start, end = match.span(1)
+                    lines.append(self.privacy.text(line[:start]) + self.privacy.resource(match[1]) + self.privacy.text(line[end:]))
+                else:
+                    lines.append(self.privacy.text(line))
+            return '\n'.join(lines)
+        return self.privacy.text(output)
 
 
 def _ensure_wrapped_tool_output(raw: str) -> str:
@@ -109,6 +167,7 @@ async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blo
     registry = {t.name: t for t in tools}
     bound = llm.bind_tools(list(registry.values())) if registry else llm
     seen = set()
+    projection = _ToolReplay(privacy)
     cached: dict[tuple[str, str], str] = {}
     while budget > 0:
         response = await bound.ainvoke(messages)
@@ -130,7 +189,7 @@ async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blo
             tool = registry.get(call['name'])
             args = call.get('args') or {}
             safe = replay_args(tool, args) if replay_args else args
-            replay.append({**call, 'args': privacy.data(safe) if tool else {}})
+            replay.append({**call, 'args': projection.arguments(tool.name, safe) if tool else {}})
         messages.append(AIMessage(content='', tool_calls=replay, invalid_tool_calls=[
             {'id': c['id'], 'name': c.get('name') or 'invalid_tool', 'args': '{}', 'error': None} for c in invalid
         ]))
@@ -167,7 +226,7 @@ async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blo
             local_output = _unwrap_tool_output(result.content)
             record(name, tool, args, result.status == 'success', local_output, duration)
             # Never alter the arguments passed to the real tool, local audit or approval payload.
-            projected = privacy.text(local_output)
+            projected = projection.output(name, local_output) if result.status == 'success' else privacy.text(local_output)
             if projected != local_output:
                 result.content = sanitize_and_wrap_tool_output(projected)
             if reuse_reads and result.status == 'success' and local_output:

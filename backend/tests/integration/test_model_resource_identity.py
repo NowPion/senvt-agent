@@ -1,0 +1,186 @@
+"""Copy names from real model inputs into the next tool, never from the test fixture."""
+from contextlib import asynccontextmanager
+import json
+
+from langchain_core.messages import AIMessage
+import pytest
+
+from app.agents.model import ModelBackend
+from app.assets.models import AssetHost
+from app.copilot.service import CopilotService
+from app.gateway.host_tools import HostReadonlyToolset
+from app.operations.databases import mysql
+from app.operations.databases.models import DatabaseCatalog, DatabaseConnection, DatabaseSSH
+
+
+def payload(message):
+    return message.content.split('<untrusted_tool_output>\n', 1)[1].split('\n</untrusted_tool_output>', 1)[0]
+
+
+class Consumer:
+    def __init__(self, step):
+        self.step = step
+        self.requests = []
+
+    def bind_tools(self, tools):
+        return self
+
+    def with_structured_output(self, schema, **options):
+        return self
+
+    async def ainvoke(self, messages):
+        self.requests.append(list(messages))
+        return self.step(messages)
+
+    def check_privacy(self, host):
+        transcript = str(self.requests)
+        for private in (host.ip, str(host.port), host.host_key_fingerprint, str(host.id), str(host.secret_id),
+                        'test-only', 'db.internal.invalid', 'private-reader', 'row-detail', 'filter-value'):
+            assert private not in transcript
+        for request in self.requests:
+            for message in request:
+                if message.type == 'human':
+                    assert 'orders' not in message.content and 'ledger' not in message.content
+
+
+def call(name, **args):
+    return AIMessage(content='', tool_calls=[{'id': name, 'name': name, 'args': args}])
+
+
+def service(model, tools, asset_service):
+    return CopilotService(settings=None, asset_service=asset_service, deployment_service=None,
+                          approval_service=None, executor=None, host_toolset=tools, llm_factory=lambda: model)
+
+
+@pytest.fixture
+async def target(db_session, sample_prod_host):
+    host = await db_session.get(AssetHost, sample_prod_host.id)
+    host.name, host.username = 'orders', 'ledger'
+    host.ip, host.port, host.host_key_fingerprint = '192.0.2.37', 39421, 'SHA256:private-fingerprint'
+    await db_session.commit()
+    return host
+
+
+async def test_selected_mysql_schema_table_and_column_survive_catalog_query_and_replay(
+    target, db_session, asset_service, monkeypatch,
+):
+    profile = DatabaseConnection(name=f'{target.username}@{target.ip}:{target.port} orders', engine='mysql',
+        host='db.internal.invalid', port=3306, database='default_db', username='private-reader', tls=False,
+        catalog=DatabaseCatalog(names=['orders']), ssh=DatabaseSSH(host_id=target.id, target='address'))
+    db_session.add(profile)
+    await db_session.commit()
+    statements = []
+
+    class Cursor:
+        async def execute(self, sql, params=None):
+            statements.append((sql, params))
+
+        async def fetchall(self):
+            sql, params = statements[-1]
+            if 'information_schema.COLUMNS' in sql:
+                return [{'name': 'orders', 'kind': 'varchar'}] if params == ('orders', 'ledger') else []
+            if 'information_schema.STATISTICS' in sql:
+                return []
+            if 'information_schema.TABLES' in sql:
+                return [{'schema_name': 'orders', 'name': 'ledger'}]
+            return [{'c0': 'row-detail'}]
+
+    @asynccontextmanager
+    async def connect(profile, password, *, ssh):
+        assert profile.database == 'orders' and ssh.host.id == target.id
+        yield Cursor()
+
+    monkeypatch.setattr(mysql, 'connect', connect)
+
+    def step(messages):
+        last = messages[-1]
+        if last.type == 'human':
+            return call('database_list_tables')
+        if last.tool_call_id == 'database_list_tables':
+            table = json.loads(payload(last))['tables'][0]
+            selected = json.loads(payload(messages[0]))
+            assert 'ledger' not in selected['连接名称'] and 'orders' not in selected['连接名称']
+            assert table['schema_name'] == selected['数据库']
+            return call('database_describe_table', **table)
+        if last.tool_call_id == 'database_describe_table' and last.status == 'success':
+            table = messages[-2].tool_calls[0]['args']
+            column = json.loads(payload(last))['columns'][0]['name']
+            return call('database_query_rows', **table, columns=[column], order=column,
+                        condition={'field': column, 'op': 'eq', 'value': 'filter-value'})
+        return AIMessage(content='查询完成')
+
+    model = Consumer(step)
+    chat = service(model, None, asset_service)
+    session = await chat.create_session(db_session)
+    reply = await chat.send_message(db_session, session.id, '看看 orders 中的 ledger 最新记录',
+                                    database_id=profile.id, database_name='orders')
+    assert [result.rows for result in reply.query_results] == [[['row-detail']]]
+    assert 'FROM `orders`.`ledger` WHERE `orders` = %s ORDER BY `orders`' in statements[-1][0]
+    assert statements[-1][1] == ('filter-value',)
+    final = model.requests[-1]
+    replay = final[-2].tool_calls[0]['args']
+    assert replay['schema_name'] == replay['order'] == replay['condition']['field'] == 'orders'
+    assert replay['table'] == 'ledger' and replay['columns'] == ['orders']
+    assert reply.tool_runs[-1].args == {**replay, 'database_id': str(profile.id)}
+    summary = json.loads(payload(final[-1]))
+    assert summary['table'] == 'ledger' and summary['columns'] == ['orders']
+    assert 'orders' not in summary['source'] and 'ledger' not in summary['source']
+    model.check_privacy(target)
+
+
+@pytest.mark.parametrize('diagnosis', [False, True])
+async def test_discovered_container_reaches_real_commands_and_audit_without_unmasking_logs(
+    target, db_session, session_factory, asset_service, diagnosis,
+):
+    commands = []
+    private = f'orders {target.username}@{target.ip}:{target.port} {target.host_key_fingerprint}'
+    discovery = 'docker_stats_snapshot' if diagnosis else 'docker_ps_inspect'
+    expected = 'ledger' if diagnosis else 'orders'
+
+    def runner(host_id):
+        async def run(command):
+            commands.append((host_id, command))
+            if command.startswith('docker ps '):
+                return f'0fc1ad14beef\torders\tledger/image\trunning\tUp 3 hours\t{target.ip}:{target.port}->80/tcp'
+            if command.startswith('docker stats '):
+                return 'ledger\tCPU=5%\tMEM=3MiB (2%)\tNET=0B\tPIDS=2'
+            if command.startswith('docker inspect '):
+                return f'Name=/{expected} State=running RestartCount=3 Image=ledger/app {private}'
+            return f'HTTP 503 {private}'
+        return run
+
+    def step(messages):
+        last = messages[-1]
+        if last.type == 'human' and len(messages) == 2:
+            return call(discovery)
+        if last.type == 'human':
+            return dict(agent_role='host', tool_name='logs', summary='HTTP 503')
+        if last.tool_call_id == discovery:
+            name = payload(last).split('\t')[0 if diagnosis else 1]
+            return call('docker_inspect_container', container_name=name)
+        if last.tool_call_id == 'docker_inspect_container':
+            name = payload(last).split()[0].removeprefix('Name=/')
+            return call('docker_logs_stats', container_name=name, tail=17)
+        return AIMessage(content='HTTP 503')
+
+    model = Consumer(step)
+    tools = HostReadonlyToolset(asset_service, runner_factory=runner)
+    if diagnosis:
+        backend = ModelBackend(model, session_factory, None, tools, 3)
+        evidence = await backend.specialist('host', dict(host_id=str(target.id), title=private))
+        assert private in evidence.output_preview
+    else:
+        chat = service(model, tools, asset_service)
+        session = await chat.create_session(db_session, host_id=target.id)
+        reply = await chat.send_message(db_session, session.id, f'查看容器日志 {private}')
+        assert reply.tool_runs[-1].args == {'container_name': 'orders', 'tail': 17}
+        assert reply.tool_runs[-1].target_host_id == target.id and private in reply.tool_runs[-1].output
+    assert commands[1][0] == target.id and commands[1][1].endswith(' ' + expected)
+    assert commands[2] == (target.id, f'docker logs --tail 17 {expected}')
+    final = model.requests[-1]
+    replay = [m.tool_calls[0]['args']['container_name'] for m in final if m.type == 'ai' and m.tool_calls[0]['name'] != discovery]
+    assert replay == [expected, expected]
+    logs = payload(next(m for m in final if m.type == 'tool' and m.tool_call_id == 'docker_logs_stats'))
+    assert 'HTTP 503' in logs and 'ledger' not in logs and 'orders' not in logs
+    assert 'ledger/' not in str(final)
+    model.check_privacy(target)

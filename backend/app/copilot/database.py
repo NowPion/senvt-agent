@@ -16,6 +16,7 @@ from app.gateway.policy import sanitize_and_wrap_tool_output
 from app.operations.databases import query
 from app.operations.databases.access import DatabaseReader
 from app.operations.databases.models import DatabaseConnection
+from app.security.model_context import ModelContext, NO_HOST
 from app.security.vault import scrub_sensitive_text
 
 
@@ -176,9 +177,10 @@ class DatabaseTurn:
         key = json.dumps([db.engine, db.host, db.port, db.database, db.username, db.tls, route])
         return {'database_id': str(db.id), 'target': sha256(key.encode()).hexdigest()}
 
-    def prompt(self) -> str:
+    def prompt(self, privacy: ModelContext = NO_HOST) -> str:
         target = sanitize_and_wrap_tool_output(json.dumps({
-            '连接名称': self.profile.name, '类型': self.profile.engine, '数据库': self.profile.database,
+            '连接名称': privacy.text(self.profile.name), '类型': self.profile.engine,
+            '数据库': privacy.resource(self.profile.database),
         }, ensure_ascii=False))
         return f'''你是运维助手，本轮只可读取用户明确选择的一个数据库。使用简体中文。
 {UNTRUSTED_DATA_RULE}

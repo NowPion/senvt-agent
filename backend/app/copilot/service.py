@@ -546,7 +546,7 @@ class CopilotService:
             reply_text = '未配置模型，本轮未查询数据库。可在「数据库管理」中手动进行只读查询。'
         elif llm is not None:
             privacy = await _model_context(session, chat_session, database)
-            prompt = privacy.text(database.prompt()) if database else f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'
+            prompt = database.prompt(privacy) if database else f'{COPILOT_SYSTEM_PROMPT}\n\n当前上下文：{host_context_desc}'
             if cluster:
                 prompt = (f'你是 Kubernetes 专业运维排查助手。目标仅限当前集群的 {cluster.namespace} 命名空间和集群节点状态。'
                           '可按需调用所给工具：先用 k8s_overview 摸清 Pod/Deployment/节点摘要，再用 k8s_describe_pod 查探针/挂载/事件明细、'
