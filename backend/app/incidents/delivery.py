@@ -4,6 +4,7 @@ import logging
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from asyncpg import PostgresError
 from sqlalchemy import ForeignKey, JSON, Index, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -130,6 +131,8 @@ async def delivery_loop(services: 'AppContainer') -> None:
             beat('delivery')
             if sent:
                 continue
-        except (SQLAlchemyError, OSError):
+        except (SQLAlchemyError, PostgresError, OSError) as exc:
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError from exc
             logger.warning('无法读取或更新告警通知队列，请核对数据库状态')
         await asyncio.sleep(2)

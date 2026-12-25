@@ -1,7 +1,9 @@
 import asyncio
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
+from asyncpg import TooManyConnectionsError
 from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import select
 
@@ -9,12 +11,14 @@ from app.approvals.models import TicketStatus
 from app.approvals.service import StructuredActionPayload
 from app.db import utcnow
 from app.gateway.policy import RemediationActionType
+from app.incidents import delivery
 from app.incidents.delivery import AlertActivity, Delivery, deliver_one, remind_due
 from app.incidents.ingest import AlertmanagerWebhookPayload
 from app.incidents.models import Incident, IncidentState
 from app.incidents.notifier import AlertWebhook, AlertWebhookCreate
 from app.incidents.signals import record_signal
 from app.main import create_app
+from app.runtime import health
 
 
 @pytest.fixture
@@ -77,6 +81,62 @@ async def test_recovery_expires_pending_ticket_and_recurrence_never_joins_a_clos
     assert sorted(item['kind'] for item in page['deliveries']) == ['firing', 'firing', 'resolved']
     assert [item['status'] for item in page['deliveries']] == ['pending', 'cancelled', 'cancelled']
     assert 'private-key' not in str(page)
+
+
+async def test_delivery_retries_after_connection_exhaustion_without_publishing_a_false_heartbeat(
+    console, db_session, monkeypatch,
+):
+    services = console.state.container
+    await hook(services, db_session)
+    await record_signal(db_session, source='monitor', key='disk', title='根盘告警', firing=True, detail='容量不足')
+    await db_session.commit()
+    begin = services.session_factory.begin
+    heartbeats = []
+
+    def exhausted():
+        raise TooManyConnectionsError('database full')
+
+    async def send(*args):
+        return True, 'HTTP 202'
+
+    async def pause(_delay):
+        heartbeats.append(health.worker_status()['delivery']['status'])
+        if len(heartbeats) == 2:
+            raise asyncio.CancelledError
+        monkeypatch.setattr(services.session_factory, 'begin', begin)
+
+    monkeypatch.setattr(health, '_heartbeats', {})
+    monkeypatch.setattr(services.session_factory, 'begin', exhausted)
+    monkeypatch.setattr(services.notifier_service, 'post', send)
+    monkeypatch.setattr(delivery, 'asyncio', SimpleNamespace(sleep=pause, get_running_loop=asyncio.get_running_loop,
+                                                            current_task=asyncio.current_task))
+    with pytest.raises(asyncio.CancelledError):
+        await delivery.delivery_loop(services)
+    assert heartbeats == ['unknown', 'healthy']
+    job = (await db_session.scalars(select(Delivery))).one()
+    assert (job.status, job.attempt) == ('delivered', 1)
+
+
+async def test_delivery_shutdown_does_not_retry_a_failed_rollback(console, monkeypatch):
+    started = asyncio.Event()
+
+    async def interrupted(_session):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            raise OSError('connection lost during rollback')
+
+    monkeypatch.setattr(delivery, 'remind_due', interrupted)
+    task = asyncio.create_task(delivery.delivery_loop(console.state.container))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), 1)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_restarted_delivery_worker_recovers_job_after_sender_is_cancelled(console, db_session, monkeypatch):
