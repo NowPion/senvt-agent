@@ -13,7 +13,7 @@ from app.agents.prompts import (
     TRIAGE_PROMPT,
 )
 from app.agents.state import RCAReport, RemediationProposal, SpecialistEvidence, TriageDecision
-from app.agents.tools import ROLE_LABELS, datasource_for_state, execute_bounded_tool_loop, invoke_structured
+from app.agents.tools import ROLE_LABELS, datasource_for_state, evidence_json, execute_bounded_tool_loop, invoke_structured
 from app.assets.models import AssetHost
 from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
@@ -98,7 +98,7 @@ class ModelBackend:
             TriageDecision,
             [
                 SystemMessage(content=TRIAGE_PROMPT),
-                HumanMessage(content=privacy.json({
+                HumanMessage(content=evidence_json(privacy, {
                     'title': state.get('title'),
                     'host_alias': 'h1' if state.get('host_id') else None,
                     'env': state.get('env'),
@@ -198,7 +198,7 @@ class ModelBackend:
             RemediationProposal,
             [
                 SystemMessage(content=REMEDIATION_PLANNER_PROMPT),
-                HumanMessage(content=privacy.json({
+                HumanMessage(content=evidence_json(privacy, {
                     'title': state.get('title'),
                     'host_alias': 'h1' if state.get('host_id') else None,
                     'env': state.get('env'),

@@ -8,7 +8,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
-from app.agents.tools import invoke_structured, run_tools
+from app.agents.tools import evidence_json, invoke_structured, run_tools
 from app.copilot.catalog import Catalog, LABELS, Role
 from app.copilot.clarification import Clarification, ask_user
 from app.copilot.kubernetes import diagnostic_error, nodes_unverified, partial_cluster_reply
@@ -148,7 +148,7 @@ class Task(BaseModel):
 async def _ask(llm, schema, instruction, facts, privacy: ModelContext):
     if facts.get('knowledge'):
         instruction += '\n' + MEMORY_RULE
-    context = sanitize_and_wrap_tool_output(privacy.json(facts), max_bytes=24_000)
+    context = sanitize_and_wrap_tool_output(evidence_json(privacy, facts), max_bytes=24_000)
     try:
         async with asyncio.timeout(25):
             return await invoke_structured(llm, schema, [SystemMessage(content=instruction + '\n' + UNTRUSTED_DATA_RULE),
@@ -199,7 +199,7 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
                     return await tool.ainvoke(args)
 
                 await run_tools(llm=llm, tools=tools, budget=2 if retry else 4, record=record, reuse_reads=True,
-                    messages=[SystemMessage(content=prompt), HumanMessage(content=privacy.json(payload))], privacy=privacy,
+                    messages=[SystemMessage(content=prompt), HumanMessage(content=evidence_json(privacy, payload))], privacy=privacy,
                     rejected=lambda name: observe(name, False, '工具请求未执行', 0),
                     replay_args=lambda tool, args: catalog.cluster.audit_args(tool, args) if getattr(catalog, 'cluster', None) else {},
                     error_text=diagnostic_error, invoke=invoke,

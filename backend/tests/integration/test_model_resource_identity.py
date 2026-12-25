@@ -165,6 +165,63 @@ async def test_compound_discovery_identifiers_are_not_host_prose_or_connection_f
 
 
 @pytest.mark.parametrize('diagnosis', [False, True])
+async def test_docker_name_survives_specialist_handoff_without_exposing_other_columns(
+    target, db_session, session_factory, asset_service, diagnosis,
+):
+    commands = []
+    discovery = '0123456789ab\torders\tledger/image\trunning\tUp 3h\t80/tcp'
+
+    def runner(host_id):
+        async def run(command):
+            commands.append(command)
+            return discovery if command.startswith('docker ps ') else f'HTTP 503 {target.ip}'
+        return run
+
+    def step(messages):
+        last = messages[-1]
+        if last.type == 'tool':
+            return AIMessage(content='已取证')
+        if len(messages) > 2:
+            return dict(agent_role='host', tool_name='docker_ps_inspect', summary='发现异常')
+        data = json.loads(payload(last) if last.content.startswith('<untrusted_tool_output>') else last.content)
+        if 'available' in data and 'observations' not in data:
+            return dict(steps=[dict(role='docker', objective='发现容器'),
+                               dict(role='logs', objective='读取异常日志', depends_on=['docker'])])
+        if 'observations' in data:
+            return dict(summary='已查日志', evidence_ids=[1, 2])
+        if data.get('prior'):
+            name = data['prior'][0]['output'].split('\t')[1]
+            return call('docker_logs_stats', container_name=name, tail=20)
+        if data.get('evidences'):
+            evidence = data['evidences'][0]
+            assert evidence['findings'][0] == evidence['output_preview']
+            name = evidence['findings'][0].split('\t')[1]
+            return dict(rca=dict(summary='异常', root_cause='无响应', confidence=0.8), requires_mutation=True,
+                        action=dict(action_type='docker_restart_container', params=dict(container_name=name),
+                                    display_command='重启所选容器'))
+        return call('docker_ps_inspect')
+
+    model = Consumer(step)
+    tools = HostReadonlyToolset(asset_service, runner_factory=runner)
+    if diagnosis:
+        backend = ModelBackend(model, session_factory, None, tools, 1)
+        state = dict(host_id=str(target.id), title='异常')
+        evidence = await backend.specialist('host', state)
+        proposal = await backend.planner(dict(state, evidences=[evidence.model_dump()]))
+        assert proposal.action.params == {'container_name': 'orders'}
+        assert discovery in evidence.output_preview
+    else:
+        chat = service(model, tools, asset_service)
+        chat.session_factory = session_factory
+        session = await chat.create_session(db_session, host_id=target.id)
+        reply = await chat.send_message(db_session, session.id, '综合排查容器')
+        assert commands[-1] == 'docker logs --tail 20 orders'
+        assert reply.task.observations[0].output == discovery
+        assert 'orders' in model.requests[-1][-1].content
+    assert 'ledger/image' not in str(model.requests) and target.ip not in str(model.requests)
+
+
+@pytest.mark.parametrize('diagnosis', [False, True])
 async def test_discovered_container_reaches_real_commands_and_audit_without_unmasking_logs(
     target, db_session, session_factory, asset_service, diagnosis,
 ):

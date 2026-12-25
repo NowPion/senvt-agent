@@ -81,6 +81,38 @@ class _ToolReplay:
         return self.privacy.text(output)
 
 
+def evidence_json(privacy: ModelContext, facts: dict) -> str:
+    """Redact free text, but replay verified tool output with the same schema as the original turn."""
+    if privacy is NO_HOST:
+        return privacy.json(facts)
+    replay = _ToolReplay(privacy)
+    structured = {'observations', 'prior', 'evidences'}
+    data = privacy.data({k: v for k, v in facts.items() if k not in structured}, protocol=True)
+    for key in structured.intersection(facts):
+        data[key] = []
+        for row in facts[key]:
+            if key != 'evidences':
+                projected = privacy.data({k: v for k, v in row.items() if k != 'output'}, protocol=True)
+                projected['output'] = (replay.output(row['tool_name'], row['output']) if row['succeeded']
+                                       else privacy.text(row['output']))
+            elif row.get('agent_role') == ROLE_LABELS['host'] and row.get('findings'):
+                projected = privacy.data({k: v for k, v in row.items() if k not in {'findings', 'output_preview'}})
+                findings = []
+                for finding in row['findings']:
+                    # Only the dispatcher adds this prefix. Never parse extra lines inside log output.
+                    prefix, sep, output = finding.partition('] ')
+                    name = prefix.removeprefix('[')
+                    if sep and prefix.startswith('[') and name in _DOCKER_NAMES:
+                        findings.append(prefix + sep + replay.output(name, output))
+                    else:
+                        findings.append(privacy.text(finding))
+                projected.update(findings=findings, output_preview='\n'.join(findings)[:1200])
+            else:
+                projected = privacy.data(row, protocol=True)
+            data[key].append(projected)
+    return json.dumps(data, ensure_ascii=False)
+
+
 def _ensure_wrapped_tool_output(raw: str) -> str:
     stripped = raw.strip()
     if stripped.startswith('<untrusted_tool_output>\n') and stripped.endswith('\n</untrusted_tool_output>'):
