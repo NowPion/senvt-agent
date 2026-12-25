@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from alembic import context
-from sqlalchemy import pool
+from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -15,10 +15,7 @@ if str(ROOT) not in sys.path:
 
 from app.config import Settings  # noqa: E402
 from app.db import Base  # noqa: E402
-from app.factory import create_app  # noqa: E402
-
-# Ensure every SQLAlchemy model module is imported onto Base.metadata.
-create_app(master_key=bytes(32), signing_key='alembic', webhook_token='alembic', enable_background_prober=False)
+from app import factory  # noqa: E402,F401 — register model modules without opening runtime clients
 
 config = context.config
 target_metadata = Base.metadata
@@ -72,16 +69,17 @@ async def run_async_migrations() -> None:
         prefix='sqlalchemy.',
         poolclass=pool.NullPool,
     )
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-    await connectable.dispose()
-
-
-def run_migrations_online() -> None:
-    asyncio.run(run_async_migrations())
+    try:
+        async with connectable.begin() as connection:
+            await connection.execute(text('SELECT pg_advisory_xact_lock(hashtext(current_schema()), 18406)'))
+            await connection.run_sync(do_run_migrations)
+    finally:
+        await connectable.dispose()
 
 
 if context.is_offline_mode():
     run_migrations_offline()
+elif 'connection' in config.attributes:
+    do_run_migrations(config.attributes['connection'])
 else:
-    run_migrations_online()
+    asyncio.run(run_async_migrations())

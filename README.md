@@ -63,7 +63,7 @@ make install
 
 ### 3. 启动前后端
 
-在两个终端中分别运行 `make backend` 和 `make frontend`。API 启动时会创建缺少的表，默认同时启动后台任务。
+在两个终端中分别运行 `make backend` 和 `make frontend`。API 和独立 Worker 启动时会串行执行 Alembic 升级，默认由 API 同时启动后台任务。首次接管旧库会检查已有业务表并补建缺失的表；遇到结构不兼容时停止升级，不覆盖原数据。请先备份，**不要对未核对的旧库执行 `alembic stamp`**。可在 `backend` 目录执行 `uv run --frozen alembic current` 查看版本，或执行 `uv run --frozen alembic upgrade head` 单独升级。
 
 - 打开 [值班工作台](http://127.0.0.1:5173/)。前端通过同源代理转发 API 请求和 WebSocket 连接。
 - 访问 [就绪检查](http://127.0.0.1:8000/readyz) 或执行 `curl -fsS http://127.0.0.1:8000/readyz`。正常时 `status` 为 `ready`。

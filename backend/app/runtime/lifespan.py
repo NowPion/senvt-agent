@@ -6,15 +6,15 @@ from fastapi import FastAPI
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
-from sqlalchemy import select, text
+from sqlalchemy import select
 
-from app.db import Base
 from app.deployments.models import Application
 from app.incidents.delivery import delivery_loop
 from app.operations.monitor.service import monitor_loop
 from app.operations.schedules.service import scheduler_loop
 from app.runtime.container import AppContainer
 from app.runtime.health import beat, reset_beats
+from app.runtime.migrations import upgrade_schema
 from app.runtime.worker import worker_owner
 
 logger = logging.getLogger(__name__)
@@ -90,22 +90,20 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
                 stack.push_async_callback(redis_client.aclose)
             if engine is not None:
                 async with engine.begin() as conn:
-                    await conn.run_sync(Base.metadata.create_all)
-                    if conn.dialect.name == 'postgresql':
-                        await conn.execute(text("ALTER TYPE remediationactiontype ADD VALUE IF NOT EXISTS 'HOST_CUSTOM_COMMAND'"))
-            if engine is not None and checkpoint_url:
-                pool = AsyncConnectionPool(
-                    conninfo=checkpoint_url.replace('postgresql+asyncpg://', 'postgresql://'),
-                    max_size=10, open=False,
-                    kwargs={'autocommit': True, 'prepare_threshold': 0, 'row_factory': dict_row},
-                )
-                stack.push_async_callback(pool.close)
-                await pool.open()
-                saver = AsyncPostgresSaver(pool)
-                await saver.setup()
-                runner = services.diagnosis_runner
-                runner.checkpointer = saver
-                runner.graph = runner._compile_graph()
+                    await upgrade_schema(conn)
+                    if checkpoint_url:
+                        pool = AsyncConnectionPool(
+                            conninfo=checkpoint_url.replace('postgresql+asyncpg://', 'postgresql://'),
+                            max_size=10, open=False,
+                            kwargs={'autocommit': True, 'prepare_threshold': 0, 'row_factory': dict_row},
+                        )
+                        stack.push_async_callback(pool.close)
+                        await pool.open()
+                        saver = AsyncPostgresSaver(pool)
+                        await saver.setup()
+                        runner = services.diagnosis_runner
+                        runner.checkpointer = saver
+                        runner.graph = runner._compile_graph()
             if engine is not None and run_workers:
                 await stack.enter_async_context(worker_owner(engine))
                 reset_beats()

@@ -1,0 +1,69 @@
+from contextlib import asynccontextmanager
+import asyncio
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import inspect, text
+
+from app.db import Base, database
+from app.factory import create_app  # noqa: F401 — register application models
+from app.runtime.migrations import upgrade_schema
+
+
+@asynccontextmanager
+async def empty_database(session_factory):
+    source = session_factory.kw['bind']
+    schema = 'upgrade_' + uuid4().hex
+    engine, _ = database(source.url, connect_args={'server_settings': {'search_path': schema}})
+    try:
+        async with source.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA {schema}'))
+        yield engine
+    finally:
+        await engine.dispose()
+        async with source.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA {schema} CASCADE'))
+
+
+async def migrate(engine, revision='head'):
+    async with engine.begin() as conn:
+        await upgrade_schema(conn, revision)
+
+
+async def test_parallel_api_and_worker_bootstrap_an_empty_database_once(session_factory):
+    async with empty_database(session_factory) as engine:
+        await asyncio.gather(migrate(engine), migrate(engine))
+        async with engine.connect() as conn:
+            names = await conn.run_sync(lambda sync: inspect(sync).get_table_names())
+            assert set(names) == set(Base.metadata.tables) | {'alembic_version'}
+            assert (await conn.execute(text('SELECT count(*) FROM alembic_version'))).scalar_one() == 1
+
+
+async def test_legacy_database_keeps_original_rows_and_external_checkpoints(session_factory):
+    async with empty_database(session_factory) as engine:
+        async with engine.begin() as conn:
+            await conn.execute(text('CREATE TABLE checkpoints (sample text)'))
+            await conn.execute(text("INSERT INTO checkpoints VALUES ('keep')"))
+            await conn.execute(text('CREATE TABLE alert_clocks (key varchar PRIMARY KEY, started_at timestamptz, ended_at timestamptz)'))
+            await conn.execute(text("INSERT INTO alert_clocks(key) VALUES ('existing')"))
+        await migrate(engine, '0001_baseline')
+        async with engine.connect() as conn:
+            assert await conn.scalar(text('SELECT version_num FROM alembic_version')) == '0001_baseline'
+        await migrate(engine)
+        await migrate(engine)
+        async with engine.connect() as conn:
+            assert await conn.scalar(text('SELECT key FROM alert_clocks')) == 'existing'
+            assert await conn.scalar(text('SELECT sample FROM checkpoints')) == 'keep'
+            assert await conn.scalar(text('SELECT version_num FROM alembic_version')) != '0001_baseline'
+            assert await conn.scalar(text("SELECT to_regclass('ix_copilot_sessions_updated_at') IS NOT NULL"))
+
+
+async def test_incompatible_unversioned_table_is_not_silently_adopted(session_factory):
+    async with empty_database(session_factory) as engine:
+        async with engine.begin() as conn:
+            await conn.execute(text('CREATE TABLE alert_clocks (key varchar PRIMARY KEY)'))
+        with pytest.raises(RuntimeError, match='alert_clocks'):
+            await migrate(engine)
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT to_regclass('alembic_version')")) is None
+            assert await conn.scalar(text("SELECT to_regclass('alert_clocks')")) == 'alert_clocks'

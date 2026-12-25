@@ -21,7 +21,7 @@ class CopilotSession(Record):
     host_id: Mapped[UUID | None] = mapped_column(ForeignKey('asset_hosts.id', ondelete='SET NULL'), default=None)
     app_id: Mapped[UUID | None] = mapped_column(ForeignKey('applications.id', ondelete='SET NULL'), default=None)
     cluster_id: Mapped[UUID | None] = mapped_column(ForeignKey('asset_k8s_clusters.id', ondelete='SET NULL'), default=None)
-    updated_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
     cluster_target: Mapped[CopilotClusterTarget | None] = relationship(lazy='selectin')
 
     @property
