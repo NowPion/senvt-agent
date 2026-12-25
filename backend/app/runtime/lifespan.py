@@ -14,7 +14,7 @@ from app.operations.monitor.service import monitor_loop
 from app.operations.schedules.service import scheduler_loop
 from app.runtime.container import AppContainer
 from app.runtime.health import beat
-from app.runtime.migrations import upgrade_schema
+from app.runtime.migrations import migration_transaction, upgrade_schema
 from app.runtime.worker import supervise
 
 logger = logging.getLogger(__name__)
@@ -89,7 +89,7 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
             if redis_client is not None:
                 stack.push_async_callback(redis_client.aclose)
             if engine is not None:
-                async with engine.begin() as conn:
+                async with migration_transaction(engine) as conn:
                     await upgrade_schema(conn)
                     if checkpoint_url:
                         pool = AsyncConnectionPool(

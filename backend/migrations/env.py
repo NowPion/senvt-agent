@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from alembic import context
-from sqlalchemy import pool, text
+from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
 
 from app.config import Settings  # noqa: E402
 from app.db import Base  # noqa: E402
+from app.runtime.migrations import migration_transaction  # noqa: E402
 from app import factory  # noqa: E402,F401 — register model modules without opening runtime clients
 
 config = context.config
@@ -70,8 +71,7 @@ async def run_async_migrations() -> None:
         poolclass=pool.NullPool,
     )
     try:
-        async with connectable.begin() as connection:
-            await connection.execute(text('SELECT pg_advisory_xact_lock(hashtext(current_schema()), 18406)'))
+        async with migration_transaction(connectable) as connection:
             await connection.run_sync(do_run_migrations)
     finally:
         await connectable.dispose()

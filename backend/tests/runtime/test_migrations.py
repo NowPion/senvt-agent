@@ -7,7 +7,8 @@ from sqlalchemy import inspect, text
 
 from app.db import Base, database
 from app.factory import create_app  # noqa: F401 — register application models
-from app.runtime.migrations import upgrade_schema
+from app.runtime.lifespan import application_lifespan
+from app.runtime.migrations import migration_transaction, upgrade_schema
 
 
 @asynccontextmanager
@@ -26,7 +27,7 @@ async def empty_database(session_factory):
 
 
 async def migrate(engine, revision='head'):
-    async with engine.begin() as conn:
+    async with migration_transaction(engine) as conn:
         await upgrade_schema(conn, revision)
 
 
@@ -37,6 +38,25 @@ async def test_parallel_api_and_worker_bootstrap_an_empty_database_once(session_
             names = await conn.run_sync(lambda sync: inspect(sync).get_table_names())
             assert set(names) == set(Base.metadata.tables) | {'alembic_version'}
             assert (await conn.execute(text('SELECT count(*) FROM alembic_version'))).scalar_one() == 1
+
+
+async def test_concurrent_startup_does_not_block_checkpoint_indexes_on_a_waiting_migration(session_factory, master_key):
+    async with empty_database(session_factory) as engine:
+        async with engine.connect() as conn:
+            schema = await conn.scalar(text('SELECT current_schema()'))
+        url = engine.url.update_query_dict({'options': f'-csearch_path={schema}'}).render_as_string(hide_password=False)
+
+        async def start():
+            app = create_app(session_factory=session_factory, master_key=master_key, signing_key='test', webhook_token='test')
+            lifespan = application_lifespan(engine=engine, redis_client=None, checkpoint_url=url,
+                                            run_workers=False, run_prober=False, interval_seconds=60)
+            async with lifespan(app):
+                async with engine.connect() as conn:
+                    assert await conn.scalar(text("SELECT to_regclass('checkpoints_thread_id_idx') IS NOT NULL"))
+
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            group.create_task(start())
+            group.create_task(start())
 
 
 async def test_legacy_database_keeps_original_rows_and_external_checkpoints(session_factory):
