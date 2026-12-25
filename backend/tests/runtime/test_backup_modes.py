@@ -159,6 +159,7 @@ async def test_missing_tool_reuses_only_matching_postgres_on_local_daemon(monkey
             assert env['PGPASSWORD'] == URL_LOCAL.password
             if args[0] == 'docker':
                 assert 'exec' in args and 'a' * 64 in args and 'PGPASSWORD' in args
+                assert '-i' in args and kwargs['stdin'] == asyncio.subprocess.PIPE
                 assert env['PGHOSTADDR'] == '127.0.0.1'
             stdout.write(b'PGDMPcontent')
         elif 'pg_restore' in args:

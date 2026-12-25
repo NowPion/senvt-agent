@@ -173,6 +173,22 @@ async def _running_postgres(pg: dict[str, str], tool: str) -> _Container:
     return _Container(client, cid, port)
 
 
+# docker exec does not forward a killed client's signals. Keep stdin open as a lease:
+# only this shell's pg_dump is stopped on EOF. The watchdog must not hold stdout open.
+_CONTAINER_DUMP = '''
+exec 3<&0
+"$@" </dev/null 3<&- &
+dump=$!
+( IFS= read -r line <&3; kill -KILL "$dump" 2>/dev/null ) >/dev/null &
+watch=$!
+wait "$dump"
+status=$?
+kill "$watch" 2>/dev/null
+wait "$watch" 2>/dev/null
+exit "$status"
+'''
+
+
 async def _dump_command(pg: dict[str, str], mode: BackupMode) -> tuple[list[str], dict[str, str], _Container | None]:
     args = ['--no-password', '--lock-wait-timeout=30s']
     if mode == 'sql':
@@ -188,7 +204,9 @@ async def _dump_command(pg: dict[str, str], mode: BackupMode) -> tuple[list[str]
     connection = dict(pg, PGHOSTADDR='127.0.0.1', PGPORT=container.port, PGPASSFILE='/dev/null')
     flags = [arg for key in sorted(connection.keys() | {'PGPASSWORD', 'PGSSLMODE', 'PGSERVICE', 'PGOPTIONS'})
              for arg in ('--env', key)]
-    return [*container.client, 'exec', *flags, container.id, 'pg_dump', *args], _environment() | connection, container
+    command = [*container.client, 'exec', '-i', *flags, container.id, 'sh', '-c', _CONTAINER_DUMP,
+               'senvt-dump', 'pg_dump', *args]
+    return command, _environment() | connection, container
 
 
 async def _stop(process: asyncio.subprocess.Process) -> None:
@@ -461,13 +479,21 @@ async def _dump_database(url: URL, schedule_id: UUID, retention: int, replica_di
     try:
         with os.fdopen(fd, 'w+b') as stream:
             process = await asyncio.create_subprocess_exec(
-                *command, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=stream,
+                *command, env=env, stdin=asyncio.subprocess.PIPE if container else asyncio.subprocess.DEVNULL, stdout=stream,
                 stderr=asyncio.subprocess.DEVNULL,
             )
             try:
                 result = await asyncio.wait_for(process.wait(), timeout=600)
             except (Exception, asyncio.CancelledError):
-                await _stop(process)
+                if container:
+                    # Allow Docker to forward EOF and wait for the child before killing the CLI.
+                    process.stdin.close()
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=3)
+                    except (TimeoutError, OSError):
+                        await _stop(process)
+                else:
+                    await _stop(process)
                 raise
             if result or not _valid_export(stream, mode):
                 raise BackupError('备份未完成，请检查 pg_dump 版本、数据库访问权限和磁盘空间')

@@ -1,10 +1,45 @@
 import asyncio
+import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.operations.schedules import backup
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Exercise the POSIX shell used inside the PostgreSQL image')
+@pytest.mark.parametrize('outcome', ['disconnect', 'success', 'failure'])
+async def test_container_dump_lifetime_is_bound_to_exec_input(monkeypatch, outcome):
+    container = backup._Container(['docker'], 'a' * 64, '5432')
+    monkeypatch.setattr(backup.shutil, 'which', lambda _: None)
+    monkeypatch.setattr(backup, '_running_postgres', AsyncMock(return_value=container))
+    command, _, _ = await backup._dump_command({}, 'sql')
+    # Run the actual container command locally, substituting only the dump executable.
+    executable = command.index('pg_dump')
+    program = ('import os, signal; print(os.getpid(), flush=True); signal.pause()' if outcome == 'disconnect'
+               else f'print("SQL"); raise SystemExit({0 if outcome == "success" else 7})')
+    proc = await asyncio.create_subprocess_exec(
+        *command[command.index(container.id) + 1:executable], sys.executable, '-c', program,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        line = await asyncio.wait_for(proc.stdout.readline(), 3)
+        if outcome == 'disconnect':
+            pid = int(line)
+            proc.stdin.close()
+            assert await asyncio.wait_for(proc.wait(), 3) != 0
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+        else:
+            assert line == b'SQL\n'
+            assert await asyncio.wait_for(proc.wait(), 3) == (0 if outcome == 'success' else 7)
+    finally:
+        proc.stdin.close()
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
 
 
 @pytest.mark.parametrize('failure', ['kill', 'wait'])
