@@ -5,7 +5,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timedelta
 import logging
 
-from asyncpg import CannotConnectNowError, PostgresConnectionError
+from asyncpg import CannotConnectNowError, PostgresConnectionError, TooManyConnectionsError
 from sqlalchemy import JSON, delete, func, select
 from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 from sqlalchemy.dialects.postgresql import insert
@@ -18,7 +18,7 @@ from app.runtime.health import reset_beats, worker_beats
 logger = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL = 5
 RECONNECT_DELAY = 1
-DATABASE_ERRORS = (OSError, DBAPIError, PoolTimeout, PostgresConnectionError, CannotConnectNowError)
+DATABASE_ERRORS = (OSError, DBAPIError, PoolTimeout, PostgresConnectionError, CannotConnectNowError, TooManyConnectionsError)
 
 
 class WorkerBusy(RuntimeError):

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from datetime import timedelta
 
 import pytest
+from asyncpg import TooManyConnectionsError
 from sqlalchemy import text, update
 
 from app.db import utcnow
@@ -103,6 +104,49 @@ async def test_shutdown_during_reconnect_does_not_restart_or_clear_new_owners_pr
                 assert not health.worker_beats()
         async with worker_owner(engine):
             assert await read_beats(session_factory) == {}
+
+
+async def test_transient_connection_exhaustion_retries_only_after_initial_startup(session_factory, monkeypatch):
+    engine = session_factory.kw['bind']
+    original = engine.__class__.connect
+    unavailable = True
+    acquired = asyncio.Event()
+    lost = asyncio.Event()
+    attempts = 0
+
+    def connect(self):
+        nonlocal unavailable, attempts
+        attempts += 1
+        if unavailable:
+            unavailable = False
+            raise TooManyConnectionsError('server full')
+        return original(self)
+
+    @asynccontextmanager
+    async def jobs(conn):
+        yield
+
+    async def publish(conn):
+        nonlocal unavailable
+        if not lost.is_set():
+            await lost.wait()
+            unavailable = True
+            raise ConnectionError('lost session')
+        acquired.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(engine.__class__, 'connect', connect)
+    monkeypatch.setattr(worker, '_publish', publish)
+    monkeypatch.setattr(worker, 'RECONNECT_DELAY', 0)
+    with pytest.raises(ExceptionGroup) as failed:
+        async with worker.supervise(engine, jobs):
+            pytest.fail('initial startup must not become a standby')
+    assert isinstance(failed.value.exceptions[0], TooManyConnectionsError) and attempts == 1
+    async with asyncio.timeout(3):
+        async with worker.supervise(engine, jobs):
+            lost.set()
+            await acquired.wait()
+            assert attempts == 4
 
 
 async def test_duplicate_worker_is_rejected_and_clean_shutdown_releases_ownership(session_factory):
