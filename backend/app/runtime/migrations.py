@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 
 _ROOT = Path(__file__).resolve().parents[2]
+MIGRATION_LOCK_ID = 18406
 
 
 def _upgrade(connection: Connection, revision: str) -> None:
@@ -23,7 +24,7 @@ def _upgrade(connection: Connection, revision: str) -> None:
 async def migration_transaction(engine: AsyncEngine):
     # A blocking SELECT would keep an old snapshot while the owner waits for
     # LangGraph's CREATE INDEX CONCURRENTLY on another connection.
-    lock = text('SELECT pg_try_advisory_xact_lock(hashtext(current_schema()), 18406)')
+    lock = text('SELECT pg_try_advisory_xact_lock(hashtext(current_schema()), :key)').bindparams(key=MIGRATION_LOCK_ID)
     while True:
         async with engine.begin() as connection:
             if await connection.scalar(lock):

@@ -44,8 +44,15 @@ async def test_parallel_api_and_worker_bootstrap_an_empty_database_once(session_
             assert (await conn.execute(text('SELECT count(*) FROM alembic_version'))).scalar_one() == 1
 
 
-async def test_concurrent_startup_does_not_block_checkpoint_indexes_on_a_waiting_migration(session_factory, master_key):
+@pytest.mark.parametrize('already_upgraded', [False, True], ids=['empty', 'upgraded-without-checkpoints'])
+async def test_concurrent_startup_does_not_block_checkpoint_indexes_on_a_waiting_migration(
+    session_factory, master_key, already_upgraded,
+):
     async with empty_database(session_factory) as engine:
+        if already_upgraded:
+            await migrate(engine)
+            # A no-op Alembic run can leave a snapshot pinned until transaction end.
+            engine = engine.execution_options(isolation_level='REPEATABLE READ')
         async with engine.connect() as conn:
             schema = await conn.scalar(text('SELECT current_schema()'))
         url = engine.url.update_query_dict({'options': f'-csearch_path={schema}'}).render_as_string(hide_password=False)
@@ -56,7 +63,10 @@ async def test_concurrent_startup_does_not_block_checkpoint_indexes_on_a_waiting
                                             run_workers=False, run_prober=False, interval_seconds=60)
             async with lifespan(app):
                 async with engine.connect() as conn:
-                    assert await conn.scalar(text("SELECT to_regclass('checkpoints_thread_id_idx') IS NOT NULL"))
+                    indexes = await conn.scalar(text("""SELECT count(*) FROM pg_index WHERE indisvalid AND indexrelid IN (
+                        to_regclass('checkpoints_thread_id_idx'), to_regclass('checkpoint_blobs_thread_id_idx'),
+                        to_regclass('checkpoint_writes_thread_id_idx'))"""))
+                    assert indexes == 3
 
         async with asyncio.timeout(10), asyncio.TaskGroup() as group:
             group.create_task(start())

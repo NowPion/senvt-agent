@@ -4,6 +4,7 @@ import logging
 
 from fastapi import FastAPI
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy import select
@@ -15,7 +16,7 @@ from app.operations.monitor.service import monitor_loop
 from app.operations.schedules.service import scheduler_loop
 from app.runtime.container import AppContainer
 from app.runtime.health import beat
-from app.runtime.migrations import migration_transaction, upgrade_schema
+from app.runtime.migrations import MIGRATION_LOCK_ID, migration_transaction, upgrade_schema
 from app.runtime.worker import supervise
 
 logger = logging.getLogger(__name__)
@@ -96,19 +97,28 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
             if engine is not None:
                 async with migration_transaction(engine) as conn:
                     await upgrade_schema(conn)
-                    if checkpoint_url:
-                        pool = AsyncConnectionPool(
-                            conninfo=checkpoint_url.replace('postgresql+asyncpg://', 'postgresql://'),
-                            max_size=10, open=False,
-                            kwargs={'autocommit': True, 'prepare_threshold': 0, 'row_factory': dict_row},
-                        )
-                        stack.push_async_callback(pool.close)
-                        await pool.open()
-                        saver = AsyncPostgresSaver(pool)
-                        await saver.setup()
-                        runner = services.diagnosis_runner
-                        runner.checkpointer = saver
-                        runner.graph = runner._compile_graph()
+                if checkpoint_url:
+                    conninfo = checkpoint_url.replace('postgresql+asyncpg://', 'postgresql://')
+                    options = {'autocommit': True, 'prepare_threshold': 0, 'row_factory': dict_row}
+                    # CREATE INDEX CONCURRENTLY must not wait on our own Alembic snapshot.
+                    # Reacquire the schema lock in autocommit; closing this dedicated session
+                    # releases it even if setup is cancelled, without leaking it into the pool.
+                    async with await AsyncConnection.connect(conninfo, **options) as setup:
+                        while True:
+                            cursor = await setup.execute(
+                                'SELECT pg_try_advisory_lock(hashtext(current_schema()), %s) AS acquired',
+                                (MIGRATION_LOCK_ID,),
+                            )
+                            if (await cursor.fetchone())['acquired']:
+                                break
+                            await asyncio.sleep(0.1)
+                        await AsyncPostgresSaver(setup).setup()
+                    pool = AsyncConnectionPool(conninfo=conninfo, max_size=10, open=False, kwargs=options)
+                    stack.push_async_callback(pool.close)
+                    await pool.open()
+                    runner = services.diagnosis_runner
+                    runner.checkpointer = AsyncPostgresSaver(pool)
+                    runner.graph = runner._compile_graph()
 
             @asynccontextmanager
             async def jobs(_connection):
