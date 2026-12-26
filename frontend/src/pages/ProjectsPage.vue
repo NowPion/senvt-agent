@@ -21,6 +21,7 @@ const host = computed(() => {
 const options = computed(() => apps.value.filter(app => app.host_id === host.value?.id));
 const selected = computed(() => route.query.appId === undefined ? options.value[0] : options.value.find(app => app.id === route.query.appId));
 const writing = ref(false);
+const dirty = ref(false);
 
 async function refresh() {
   loading.value = true;
@@ -46,25 +47,25 @@ function selectApp(event: Event) {
   <div class="space-y-4">
     <header class="page-head">
       <div><h1>Compose 与文件</h1><p>查看已纳管的项目和共享配置。读取服务状态或文件时才连接主机。</p></div>
-      <el-button :loading="loading" :disabled="writing" @click="refresh">刷新项目</el-button>
+      <el-button :loading="loading" :disabled="writing || dirty" @click="refresh">刷新项目</el-button>
     </header>
     <p v-if="error" role="alert" class="panel p-4 text-[var(--danger)]">{{ error }}</p>
     <p v-else-if="loading" role="status" class="panel empty-state">读取项目清单…</p>
     <p v-else-if="!hosts.length" class="panel empty-state">暂无主机，请先到 <RouterLink to="/assets">基础设施</RouterLink> 添加并探测主机。</p>
     <template v-else>
       <section class="panel picker p-4">
-        <label>目标主机<select aria-label="目标主机" :value="host?.id ?? ''" :disabled="writing" @change="selectHost">
+        <label>目标主机<select aria-label="目标主机" :value="host?.id ?? ''" :disabled="writing || dirty" @change="selectHost">
           <option value="" disabled>请选择主机</option>
           <option v-for="item in hosts" :key="item.id" :value="item.id">{{ item.name }} · {{ item.username }}@{{ item.ip }}:{{ item.port }}</option>
         </select></label>
-        <label>Compose 项目<select aria-label="Compose 项目" :disabled="writing || !options.length" :value="selected?.id ?? ''" @change="selectApp">
+        <label>Compose 项目<select aria-label="Compose 项目" :disabled="writing || dirty || !options.length" :value="selected?.id ?? ''" @change="selectApp">
           <option value="" disabled>请选择项目</option>
           <option v-for="app in options" :key="app.id" :value="app.id">{{ app.name }} · {{ app.slug }} · {{ app.env }}</option>
         </select></label>
       </section>
       <p v-if="!host || (!selected && route.query.appId !== undefined)" class="panel empty-state" role="alert">主机或项目不可用，请重新选择。</p>
       <p v-else-if="!selected" class="panel empty-state">此主机还没有 Compose 项目。<RouterLink to="/apps">前往应用与发布</RouterLink></p>
-      <ProjectPanel v-else :key="selected.id" :app="selected" :host="host" @writing="writing = $event" />
+      <ProjectPanel v-else :key="selected.id" :app="selected" :host="host" @writing="writing = $event" @dirty="dirty = $event" />
     </template>
   </div>
 </template>

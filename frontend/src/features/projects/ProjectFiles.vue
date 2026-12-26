@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, shallowRef } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router';
 import { api } from '../../app/api';
 import { downloadText } from '../../shared/download';
@@ -8,8 +8,8 @@ import type { HostRead } from '../assets/types';
 import type { ApplicationRead } from '../applications/types';
 import type { ProjectFile, ProjectTarget, ProjectText } from './api';
 
-const props = defineProps<{ app: ApplicationRead; host: HostRead; target: ProjectTarget }>();
-const emit = defineEmits<{ writing: [state: boolean] }>();
+const props = defineProps<{ app: ApplicationRead; host: HostRead; target: ProjectTarget; stale: boolean }>();
+const emit = defineEmits<{ writing: [state: boolean]; dirty: [state: boolean] }>();
 const files = shallowRef<ProjectFile[]>();
 const previous = shallowRef<ProjectText>();
 const backup = ref('');
@@ -27,7 +27,13 @@ const bytes = computed(() => new TextEncoder().encode(draft.value).byteLength);
 const changed = computed(() => editing.value && (previous.value ? previous.value.content !== draft.value : !!(name.value || draft.value)));
 const action = computed(() => restore.value ? '恢复备份' : previous.value ? '保存修改' : '创建文件');
 const request = new AbortController();
-onBeforeUnmount(() => request.abort());
+watch(changed, value => emit('dirty', value));
+watch(() => props.stale, stale => {
+  if (!stale) return;
+  confirm.value = false;
+  if (busy.value !== 'save') request.abort();
+});
+onBeforeUnmount(() => { request.abort(); emit('dirty', false); });
 onBeforeRouteLeave(() => busy.value !== 'save');
 onBeforeRouteUpdate(() => busy.value !== 'save');
 
@@ -36,8 +42,8 @@ async function load() {
   error.value = notice.value = '';
   try {
     const result = await api.projectFiles(props.app.id, props.target, request.signal);
-    files.value = result.files;
-  } catch (e) { error.value = e instanceof Error ? e.message : '目录读取失败'; }
+    if (!props.stale) files.value = result.files;
+  } catch (e) { if (!props.stale) error.value = e instanceof Error ? e.message : '目录读取失败'; }
   finally { busy.value = ''; }
 }
 function clear() {
@@ -54,11 +60,12 @@ async function read(nameToRead: string) {
   busy.value = 'reading';
   try {
     const file = await api.readProjectFile(props.app.id, { ...props.target, name: nameToRead }, request.signal);
+    if (props.stale) return;
     name.value = nameToRead;
     previous.value = file;
     draft.value = file.content;
     editing.value = true;
-  } catch (e) { error.value = e instanceof Error ? e.message : '读取文件失败'; }
+  } catch (e) { if (!props.stale) error.value = e instanceof Error ? e.message : '读取文件失败'; }
   finally { busy.value = ''; }
 }
 async function upload(event: Event) {
@@ -84,7 +91,7 @@ function download() {
   downloadText(name.value, [previous.value.content]);
 }
 async function save() {
-  if (!confirm.value || busy.value) return;
+  if (props.stale || !confirm.value || busy.value) return;
   const filename = name.value;
   busy.value = 'save';
   error.value = notice.value = '';
@@ -94,7 +101,7 @@ async function save() {
     const result = await api.saveProjectFile(props.app.id, {
       ...props.target, name: filename, expected: previous.value?.digest ?? null, confirmed: true, ...change,
     }, request.signal);
-    if (request.signal.aborted) return;
+    if (request.signal.aborted || props.stale) return;
     files.value = [...(files.value ?? []).filter(item => item.name !== filename), result].sort((a, b) => a.name.localeCompare(b.name));
     confirm.value = false;
     await read(filename);
@@ -112,7 +119,7 @@ async function save() {
 <template>
   <section class="panel [overflow-wrap:anywhere]">
     <header class="panel-head"><h2>共享配置</h2>
-      <el-button :loading="busy === 'list'" :disabled="!!busy || changed" @click="load">读取文件列表</el-button>
+      <el-button :loading="busy === 'list'" :disabled="stale || !!busy || changed" @click="load">读取文件列表</el-button>
     </header>
     <div class="space-y-4 p-4">
       <p class="mono text-sm">{{ root }}</p>
@@ -120,32 +127,32 @@ async function save() {
       <p v-if="error" role="alert" class="text-[var(--danger)]">{{ error }}</p>
       <p v-if="notice" role="status" class="text-[var(--success)]">{{ notice }}</p>
       <template v-if="files">
-        <div class="flex flex-wrap gap-2 items-center">
+        <div v-if="!stale" class="flex flex-wrap gap-2 items-center">
           <el-button :disabled="!!busy || changed" @click="create">新建文件</el-button>
           <el-button :disabled="!!busy || changed || !!backup" @click="picker?.click()">{{ previous ? '从本地替换内容' : '上传文本' }}</el-button>
           <input ref="picker" type="file" hidden @change="upload" />
         </div>
-        <div v-if="files.length" class="list">
+        <div v-if="!stale && files.length" class="list">
           <button v-for="file in files" :key="file.name" :disabled="!!busy || changed" :aria-pressed="file.name === name" @click="read(file.name)">
             <strong>{{ file.name }}</strong><span class="muted text-xs">{{ file.size }} B</span>
           </button>
         </div>
-        <p v-else class="muted">暂无可编辑文件。首次创建时会在现有项目目录下建立 shared。</p>
+        <p v-else-if="!stale" class="muted">暂无可编辑文件。首次创建时会在现有项目目录下建立 shared。</p>
         <p v-if="busy === 'reading'" role="status">正在读取…</p>
-        <template v-if="editing">
+        <template v-if="editing && (!stale || changed)">
           <div v-if="previous" class="flex items-center flex-wrap gap-3">
             <strong>{{ name }}</strong><el-button :disabled="!!busy" @click="download">下载原文件</el-button>
           </div>
-          <input v-else v-model="name" class="control" aria-label="文件名" maxlength="110" placeholder="文件名，例如 web.conf" :disabled="!!busy" />
+          <input v-else v-model="name" class="control" aria-label="文件名" maxlength="110" placeholder="文件名，例如 web.conf" :disabled="stale || !!busy" />
           <select v-if="previous?.history.length" v-model="backup" aria-label="恢复历史备份" class="control" :disabled="!!busy || changed">
             <option value="">当前内容 · 查看历史备份</option>
             <option v-for="item in previous.history" :key="item.id" :value="item.id">恢复至 {{ localTime(item.created_at) }} 修改前 · {{ item.digest.slice(0, 12) }}</option>
           </select>
-          <textarea v-model="draft" class="control mono" rows="9" spellcheck="false" aria-label="配置内容" :readonly="!!busy || !!backup" />
+          <textarea v-model="draft" class="control mono" rows="9" spellcheck="false" aria-label="配置内容" :readonly="stale || !!busy || !!backup" />
           <p class="muted text-sm">当前内容 {{ bytes }} B · 保存前会加密备份原文件，保留最近 10 份。选择恢复后将替换当前内容。</p>
           <p v-if="bytes > 131072" role="alert" class="text-[var(--danger)]">内容超过 128 KiB</p>
           <div class="flex flex-wrap gap-2">
-            <el-button type="primary" :disabled="!!busy || !name || (!changed && !restore) || bytes > 131072" @click="confirm = true">{{ action }}</el-button>
+            <el-button type="primary" :disabled="stale || !!busy || !name || (!changed && !restore) || bytes > 131072" @click="confirm = true">{{ action }}</el-button>
             <el-button :disabled="!!busy" @click="clear">{{ changed ? '放弃修改' : '关闭文件' }}</el-button>
           </div>
         </template>
