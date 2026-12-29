@@ -152,7 +152,8 @@ def _answer(case: Scenario, turn: Turn) -> tuple[float, float | None]:
     """Coverage counts addressed items. Fact match also requires unambiguous successful evidence."""
     content = re.sub(r'[\s*`]', '', turn.content)
     outputs = {run.tool_name: run.output for run in turn.tool_runs
-               if run.succeeded and _matches(run) and not _other_container(run)}
+               if run.succeeded and _matches(run) and not _other_container(run)
+               and (case.id != 'host_probe' or run.target_host_id == case.request['host_id'])}
     if case.id == 'host_probe':
         claims = [set(re.findall(r'(?:HTTP(?:/\d(?:\.\d)?)?(?:响应|返回)?(?:状态码)?|状态码)[为是:=：|]*(\d{3})(?!\d)', content, re.I)),
                   set(re.findall(r'(?:重启(?:次数)?|RestartCount)[为是:=：|]*(\d+)(?!\d)', content, re.I))]
