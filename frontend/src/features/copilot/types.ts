@@ -123,6 +123,16 @@ export interface CopilotMessageRead {
   created_at: string;
 }
 
+export interface InvestigationProgress {
+  request_id: string;
+  message_id: string;
+  total: number;
+  verified: number;
+  control?: 'pause' | 'cancel' | null;
+  can_resume: boolean;
+}
+
 export interface CopilotSessionDetailRead extends CopilotSessionRead {
+  investigation?: InvestigationProgress | null;
   messages: CopilotMessageRead[];
 }

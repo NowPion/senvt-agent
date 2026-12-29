@@ -1,4 +1,5 @@
 import asyncio
+from datetime import timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -7,6 +8,8 @@ from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
 
+from app.copilot.models import CopilotMessage
+from app.db import utcnow
 from app.main import create_app
 from app.operations.databases.access import DatabaseReader
 from app.operations.databases.models import Snapshot
@@ -190,7 +193,6 @@ async def test_progress_and_control_apply_to_the_exact_running_task_at_a_batch_b
     try:
         await asyncio.wait_for(started.wait(), 4)
         if action == 'pause':
-            from app.copilot.models import CopilotMessage
             async with service.session_factory.begin() as concurrent:
                 concurrent.add(CopilotMessage(session_id=path.split('/')[-1], role='assistant', content='上轮回复晚到'))
         progress = await client.get(path + '/investigation/' + request_id)
@@ -200,6 +202,10 @@ async def test_progress_and_control_apply_to_the_exact_running_task_at_a_batch_b
         command = f"{url}/{progress.json()['message_id']}/control"
         assert (await client.post(f'{url}/{uuid4()}/control', json={'action': action})).status_code == 409
         assert (await client.post(command, json={'action': action})).status_code == 204
+        reopened = (await client.get(path)).json()['investigation']
+        assert reopened['request_id'] == request_id and reopened['control'] == action
+        assert not reopened['can_resume']
+        assert (await client.get(path + '/investigation/' + request_id)).json() == reopened
         assert (await client.post(command, json={'action': 'cancel'})).status_code == 409
     finally:
         release.set()
@@ -219,8 +225,139 @@ async def test_progress_and_control_apply_to_the_exact_running_task_at_a_batch_b
         assert retry.status_code == 409 and calls == ['host']
 
 
+@pytest.mark.parametrize('boundary', ['checkpoint', 'reply'])
+async def test_only_one_worker_can_take_over_an_idle_checkpoint(workspace, boundary):
+    client, path, service, model = workspace
+    model.plans = [dict(steps=[step('host')])]
+    model.reviews = [dict(summary='有效回复', evidence_ids=[1])]
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def disk():
+        calls.append('disk')
+        if boundary == 'checkpoint' and len(calls) == 1:
+            started.set()
+            await release.wait()
+            return '旧执行者的结果'
+        return 'disk=40%'
+
+    structured = model.with_structured_output
+    def generate(schema, **options):
+        async def review(messages):
+            if not started.is_set():
+                started.set()
+                await release.wait()
+                return dict(summary='旧执行者的结果', evidence_ids=[1])
+            return await structured(schema, **options).ainvoke(messages)
+        if boundary == 'reply' and schema.__name__ == 'Review':
+            return SimpleNamespace(ainvoke=review)
+        return structured(schema, **options)
+
+    model.with_structured_output = generate
+    service.host_toolset.build_tools = lambda *_: [StructuredTool.from_function(
+        name='host_disk_inode', description='disk', coroutine=disk)]
+    url = path + '/messages'
+    payload = dict(content='综合排查主机磁盘', request_id=str(uuid4()))
+    old = asyncio.create_task(client.post(url, json=payload))
+    try:
+        await asyncio.wait_for(started.wait(), 4)
+        snapshot = (await client.get(path)).json()
+        message_id = snapshot['messages'][-1]['id']
+        retry = dict(mode='investigate', content='继续排查', resume_id=message_id)
+        async with service.session_factory.begin() as session:
+            original = await session.get(CopilotMessage, message_id)
+            original.created_at = utcnow() - timedelta(minutes=5)
+        assert (await client.post(url, json=retry)).status_code == 409
+        assert (await client.post(url, json=payload)).status_code == 409
+        assert (await client.post(url, json=dict(content='综合排查磁盘'))).status_code == 409
+        tracking = snapshot['investigation']
+        assert tracking['request_id'] == payload['request_id'] and not tracking['can_resume']
+        assert tracking['verified'] == (1 if boundary == 'reply' else 0)
+        async with service.session_factory.begin() as session:
+            original = await session.get(CopilotMessage, message_id)
+            original.tool_runs = [{**original.tool_runs[0], 'activity_at': original.created_at.isoformat()}]
+        assert (await client.get(path)).json()['investigation']['can_resume']
+        results = await asyncio.gather(client.post(url, json=retry), client.post(url, json=retry))
+        assert sorted(r.status_code for r in results) == [200, 409]
+        assert (await client.get(path + '/investigation/' + payload['request_id'])).json() is None
+        assert (await client.post(f'{url}/{message_id}/control', json={'action': 'cancel'})).status_code == 409
+    finally:
+        release.set()
+        late = await old
+    assert late.status_code == 409
+    detail = (await client.get(path)).json()
+    assert detail['investigation'] is None
+    assert [m['role'] for m in detail['messages']] == ['user', 'user', 'assistant']
+    assert '有效回复' in detail['messages'][-1]['content'] and '旧执行者' not in str(detail)
+    assert len(calls) == (1 if boundary == 'reply' else 2)
+
+
+@pytest.mark.parametrize('control, status', [(None, 'running'), (None, None), ('pause', 'running'), ('cancel', 'running')])
+async def test_legacy_orphan_keeps_scope_expiry_and_stop_intent(workspace, sample_prod_host, control, status):
+    client, path, service, model = workspace
+    host = sample_prod_host.id
+    old = utcnow() - timedelta(minutes=16)
+    record = dict(target=f'investigate:{host}:None:None:ops:{host}:None:None', reply_id=str(uuid4()), control=control,
+                  task=dict(status='running', steps=[step('host')], started_at=old.isoformat(), observations=[
+                      dict(role='host', tool_name='host_disk_inode', output='expired', succeeded=True)]))
+    if status is None:
+        del record['task']['status']
+    async with service.session_factory.begin() as session:
+        original = CopilotMessage(session_id=path.split('/')[-1], role='user', content='检查磁盘',
+                                  created_at=old, tool_runs=[record])
+        session.add(original)
+    snapshot = (await client.get(path)).json()
+    if control:
+        assert snapshot['investigation'] is None
+        assert snapshot['messages'][-1]['task']['status'] == ('paused' if control == 'pause' else 'cancelled')
+    else:
+        info = snapshot['investigation']
+        assert info['can_resume'] and (await client.get(path + '/investigation/' + info['request_id'])).json() == info
+    model.reviews = [dict(summary='重新检查', evidence_ids=[1])]
+    async def disk():
+        return 'disk=30%'
+    service.host_toolset.build_tools = lambda *_: [StructuredTool.from_function(
+        name='host_disk_inode', description='disk', coroutine=disk)]
+    retry = dict(mode='investigate', content='继续排查', resume_id=str(original.id))
+    result = await client.post(path + '/messages', json=retry)
+    if control == 'cancel':
+        assert result.status_code == 409
+    else:
+        assert result.status_code == 200 and 'disk=30%' in result.text and 'expired' not in result.text
+
+
+async def test_clarification_failure_during_planning_can_be_recovered_without_a_model(workspace):
+    client, path, service, model = workspace
+    model.plans = [dict(clarification=dict(question='哪个服务？'))]
+    url = path + '/messages'
+    first = (await client.post(url, json=dict(content='综合排查主机'))).json()
+    started = asyncio.Event()
+    async def plan(messages):
+        started.set()
+        await asyncio.Event().wait()
+    model.with_structured_output = lambda *_args, **_kwargs: SimpleNamespace(ainvoke=plan)
+    posting = asyncio.create_task(client.post(url, json=dict(content='api', clarification_id=first['id'])))
+    try:
+        await asyncio.wait_for(started.wait(), 4)
+        progress = (await client.get(path)).json()['investigation']
+        assert progress['total'] == 0 and not progress['can_resume']
+    finally:
+        posting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await posting
+    async with service.session_factory.begin() as session:
+        original = await session.get(CopilotMessage, progress['message_id'])
+        original.tool_runs = [{**original.tool_runs[0], 'activity_at': (utcnow() - timedelta(minutes=4)).isoformat()}]
+    service.llm_factory = lambda: None
+    retry = dict(mode='investigate', content='继续排查', resume_id=progress['message_id'])
+    pending = (await client.post(url, json=retry)).json()
+    assert pending['clarification'] and '模型不可用' in pending['content']
+    assert (await client.get(path)).json()['investigation'] is None
+    cancelled = await client.post(url, json=dict(content='取消', clarification_id=pending['id']))
+    assert '取消' in cancelled.json()['content'] and (await client.get(path)).json()['investigation'] is None
+
+
 async def test_history_does_not_report_completion_or_repeat_stale_findings_after_upstream_retry(workspace):
-    from app.copilot.models import CopilotMessage
     client, path, service, _ = workspace
     async with service.session_factory.begin() as session:
         session.add(CopilotMessage(session_id=path.split('/')[-1], role='assistant', content='stale summary',
@@ -347,13 +484,11 @@ async def test_auto_investigation_can_ask_twice_without_losing_goal_or_mode(work
 
 async def test_interleaved_replies_follow_their_actual_question(workspace):
     client, path, service, model = workspace
-    from app.copilot.models import CopilotMessage
     url = path + '/messages'
     model.plans = [dict(clarification=dict(question='哪个服务？')), dict(clarification=dict(question='还有哪些要求？'))]
     first = (await client.post(url, json=dict(content='综合排查应用'))).json()
     async with service.session_factory.begin() as session:
         reply = await session.get(CopilotMessage, first['id'])
-        from datetime import timedelta
         session.add(CopilotMessage(session_id=reply.session_id, role='assistant', content='其他并发回复',
                                    created_at=reply.created_at - timedelta(microseconds=1)))
     response = await client.post(url, json=dict(content='网关', mode='investigate', clarification_id=first['id']))

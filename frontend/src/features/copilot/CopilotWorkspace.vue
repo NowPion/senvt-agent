@@ -16,7 +16,7 @@ const { apps, hosts, errors, load, loading: loadingTargets } = useTargets(false)
 const {
   sessions, active, draft, hostId, appId, clusterId, namespace, clusterName, clusterMode, clusterError, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
   listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession, investigate,
-  loadList, open, newChat, remove, send, decide, style, remember, progress, stopping, stopInvestigation,
+  loadList, open, newChat, remove, send, decide, style, remember, progress, stopping, disconnected, stopInvestigation,
 } = useConversation(props, (id, replace) => emit('select', id, replace));
 const containerName = computed(() => {
   const app = apps.value.find(item => item.id === appId.value);
@@ -130,6 +130,11 @@ const quality = computed(() => {
   };
 });
 const latestTask = computed(() => active.value?.messages.at(-1));
+const resumable = computed(() => {
+  const item = latestTask.value;
+  if (progress.value) return progress.value.can_resume && !stopping.value && progress.value.message_id === item?.id;
+  return item?.task?.status === 'partial' || item?.task?.status === 'paused';
+});
 const needsDatabaseReminder = computed(() => {
   if (clusterMode.value || selectedDatabase.value || investigate.value) return '';
   const latest = latestTask.value;
@@ -149,14 +154,14 @@ function focusDatabasePicker() {
   input?.focus();
 }
 function inspectProject() {
-  if (busy.value || databaseKey.value || draft.value || targetChanged.value || clusterMode.value) return;
+  if (busy.value || progress.value || databaseKey.value || draft.value || targetChanged.value || clusterMode.value) return;
   draft.value = '分析本机 senvt-agent 项目源码';
   void send(undefined, true);
 }
 
 function resumeTask() {
   const item = latestTask.value;
-  if (!item?.task || busy.value || targetChanged.value || unavailable.value) return;
+  if (!resumable.value || !item?.task || busy.value || targetChanged.value || unavailable.value) return;
   if (!investigate.value && databaseKey.value) return;
   investigate.value = true;
   draft.value = '继续排查';
@@ -225,7 +230,7 @@ function submit(event?: KeyboardEvent) {
             <span>当前对话的执行统计，不能推断回答准确率。</span>
           </div>
         </details>
-        <el-button v-if="active" :disabled="busy" @click="open(active.id)">刷新对话</el-button>
+        <el-button v-if="active" :disabled="loading || sending || !!deciding" @click="open(active.id)">刷新对话</el-button>
       </div>
       <div class="targets space-y-2 p-4">
         <div v-if="!clusterMode" class="grid gap-x-3 gap-y-2 sm:grid-cols-2 xl:grid-cols-[1fr_1fr_minmax(0,1.25fr)]">
@@ -300,8 +305,11 @@ function submit(event?: KeyboardEvent) {
           @remember="memory = { source: $event }" @reference="memory = { referenceId: $event }" />
         <p v-if="reviewId && !reviewTarget && !loading && !failedId" role="status" class="muted text-sm">未找到指定回复，可在当前对话中查看其他消息。</p>
         <p v-if="sending" class="user-message">{{ draft }}</p>
-        <div v-if="sending && progress" class="flex flex-wrap items-center gap-2 text-sm" role="status">
-          <span>已核实 {{ progress.verified }} / {{ progress.total }}</span>
+        <div v-if="progress" class="flex flex-wrap items-center gap-2 text-sm" role="status">
+          <span v-if="progress.total">已核实 {{ progress.verified }} / {{ progress.total }}</span>
+          <span v-else>正在制定排查计划…</span>
+          <span v-if="disconnected" class="muted">进度暂时不可用，正在重连…</span>
+          <span v-else-if="progress.can_resume && !stopping" class="muted">排查进度已超过 3 分钟未更新。</span>
           <span v-if="stopping" class="muted">本批结束后{{ stopping === 'pause' ? '暂停' : '取消' }}</span>
           <template v-else>
             <button type="button" class="mode" aria-label="暂停排查" @click="stopInvestigation('pause')">暂停排查</button>
@@ -319,10 +327,10 @@ function submit(event?: KeyboardEvent) {
         <div class="flex flex-wrap items-center gap-2">
           <button type="button" class="mode" aria-label="综合排查" :aria-pressed="investigate" :disabled="busy"
             @click="investigate = !investigate">综合排查</button>
-          <button v-if="latestTask?.task && ['partial', 'paused', 'running'].includes(latestTask.task.status)" type="button" class="mode" aria-label="继续排查"
+          <button v-if="resumable" type="button" class="mode" aria-label="继续排查"
             :disabled="busy || unavailable || !!targetChanged || (!investigate && !!databaseKey)" @click="resumeTask">继续排查</button>
           <button v-if="!clusterMode" type="button" class="mode" aria-label="本机项目分析" title="离线扫描当前 senvt-agent 源码，不访问远程主机"
-            :disabled="busy || !!databaseKey || !!draft || !!targetChanged || !!latestTask?.clarification" @click="inspectProject">本机项目分析</button>
+            :disabled="busy || !!progress || !!databaseKey || !!draft || !!targetChanged || !!latestTask?.clarification" @click="inspectProject">本机项目分析</button>
           <details class="muted text-xs">
             <summary class="cursor-pointer">回答偏好</summary>
             <div class="mt-2 flex flex-wrap items-center gap-3">
@@ -344,8 +352,8 @@ function submit(event?: KeyboardEvent) {
           <button v-if="databases.length" type="button" class="text-[var(--accent)] hover:underline" @click="focusDatabasePicker">去顶部选库</button>
         </div>
         <div class="flex items-center gap-2">
-          <el-input v-model="draft" data-testid="copilot-input" placeholder="输入问题或指令" aria-label="消息内容" :disabled="busy || !!failedId" @keydown.enter="submit" />
-          <el-button data-testid="btn-copilot-send" type="primary" :loading="sending" :disabled="busy || !!failedId || !draft.trim() || unavailable" @click="submit()">发送</el-button>
+          <el-input v-model="draft" data-testid="copilot-input" placeholder="输入问题或指令" aria-label="消息内容" :disabled="busy || !!progress || !!failedId" @keydown.enter="submit" />
+          <el-button data-testid="btn-copilot-send" type="primary" :loading="sending" :disabled="busy || !!progress || !!failedId || !draft.trim() || unavailable" @click="submit()">发送</el-button>
         </div>
       </div>
     </section>

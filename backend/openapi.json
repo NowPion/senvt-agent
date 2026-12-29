@@ -7745,6 +7745,16 @@
             "format": "date-time",
             "title": "Updated At"
           },
+          "investigation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Progress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "messages": {
             "items": {
               "$ref": "#/components/schemas/CopilotMessageRead"
@@ -11912,6 +11922,11 @@
             "format": "uuid",
             "title": "Message Id"
           },
+          "request_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Request Id"
+          },
           "total": {
             "type": "integer",
             "title": "Total"
@@ -11919,13 +11934,35 @@
           "verified": {
             "type": "integer",
             "title": "Verified"
+          },
+          "control": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "pause",
+                  "cancel"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Control"
+          },
+          "can_resume": {
+            "type": "boolean",
+            "title": "Can Resume"
           }
         },
         "type": "object",
         "required": [
           "message_id",
+          "request_id",
           "total",
-          "verified"
+          "verified",
+          "control",
+          "can_resume"
         ],
         "title": "Progress"
       },

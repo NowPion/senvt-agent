@@ -1,6 +1,6 @@
 import { request, requestVoid } from '../../shared/api/http';
 import type { EvaluationDays, EvaluationResponse } from '../evaluation/types';
-import type { ProposedTicketRead, CopilotSessionRead, CopilotMessageRead, CopilotSessionDetailRead, FeedbackValue, MemoryInput, MemoryItem, ReviewCaseStatus } from './types';
+import type { ProposedTicketRead, CopilotSessionRead, CopilotMessageRead, CopilotSessionDetailRead, FeedbackValue, InvestigationProgress, MemoryInput, MemoryItem, ReviewCaseStatus } from './types';
 
 const reviewCasePath = (reviewId: string) => `/api/v1/copilot/reviews/${encodeURIComponent(reviewId)}/case`;
 
@@ -36,7 +36,7 @@ export const copilotApi = {
     }),
   deleteCopilotSession: (sessionId: string) => requestVoid(`/api/v1/copilot/sessions/${sessionId}`, { method: 'DELETE' }),
   investigationProgress: (id: string, requestId: string) =>
-    request<{ message_id: string; total: number; verified: number } | null>(`/api/v1/copilot/sessions/${id}/investigation/${requestId}`),
+    request<InvestigationProgress | null>(`/api/v1/copilot/sessions/${id}/investigation/${requestId}`),
   controlInvestigation: (id: string, messageId: string, action: 'pause' | 'cancel') =>
     requestVoid(`/api/v1/copilot/sessions/${id}/messages/${messageId}/control`, {
       method: 'POST', body: JSON.stringify({ action }),

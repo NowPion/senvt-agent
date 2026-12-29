@@ -10,6 +10,7 @@ from app.approvals.queue import TicketSource
 from app.assets.models import EnvironmentType
 from app.copilot import evaluation, knowledge
 from app.copilot.clarification import Clarification
+from app.copilot.control import Progress
 from app.copilot.database import QueryResult
 from app.copilot.supervisor import Task
 from app.gateway.host_turn import FailureKind
@@ -72,4 +73,5 @@ class CopilotMessageRead(BaseModel):
 
 
 class CopilotSessionDetailRead(CopilotSessionRead):
+    investigation: Progress | None = None
     messages: list[CopilotMessageRead] = Field(default_factory=list)

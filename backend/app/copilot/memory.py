@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.copilot.clarification import latest_pair
+from app.copilot.control import idle
 from app.copilot.models import CopilotMessage
 from app.copilot.supervisor import Task
 from app.db import utcnow
@@ -71,6 +72,9 @@ async def recall(session, scope, session_id, *, remember: bool, style: str, goal
 async def resume(session, session_id, message_id, scope):
     latest, original = await latest_pair(session, session_id, message_id)
     conflict = HTTPException(409, '目标已改变或原记录不可用，请核对后重新排查')
+    if latest.role == 'user':
+        # Control requests lock this row independently of latest_pair's session lock.
+        await session.refresh(latest, ['tool_runs'], with_for_update=True)
     record = (latest.tool_runs or [{}])[-1].get('task')
     if not record:
         raise conflict
@@ -78,7 +82,7 @@ async def resume(session, session_id, message_id, scope):
     if latest.role == 'user' and task.status == 'running':
         if latest.tool_runs[0].get('control') == 'cancel':
             raise conflict
-        if utcnow() - latest.created_at < timedelta(minutes=3):
+        if not idle(latest):
             raise HTTPException(409, '排查可能仍在进行，请稍后刷新对话')
     elif latest.role != 'assistant' or (
         task.status not in ('partial', 'paused')
@@ -89,6 +93,9 @@ async def resume(session, session_id, message_id, scope):
     meta = original.tool_runs[0]
     if original.role != 'user' or any(meta.get(k) != v for k, v in scope.items()):
         raise conflict
+    if latest.role == 'user':
+        # Revoke the old reply ID and checkpoint in the same commit that creates the new owner.
+        latest.tool_runs = [{k: v for k, v in meta.items() if k not in ('task', 'activity_at', 'control', 'reply_id')}]
     # A previous failure is not a new observation. Old data must be rechecked.
     if utcnow() - task.started_at > timedelta(minutes=15):
         task.observations = []
@@ -98,4 +105,5 @@ async def resume(session, session_id, message_id, scope):
     else:
         valid = task.valid_ids()
         task.observations = [item for i, item in enumerate(task.observations, 1) if i in valid]
-    return meta.get('goal', original.content), task
+    # A disconnect during planning leaves a goal but no executable steps yet.
+    return meta.get('goal', original.content), task if task.steps else None

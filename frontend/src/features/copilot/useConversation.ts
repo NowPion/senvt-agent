@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { api } from '../../app/api';
 import { sameSshRoute, type DatabaseProfile } from '../databases/api';
-import type { CopilotMessageRead, CopilotSessionDetailRead, CopilotSessionRead, ProposedTicketRead } from './types';
+import type { CopilotMessageRead, CopilotSessionDetailRead, CopilotSessionRead, InvestigationProgress, ProposedTicketRead } from './types';
 
 interface DatabaseOption extends DatabaseProfile {
   key: string;
@@ -101,7 +101,13 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const deleting = ref('');
   const sending = ref(false);
   const deciding = ref('');
-  const busy = computed(() => loading.value || sending.value || !!deciding.value);
+  const progress = ref<InvestigationProgress | null>(null);
+  const stopping = ref<'pause' | 'cancel' | ''>('');
+  const disconnected = ref(false);
+  let tracked = '';
+  let progressTimer = 0;
+  const busy = computed(() => loading.value || sending.value || !!deciding.value || !!stopping.value ||
+    (!!progress.value && !progress.value.can_resume));
   const requiresNewSession = computed(() => !clusterMode.value && !!active.value && (
     (!!active.value.host_id && !hostId.value) || (!!active.value.app_id && !appId.value)
   ));
@@ -159,6 +165,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
 
   async function open(id: string, sync = false) {
     const version = ++selection;
+    stopTracking();
     if (!sync) {
       const manualRefresh = active.value?.id === id;
       const hadDatabase = !!databaseKey.value;
@@ -181,6 +188,11 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       appId.value = detail.app_id;
       clusterId.value = detail.cluster_id ?? null;
       namespace.value = detail.namespace ?? null;
+      if (detail.investigation) {
+        progress.value = detail.investigation;
+        stopping.value = detail.investigation.control || '';
+        track(id, detail.investigation.request_id);
+      }
       if (clusterMode.value && !sync) {
         if (link.prompt || link.hostId) draft.value = '';
         await checkCluster(version);
@@ -195,7 +207,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   }
 
   function reset() {
-    if (sending.value) stopTracking();
+    stopTracking();
     ++selection;
     active.value = null;
     loading.value = sending.value = false;
@@ -277,25 +289,36 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     }
   }
 
-  const progress = ref<{ message_id: string; total: number; verified: number } | null>(null);
-  const stopping = ref<'pause' | 'cancel' | ''>('');
-  let tracked = '';
-  let progressTimer = 0;
-
   function stopTracking() {
     tracked = '';
     window.clearTimeout(progressTimer);
     progress.value = null;
     stopping.value = '';
+    disconnected.value = false;
   }
 
   function track(id: string, requestId: string) {
+    const version = selection;
     tracked = requestId;
     const poll = async () => {
-      if (tracked !== requestId || stopping.value) return;
-      const current = await api.investigationProgress(id, requestId).catch(() => null);
-      if (tracked !== requestId || stopping.value) return;
-      if (current) progress.value = current;
+      const current = await api.investigationProgress(id, requestId).catch(() => undefined);
+      if (version !== selection || tracked !== requestId) return;
+      disconnected.value = current === undefined;
+      if (current) {
+        progress.value = current;
+        if (current.control) stopping.value = current.control;
+      }
+      // A stalled POST must not hide a completed result or block takeover. Before the first
+      // checkpoint, null can also mean that the server hasn't received the request yet.
+      if ((current === null && progress.value) || (current?.can_resume && sending.value)) {
+        if (sending.value) {
+          sending.value = false;
+          draft.value = '';
+        }
+        void loadList();
+        await open(id, true);
+        return;
+      }
       progressTimer = window.setTimeout(poll, 2000);
     };
     progressTimer = window.setTimeout(poll, 2000);
@@ -303,23 +326,23 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
 
   async function stopInvestigation(action: 'pause' | 'cancel') {
     const id = active.value?.id;
+    const version = selection;
     const requestId = tracked;
     if (!id || !progress.value || !tracked || stopping.value) return;
     stopping.value = action;
-    window.clearTimeout(progressTimer);
     try {
       await api.controlInvestigation(id, progress.value.message_id, action);
     } catch {
-      if (tracked !== requestId) return;
-      stopping.value = '';
+      if (version !== selection || tracked !== requestId) return;
+      stopping.value = progress.value?.control || '';
       error.value = '停止请求未确认，请核对排查结果。';
-      track(id, requestId);
     }
   }
 
   async function send(resumeId?: string, localScan = false) {
     const text = draft.value.trim();
     if (!text || busy.value || failedId.value || clusterError.value || link.invalidClusterLink) return;
+    if (progress.value && resumeId !== progress.value.message_id) return;
     const version = selection;
     const key = databaseKey.value;
     const selected = selectedDatabase.value;
@@ -360,6 +383,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
         && !(selected && !investigate.value && latest.memory_target?.database === false);
       const tracking = !localScan && (investigate.value || answerClarification || /综合排查|联合诊断|多维排查|全面排查/.test(text));
       const requestId = tracking ? globalThis.crypto?.randomUUID?.() : undefined;
+      stopTracking();
       if (requestId) track(id, requestId);
       const answer = await api.sendCopilotMessage(id, {
         ...(requestId && { request_id: requestId }),
@@ -381,8 +405,19 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       await open(id, true);
     } catch (err) {
       if (version !== selection) return;
-      error.value = `未确认发送结果，请先刷新对话再决定是否重试。${err instanceof Error ? err.message : String(err)}`;
+      const message = `未确认发送结果，请先刷新对话再决定是否重试。${err instanceof Error ? err.message : String(err)}`;
       void loadList();
+      if (tracked && active.value) {
+        const requestId = tracked;
+        sending.value = false;
+        await open(active.value.id, true);
+        if (version + 1 !== selection || failedId.value) return;
+        if (progress.value?.request_id === requestId) {
+          draft.value = '';
+          return;
+        }
+      }
+      error.value = message;
     } finally {
       if (version === selection) {
         stopTracking();
@@ -446,6 +481,6 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
     sessions, active, draft, hostId, appId, clusterId, namespace, clusterName, clusterMode, clusterError,
     investigate, style, remember, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
     listError, error, listing, loading, failedId, deleting, sending, deciding,
-    busy, requiresNewSession, loadList, open, newChat, remove, send, decide, progress, stopping, stopInvestigation,
+    busy, requiresNewSession, loadList, open, newChat, remove, send, decide, progress, stopping, disconnected, stopInvestigation,
   };
 }

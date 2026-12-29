@@ -277,7 +277,9 @@ describe('copilot read-only database scope', () => {
     vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
     let finish!: (value: CopilotMessageRead) => void;
     const send = vi.spyOn(api, 'sendCopilotMessage').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
-    const progress = vi.spyOn(api, 'investigationProgress').mockResolvedValue({ message_id: 'm1', total: 3, verified: 1 });
+    const progress = vi.spyOn(api, 'investigationProgress').mockResolvedValue({
+      message_id: 'm1', request_id: 'request', total: 3, verified: 1, can_resume: false,
+    });
     const control = vi.spyOn(api, 'controlInvestigation').mockResolvedValue(undefined);
     const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
     try {
@@ -299,6 +301,80 @@ describe('copilot read-only database scope', () => {
       await vi.advanceTimersByTimeAsync(5000);
       expect(progress).toHaveBeenCalledTimes(1);
       expect(wrapper.text()).not.toContain('本批结束后暂停');
+    } finally { wrapper.unmount(); }
+  });
+
+  it.each(['pause', 'cancel'] as const)('reconnects after reload and follows %s to the saved result', async (action) => {
+    const running = { ...reply('user'), role: 'user' as const, content: '检查主机',
+      task: { status: 'running' as const, steps: [], observations: [], evidence_ids: [] } };
+    const info = { message_id: 'user', request_id: 'request', total: 3, verified: 1, can_resume: false };
+    const result = { ...reply('done'), task: { ...running.task, status: action === 'pause' ? 'paused' as const : 'cancelled' as const } };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValueOnce({ ...session, investigation: info, messages: [running] })
+      .mockResolvedValue({ ...session, messages: [result] });
+    const poll = vi.spyOn(api, 'investigationProgress').mockRejectedValueOnce(new Error('断线'))
+      .mockResolvedValueOnce({ ...info, verified: 2 }).mockResolvedValue(null);
+    const control = vi.spyOn(api, 'controlInvestigation').mockResolvedValue(undefined);
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      expect(wrapper.text()).toContain('已核实 1 / 3');
+      expect(wrapper.find('button[aria-label="继续排查"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="btn-copilot-send"]').attributes('disabled')).toBeDefined();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(wrapper.text()).toContain('已核实 2 / 3');
+      expect(poll).toHaveBeenCalledWith('s1', 'request');
+      await wrapper.get(`button[aria-label="${action === 'pause' ? '暂停' : '取消'}排查"]`).trigger('click');
+      await flushPromises();
+      expect(control).toHaveBeenCalledWith('s1', 'user', action);
+      expect(wrapper.text()).toContain('本批结束后');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(wrapper.text()).toContain('摘要 done');
+      expect(wrapper.find('button[aria-label="继续排查"]').exists()).toBe(action === 'pause');
+      expect(wrapper.text()).not.toContain('本批结束后');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('offers takeover only when the server reports an idle checkpoint, and drops late polls after navigation', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const info = { message_id: 'user', request_id: 'request', total: 3, verified: 1, can_resume: true };
+    const running = { ...reply('user'), role: 'user' as const,
+      task: { status: 'running' as const, steps: [], observations: [], evidence_ids: [] } };
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValueOnce({ ...session, investigation: info, messages: [running] })
+      .mockResolvedValue({ ...session, id: 's2', messages: [] });
+    const { wrapper, router } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    vi.spyOn(api, 'investigationProgress').mockImplementation(async () => {
+      await router.push('/workbench?mode=copilot&sessionId=s2');
+      return info;
+    });
+    try {
+      expect(wrapper.get('button[aria-label="继续排查"]').attributes('disabled')).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(2000);
+      await flushPromises();
+      expect(router.currentRoute.value.query.sessionId).toBe('s2');
+      expect(wrapper.text()).not.toContain('已核实 1 / 3');
+      expect(wrapper.find('button[aria-label="暂停排查"]').exists()).toBe(false);
+    } finally { wrapper.unmount(); }
+  });
+
+  it('loads the persisted answer when a live POST stalls but polling confirms completion', async () => {
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValueOnce(session)
+      .mockResolvedValue({ ...session, messages: [reply('saved')] });
+    const send = vi.spyOn(api, 'sendCopilotMessage').mockImplementation(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+      return reply('late');
+    });
+    vi.spyOn(api, 'investigationProgress').mockResolvedValueOnce({
+      message_id: 'm1', request_id: 'request', total: 1, verified: 0, can_resume: false,
+    }).mockResolvedValue(null);
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      vi.useFakeTimers();
+      await ask(wrapper, '综合排查主机');
+      await send.mock.results[0].value;
+      await flushPromises();
+      expect(wrapper.text()).toContain('摘要 saved');
+      expect(wrapper.text()).not.toContain('摘要 late');
+      expect(send).toHaveBeenCalledOnce();
     } finally { wrapper.unmount(); }
   });
 

@@ -23,7 +23,7 @@ from app.assets.service import AssetService
 from app.config import Settings
 from app.copilot import evaluation, knowledge
 from app.copilot.project import analyze_project
-from app.copilot.control import Stopped, check_stop
+from app.copilot.control import Stopped, check_stop, checkpoint_record, reserve, snapshot
 from app.copilot.helpers import (
     COPILOT_SYSTEM_PROMPT,
     FINAL_ANSWER as _FINAL_ANSWER,
@@ -223,8 +223,11 @@ class CopilotService:
                      for meta in (m.tool_runs or [])[:1] if meta.get('reply_id')}
         known = await knowledge.referenced(session, originals)
         enriched = []
+        investigation = None
         for message, can_feedback, feedback in msgs:
             item = await self._enrich_message(session, message)
+            if item.role == 'user' and item.task and item.task.status == 'running':
+                investigation = snapshot(message, item.task) or investigation
             item.can_feedback = bool(can_feedback)
             item.feedback = feedback
             if meta := originals.get(str(message.id)):
@@ -233,7 +236,7 @@ class CopilotService:
             enriched.append(item)
         return CopilotSessionDetailRead(
             **CopilotSessionRead.model_validate(row).model_copy(update={'namespace': row.namespace}).model_dump(),
-            messages=enriched,
+            messages=enriched, investigation=investigation,
         )
 
     def _build_propose_action_tool(
@@ -389,6 +392,11 @@ class CopilotService:
         goal = clean_text
         if original:
             goal = resume_question(original, scope, clean_text)
+        cancelled = bool(clarification_id and clean_text in ('取消', '取消本次', '不用了', '算了'))
+        tracking = multi and not (cancelled or local_scan)
+        if tracking:
+            request_id = request_id or uuid4()
+            await reserve(session, session_id, request_id, resume_id)
         previous = None
         if resume_id:
             goal, previous = await resume(session, session_id, resume_id, scope)
@@ -402,7 +410,13 @@ class CopilotService:
                 context[0].update(database_name=database_name, relational=database.profile.engine != 'redis')
         if goal != clean_text:
             context[0]['goal'] = goal
-        user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=context)
+        records = context
+        if tracking:
+            context[0]['request_id'] = str(request_id)
+            initial = previous or Task(steps=[])
+            initial.status = 'running'
+            records = checkpoint_record(context[0], initial)
+        user_msg = CopilotMessage(session_id=session_id, role='user', content=clean_text, tool_runs=records)
         session.add(user_msg)
         await session.commit()
 
@@ -412,16 +426,14 @@ class CopilotService:
         created_ticket_ids: list[UUID] = []
         recalled = []
         meter = evaluation.TurnMeter(previous)
-        cancelled = bool(clarification_id and clean_text in ('取消', '取消本次', '不用了', '算了'))
         if cancelled:
             reply_text = '已取消本次追问，未继续执行。'
         elif local_scan:
             reply_text = await analyze_project()
         elif multi:
             async def checkpoint(current: Task):
-                await check_stop(session, user_msg.id, current)
-                user_msg.tool_runs = [{**context[0], 'task': current.model_dump(mode='json'),
-                                       'request_id': str(request_id) if request_id else None}]
+                await check_stop(session, user_msg, current)
+                user_msg.tool_runs = checkpoint_record(context[0], current)
                 await session.commit()
 
             catalog = Catalog(self, chat_session, database, goal, cluster=cluster)
@@ -437,8 +449,9 @@ class CopilotService:
                     reply_text = question.question
                 else:
                     task, reply_text = result
-                    await check_stop(session, user_msg.id, task)
+                await check_stop(session, user_msg, task or initial)
             except Stopped as stopped:
+                question = None
                 task = stopped.task
                 reply_text = ('排查已暂停，已保存进度。' if task.status == 'paused' else '排查已取消，不再派发新步骤。')
             user_msg.tool_runs = context
