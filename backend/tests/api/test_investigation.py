@@ -343,6 +343,29 @@ async def test_legacy_orphan_keeps_scope_expiry_and_stop_intent(workspace, sampl
         assert result.status_code == 200 and 'disk=30%' in result.text and 'expired' not in result.text
 
 
+async def test_pre_upgrade_checkpoint_cannot_block_a_session_after_a_later_investigation(workspace, sample_prod_host):
+    client, path, service, model = workspace
+    target = f'investigate:{sample_prod_host.id}:None:None:ops:{sample_prod_host.id}:None:None'
+    session_id = path.split('/')[-1]
+    first_id, next_id, reply_id = uuid4(), uuid4(), uuid4()
+    stale = dict(target=target, request_id=str(first_id), reply_id=str(uuid4()),
+                 task=dict(status='running', steps=[step('host')]))
+    newer = dict(target=target, request_id=str(next_id), reply_id=str(reply_id))
+    async with service.session_factory.begin() as session:
+        previous = CopilotMessage(session_id=session_id, role='user', content='上轮', tool_runs=[stale],
+                                  created_at=utcnow() - timedelta(minutes=5))
+        session.add_all([previous, CopilotMessage(session_id=session_id, role='user', content='续查', tool_runs=[newer]),
+                         CopilotMessage(id=reply_id, session_id=session_id, role='assistant', content='续查完成')])
+    detail = (await client.get(path)).json()
+    assert detail['investigation'] is None and not detail['messages'][0]['task']
+    assert (await client.get(f'{path}/investigation/{first_id}')).json() is None
+    assert (await client.post(f'{path}/messages/{previous.id}/control', json={'action': 'pause'})).status_code == 409
+    model.plans = [dict(clarification=dict(question='检查哪个应用？'))]
+    url = path + '/messages'
+    assert (await client.post(url, json=dict(content='综合排查服务', request_id=str(first_id)))).status_code == 409
+    assert (await client.post(url, json=dict(content='综合排查服务'))).status_code == 200
+
+
 async def test_clarification_failure_during_planning_can_be_recovered_without_a_model(workspace):
     client, path, service, model = workspace
     model.plans = [dict(clarification=dict(question='哪个服务？'))]

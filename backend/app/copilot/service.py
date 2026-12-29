@@ -216,7 +216,7 @@ class CopilotService:
             select(CopilotMessage, CopilotEvaluation.can_feedback, CopilotEvaluation.feedback)
             .outerjoin(CopilotEvaluation, CopilotEvaluation.message_id == CopilotMessage.id)
             .where(CopilotMessage.session_id == session_id)
-            .order_by(CopilotMessage.created_at)
+            .order_by(CopilotMessage.created_at, CopilotMessage.id)
         )
         msgs = records.all()
         originals = {meta['reply_id']: meta for m, _, _ in msgs if m.role == 'user'
@@ -224,10 +224,15 @@ class CopilotService:
         known = await knowledge.referenced(session, originals)
         enriched = []
         investigation = None
+        latest = next((m.id for m, _, _ in reversed(msgs) if m.role == 'user' and m.tool_runs
+                       and m.tool_runs[0].get('target', '').startswith('investigate:')), None)
         for message, can_feedback, feedback in msgs:
             item = await self._enrich_message(session, message)
             if item.role == 'user' and item.task and item.task.status == 'running':
-                investigation = snapshot(message, item.task) or investigation
+                if message.id == latest:
+                    investigation = snapshot(message, item.task)
+                else:
+                    item.task = None
             item.can_feedback = bool(can_feedback)
             item.feedback = feedback
             if meta := originals.get(str(message.id)):

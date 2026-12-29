@@ -33,6 +33,14 @@ def _request(session_id):
     return select(CopilotMessage).where(CopilotMessage.session_id == session_id, CopilotMessage.role == 'user')
 
 
+def _latest_investigation(session_id):
+    # Before takeover revoked reply_id, old running checkpoints remained in history.
+    return (_request(session_id).with_only_columns(CopilotMessage.id)
+            .where(CopilotMessage.tool_runs[0]['target'].as_string().startswith('investigate:'))
+            .order_by(CopilotMessage.created_at.desc(), CopilotMessage.id.desc()).limit(1)
+            .correlate(None).scalar_subquery())
+
+
 def idle(message):
     stamp = message.tool_runs[0].get('activity_at')
     last = datetime.fromisoformat(stamp) if stamp else message.created_at
@@ -67,7 +75,9 @@ def snapshot(message, task):
 async def progress(session, session_id, request_id):
     tracking = CopilotMessage.tool_runs[0]['request_id'].as_string()
     message = await session.scalar(_request(session_id).where(
-        or_(tracking == str(request_id), (tracking.is_(None) & (CopilotMessage.id == request_id)))
+        or_(tracking == str(request_id), (tracking.is_(None) & (CopilotMessage.id == request_id))),
+        or_(CopilotMessage.tool_runs[0]['task']['steps'].as_string().is_(None),
+            CopilotMessage.id == _latest_investigation(session_id)),
     ).order_by(CopilotMessage.created_at.desc()).limit(1))
     if meta := _running(message):
         return snapshot(message, Task.model_validate(meta['task']))
@@ -90,7 +100,7 @@ async def reserve(session, session_id, request_id, resume_id):
     await _lock_session(session, session_id)
     meta = CopilotMessage.tool_runs[0]
     matches = _request(session_id).where(or_(meta['request_id'].as_string() == str(request_id),
-                                            meta['task']['steps'].as_string().is_not(None)))
+                                            CopilotMessage.id == _latest_investigation(session_id)))
     for message in await session.scalars(matches):
         if message.tool_runs[0].get('request_id') == str(request_id):
             raise HTTPException(409, '本次排查已提交，请刷新对话')
@@ -103,7 +113,8 @@ def checkpoint_record(context, task):
 
 
 async def request_stop(session, session_id, message_id, command: Control):
-    message = await session.scalar(_request(session_id).where(CopilotMessage.id == message_id).with_for_update())
+    message = await session.scalar(_request(session_id).where(
+        CopilotMessage.id == message_id, CopilotMessage.id == _latest_investigation(session_id)).with_for_update())
     meta = _running(message)
     if not meta or meta.get('control'):
         raise HTTPException(409, '任务已更新或停止，请刷新确认')
@@ -120,7 +131,7 @@ async def check_stop(session, message, task):
     # The private reply ID owns this attempt. Read the locked row, not the worker's cached JSON.
     await _lock_session(session, message.session_id)
     records = await session.scalar(select(CopilotMessage.tool_runs).where(
-        CopilotMessage.id == message.id).with_for_update())
+        CopilotMessage.id == message.id, CopilotMessage.id == _latest_investigation(message.session_id)).with_for_update())
     if not records or records[0].get('reply_id') != message.tool_runs[0]['reply_id']:
         raise HTTPException(409, '排查已被接管或对话已删除，请刷新对话')
     if command := records[0].get('control'):
