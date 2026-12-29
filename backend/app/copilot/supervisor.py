@@ -9,12 +9,12 @@ from openai import OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
-from app.agents.tools import evidence_json, invoke_structured, run_tools
+from app.agents.tools import invoke_structured, run_tools
 from app.copilot.catalog import Catalog, LABELS, Role
 from app.copilot.clarification import Clarification, ask_user
+from app.copilot.investigation_context import excerpt, investigation_context
 from app.copilot.kubernetes import diagnostic_error, nodes_unverified, partial_cluster_reply
 from app.db import utcnow
-from app.gateway.policy import sanitize_and_wrap_tool_output
 from app.security.model_context import ModelContext, NO_HOST
 from app.security.vault import scrub_sensitive_text
 
@@ -149,7 +149,9 @@ class Task(BaseModel):
 async def _ask(llm, schema, instruction, facts, privacy: ModelContext):
     if facts.get('knowledge'):
         instruction += '\n' + MEMORY_RULE
-    context = sanitize_and_wrap_tool_output(evidence_json(privacy, facts), max_bytes=24_000)
+    context = investigation_context(privacy, facts)
+    if context is None:
+        return None
     try:
         async with asyncio.timeout(25):
             return await invoke_structured(llm, schema, [SystemMessage(content=instruction + '\n' + UNTRUSTED_DATA_RULE),
@@ -183,17 +185,18 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
                 if hints:
                     prompt += '\n' + MEMORY_RULE
                     payload['knowledge'] = hints
-                context_json = evidence_json(privacy, payload)
-                if hints:
-                    context_json = sanitize_and_wrap_tool_output(context_json, max_bytes=24_000)
+                context_json = investigation_context(privacy, payload, wrapped=bool(hints))
+                if context_json is None:
+                    observe(step.role, False, '排查范围或前置证据超出上下文预算。', 0)
+                    return calls
 
                 def record(name, tool, args, ok, output, duration):
                     success = ok and bool(output)
                     if step.role == 'k8s' and tool:
                         # Keep bounded namespace findings even when optional cluster-level nodes remain unverified.
-                        detail = output[:4000]
+                        detail = excerpt(output, 4000)
                     else:
-                        detail = output[:1000] if success else '未取得有效结果'
+                        detail = excerpt(output, 1000) if success else '未取得有效结果'
                     observe(name if tool else 'unknown', success, detail, duration)
 
                 async def invoke(tool, args):
@@ -258,17 +261,18 @@ def _revise(task: Task, review: Review, available: dict) -> list[Step]:
 
 async def _review(llm, catalog, task, available, preferences, final, privacy):
     valid = task.valid_ids()
+    if any(not task.observations[i - 1].output.strip() for i in valid):
+        return None
     return await _ask(llm, Review,
         '独立复核原问题的覆盖和证据矛盾。只核实用户要求的项目。只问状态码、计数等事实时，异常值也是有效结果，不追加根因调查。'
-        '仅引用 usable 为真的编号，每位专家至少一条。区分事实、推测和缺口。'
+        '仅引用 usable 为真的编号，每位专家至少一条。duplicate_of 指向同一工具的相同结果，省略号表示节选。区分事实、推测和缺口。'
         '如需换方法核实已有步骤，在 retry 指定角色。新线索需要其他专家时，在 follow_up 给出新步骤的具体目标及依赖。'
         '若某角色的工具仅覆盖已绑定范围（如集群会话仅限当前命名空间）且已取得有效采样，应基于当前范围直接给出明确结论并注明范围限制，不要无意义重复 retry 同一无参工具。'
         '仅限 available 中尚未安排的角色，依赖项放在前面。两项合计最多两名专家。final 为真时只汇总，不再派工。',
         {'goal': catalog.goal, 'preferences': preferences, 'final': final, 'available': available,
          'knowledge': getattr(catalog, 'knowledge', []),
          'steps': [s.model_dump() for s in task.steps],
-         'observations': [dict(id=i, usable=i in valid, **o.model_dump(exclude={'output'}),
-                               output=o.output[:3000 if o.role == 'k8s' and i in valid else 170])
+         'observations': [dict(id=i, usable=i in valid, **o.model_dump())
                           for i, o in enumerate(task.observations, 1)]}, privacy)
 
 
