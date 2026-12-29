@@ -12,9 +12,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.usage import TokenMeter
+from app.copilot.clarification import Clarification
 from app.copilot.knowledge_input import clean
 from app.copilot.models import CopilotEvaluation, CopilotMessage
-from app.copilot.supervisor import Task
+from app.copilot.supervisor import PlanningFailure, Task
 from app.db import utcnow
 from app.gateway.host_turn import NOT_EXECUTED
 
@@ -45,6 +46,7 @@ class Metrics(BaseModel):
     total_tokens: int | None = None
     metered_answers: int = 0
     clarifications: int = 0
+    planning_failures: int = 0
 
 
 class ModelReport(BaseModel):
@@ -95,9 +97,10 @@ class TurnMeter:
             callbacks = [*(llm.callbacks or []), self.usage]
         return llm.model_copy(update={'callbacks': callbacks})
 
-    def observation(self, message: CopilotMessage, *, multi: bool, task: Task | None, question: bool,
+    def observation(self, message: CopilotMessage, *, multi: bool, task: Task | None, question: Clarification | None,
                     runs: list, remember: bool, hit: bool) -> CopilotEvaluation:
-        complete = None
+        # A retry card from a failed planner counts as incomplete; a real question is ungraded.
+        complete = False if isinstance(question, PlanningFailure) else None
         if task:
             complete = task.status == 'completed' and task.covers_plan(set(task.evidence_ids))
             # Zero-duration specialist entries describe unexecuted steps, e.g. unavailable tools.
@@ -113,7 +116,7 @@ class TurnMeter:
             tool_calls=len(runs), tool_successes=sum(r.succeeded for r in runs),
             memory_enabled=remember, memory_hit=remember and hit, duration_ms=message.duration_ms,
             total_tokens=reported if reported is not None and reported < 2**63 else None,
-            clarification=question, can_feedback=not question and message.proposed_ticket_id is None,
+            clarification=question is not None, can_feedback=question is None and message.proposed_ticket_id is None,
         )
 
 
@@ -145,7 +148,8 @@ def _metrics(current, since, now):
                    count(q.feedback == 'helpful').label('helpful'), count(q.feedback == 'unhelpful').label('unhelpful'),
                    func.round(func.avg(q.duration_ms), 1).label('mean_duration_ms'),
                    func.sum(q.total_tokens).label('total_tokens'), func.count(q.total_tokens).label('metered_answers'),
-                   count(q.clarification).label('clarifications'))
+                   count(q.clarification, q.completed.is_(None)).label('clarifications'),
+                   count(q.clarification, q.completed.is_(False)).label('planning_failures'))
             .where(q.created_at >= since, q.created_at < now).group_by(current, func.rollup(q.model)))
 
 

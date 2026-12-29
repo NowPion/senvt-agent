@@ -9,13 +9,13 @@ const empty: Metrics = {
   answers: 0, investigations: 0, completed: 0, multi_agent: 0, multi_completed: 0,
   revised: 0, revised_completed: 0, tool_calls: 0, tool_successes: 0,
   memory_enabled: 0, memory_hits: 0, helpful: 0, unhelpful: 0, mean_duration_ms: null,
-  clarifications: 0, total_tokens: null, metered_answers: 0,
+  clarifications: 0, planning_failures: 0, total_tokens: null, metered_answers: 0,
 };
 const current: Metrics = {
   answers: 12, investigations: 8, completed: 6, multi_agent: 5, multi_completed: 2,
   revised: 3, revised_completed: 1, tool_calls: 10, tool_successes: 8,
   memory_enabled: 4, memory_hits: 2, helpful: 3, unhelpful: 1, mean_duration_ms: 1200,
-  clarifications: 2, total_tokens: 987, metered_answers: 5,
+  clarifications: 2, planning_failures: 1, total_tokens: 987, metered_answers: 5,
 };
 const previous: Metrics = {
   ...empty, answers: 3, investigations: 2, completed: 1, tool_calls: 4, tool_successes: 3,
@@ -64,6 +64,7 @@ describe('Agent 评估', () => {
       expect.stringMatching(/75%.*6 \/ 8/), expect.stringMatching(/50%.*1 \/ 2/),
       expect.stringMatching(/75%.*6 \/ 8/), '未观测', '未观测', expect.stringMatching(/50%.*1 \/ 2/),
     ]);
+    expect(row(wrapper, '规划失败').slice(0, 4)).toEqual(['1', '0', '1', '未观测']);
     expect(row(wrapper, '多专家完成率')[0]).toMatch(/40%.*2 \/ 5/);
     expect(row(wrapper, '补查完成率')[0]).toMatch(/33\.3%.*1 \/ 3/);
     expect(row(wrapper, '工具成功率')[0]).toMatch(/80%.*8 \/ 10/);

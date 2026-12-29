@@ -376,6 +376,8 @@ async def test_planner_cannot_request_unbound_assets_or_circular_work(workspace)
         reply = await client.post(path + '/messages', json=dict(content='执行综合排查'))
         assert reply.status_code == 200
         assert reply.json()['clarification'] and not reply.json()['tool_runs'] and not model.roles
+    stats = (await client.get('/api/v1/copilot/evaluation')).json()['current']
+    assert (stats['investigations'], stats['planning_failures'], stats['clarifications']) == (2, 2, 0)
 
 
 async def test_container_listing_alone_cannot_satisfy_log_check(workspace):

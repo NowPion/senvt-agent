@@ -19,6 +19,10 @@ from app.security.model_context import ModelContext, NO_HOST
 from app.security.vault import scrub_sensitive_text
 
 
+class PlanningFailure(Clarification):
+    """The UI can offer another turn, but this request failed before a plan was produced."""
+
+
 class Step(BaseModel):
     model_config = ConfigDict(extra='forbid')
     role: Role
@@ -282,7 +286,7 @@ async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task
     if not available:
         return ask_user('要检查哪个目标？请先在上方选择主机、应用或数据库，再发送排查要求。')
     if llm is None:
-        return ask_user('当前模型不可用。请检查模型服务，或改用巡检中心。')
+        return PlanningFailure(question='当前模型不可用。请检查模型服务，或改用巡检中心。')
     if 'host' in available and privacy.host_hint:
         available['host'] = privacy.host_hint
     plan = Plan(steps=previous.steps) if previous else await _ask(llm, Plan,
@@ -293,7 +297,7 @@ async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task
     if plan and plan.clarification:
         return plan.clarification
     if not plan or not plan.valid(available):
-        return ask_user('不能确定合法的排查范围。请核对所选目标，说明需要检查的服务和现象。')
+        return PlanningFailure(question='不能确定合法的排查范围。请核对所选目标，说明需要检查的服务和现象。')
     task = previous or Task(steps=plan.steps)
     task.status = 'running'
     for step in task.steps:

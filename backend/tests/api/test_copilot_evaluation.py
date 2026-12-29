@@ -134,6 +134,30 @@ async def test_only_observed_turns_contribute_no_project_legacy_or_cancelled_ans
     assert result['models'][0]['model'] == '本地规则'
 
 
+async def test_planner_failures_reduce_completion_without_counting_user_clarifications(workspace):
+    client, path, service = workspace
+    service.llm_factory = lambda: None
+    failed = await ask(client, path, '综合排查服务')
+    assert failed['clarification'] and not failed['can_feedback']
+
+    class Planner:
+        def with_structured_output(self, schema, **options):
+            return self
+
+        async def ainvoke(self, messages):
+            return {'clarification': {'question': '要检查哪个服务？'}}
+
+    service.llm_factory = Planner
+    question = await ask(client, path, '综合排查服务')
+    assert question['clarification'] and not question['can_feedback']
+    result = await report(client)
+    stats = result['current']
+    assert (stats['answers'], stats['clarifications'], stats['planning_failures']) == (2, 1, 1)
+    assert (stats['investigations'], stats['completed']) == (1, 0)
+    assert [issue['message_id'] for issue in result['issues']] == [failed['id']]
+    assert result['issues'][0]['reasons'] == ['incomplete']
+
+
 async def test_memory_hits_record_the_turn_even_after_removal_and_do_not_expose_details(workspace):
     client, path, _ = workspace
     source = await ask(client, path)

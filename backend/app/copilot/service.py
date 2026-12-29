@@ -483,7 +483,7 @@ class CopilotService:
         observation = None
         if not (local_scan or cancelled) and (not task or task.status in ('completed', 'partial')):
             await session.flush()
-            observation = meter.observation(assistant_msg, multi=multi, task=task, question=bool(question),
+            observation = meter.observation(assistant_msg, multi=multi, task=task, question=question,
                                             runs=tool_runs, remember=remember, hit=bool(recalled))
             session.add(observation)
         await session.commit()

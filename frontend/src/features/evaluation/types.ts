@@ -3,6 +3,7 @@ export type EvaluationDays = 7 | 30;
 export interface Metrics {
   answers: number;
   clarifications: number;
+  planning_failures: number;
   investigations: number;
   completed: number;
   multi_agent: number;

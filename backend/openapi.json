@@ -11028,6 +11028,11 @@
             "type": "integer",
             "title": "Clarifications",
             "default": 0
+          },
+          "planning_failures": {
+            "type": "integer",
+            "title": "Planning Failures",
+            "default": 0
           }
         },
         "type": "object",

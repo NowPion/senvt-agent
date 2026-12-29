@@ -14,6 +14,7 @@ function metrics(m: Metrics) {
   return {
     '回答数': { value: m.answers, detail: `追问 ${m.clarifications}` },
     '综合排查证据完整完成率': rate(m.completed, m.investigations),
+    '规划失败次数': m.investigations ? { value: m.planning_failures, detail: '' } : null,
     '多专家完成率': rate(m.multi_completed, m.multi_agent),
     '补查完成率': rate(m.revised_completed, m.revised),
     '工具成功率': rate(m.tool_successes, m.tool_calls),
