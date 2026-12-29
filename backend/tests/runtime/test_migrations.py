@@ -177,6 +177,23 @@ async def test_worker_takeover_after_upgrade_replaces_old_heartbeat_without_reus
             assert await conn.scalar(text('SELECT generation FROM worker_progress')) != generation
 
 
+async def test_usage_upgrade_preserves_prior_totals_without_inventing_a_breakdown(session_factory):
+    async with empty_database(session_factory) as engine:
+        await migrate(engine, '0006_worker_generation')
+        async with engine.begin() as conn:
+            await conn.execute(text("""INSERT INTO incidents
+                (id, created_at, title, source, state, env, alert_count, raw_alerts)
+                VALUES (gen_random_uuid(), now(), 'test', 'manual', 'ESCALATED', 'DEV', 1, '[]')"""))
+            await conn.execute(text("""INSERT INTO agent_run_traces
+                (id, incident_id, created_at, agent_role, tool_name, tool_args, summary, output_preview, duration_ms, tokens_used)
+                SELECT gen_random_uuid(), id, now(), 'host', 'probe', '{}', 'ok', '', 1, 13 FROM incidents"""))
+        await migrate(engine)
+        async with engine.begin() as conn:
+            row = (await conn.execute(text('SELECT input_tokens, output_tokens, tokens_used FROM agent_run_traces'))).one()
+            assert tuple(row) == (None, None, 13)
+            assert await conn.scalar(text('UPDATE agent_run_traces SET tokens_used = NULL RETURNING tokens_used IS NULL'))
+
+
 async def test_incompatible_unversioned_table_is_not_silently_adopted(session_factory):
     async with empty_database(session_factory) as engine:
         async with engine.begin() as conn:

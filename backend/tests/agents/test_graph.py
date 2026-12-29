@@ -117,7 +117,6 @@ async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verif
             findings=[f'{role}: memory saturation 100%'],
             output_preview=f'{role}: OOMKilled',
             duration_ms=42,
-            tokens_used=135,
         )
 
     async def planner_fn(state: dict) -> RemediationProposal:
@@ -176,7 +175,7 @@ async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verif
     assert paused_state == IncidentState.AWAITING_APPROVAL
     host_trace = next(t for t in live_traces if t['tool_name'] == 'host_readonly_probe')
     assert host_trace['output_preview'] == 'host: OOMKilled'
-    assert host_trace['tokens_used'] == 135
+    assert host_trace['tokens_used'] is None
     tickets = await approval_svc.list_for_incident(db_session, outcome.incident_id)
     assert len(tickets) == 1
     assert tickets[0].action_type == RemediationActionType.APP_ROLLBACK_RELEASE
@@ -471,7 +470,7 @@ async def test_sse_emits_rca_and_approval_ticket_before_awaiting_approval_state(
     assert '审批' in rca['summary']
     plan_trace = next(data for name, data in emitted if name == 'trace' and data['tool_name'] == 'generate_remediation_plan')
     assert 'v2' in plan_trace['output_preview']
-    assert plan_trace['tokens_used'] == 0
+    assert plan_trace['tokens_used'] is None
 
     ticket, = await approval_svc.list_for_incident(db_session, outcome.incident_id)
     await approval_svc.reject_ticket(db_session, ticket.id, approver='sre', guidance='暂不回滚')
@@ -603,6 +602,51 @@ async def test_bounded_tool_loop_recovers_when_structured_output_returns_none():
     assert 'docker_ps_inspect' in evidence.tool_name
     assert evidence.summary
     assert any('web-app' in f for f in evidence.findings)
+
+
+async def test_usage_tracks_node_calls_without_mixing_parallel_experts(session_factory, db_session, deployment_service):
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage
+    from app.api.incidents import TraceRead
+
+    async def measure(n):
+        usage = dict(input_tokens=n, output_tokens=2, total_tokens=n + 2) if n is not None else None
+        llm = FakeMessagesListChatModel(responses=[AIMessage(content='已完成', usage_metadata=usage)])
+        await llm.ainvoke('检查')
+
+    async def triage(state):
+        await measure(10)
+        first = state['round_count'] == 0
+        return TriageDecision(need_more_evidence=first, dispatch_specialists=['host', 'k8s'] if first else [])
+
+    async def inspect(role, state):
+        await measure(4)
+        await measure(6 if role == 'host' else None)
+        return SpecialistEvidence(agent_role=role, tool_name=role, summary='完成', findings=['已核实'])
+
+    async def plan(state):
+        await measure(12)
+        return RemediationProposal(rca=RCAReport(summary='复核', root_cause='待确认', confidence=0),
+                                   requires_mutation=False)
+
+    events = []
+    async def emit(key, event):
+        if event['event'] == 'trace':
+            events.append(event['data'])
+
+    ingest = IncidentIngestService()
+    inc = await ingest.create_manual_incident(db_session, '检查资源')
+    runner = DiagnosisRunner(checkpointer=InMemorySaver(), session_factory=session_factory,
+                             deployment_service=deployment_service, approval_service=None, executor=None,
+                             trace_publisher=emit, backends=AgentBackends(triage, inspect, plan))
+    await runner.run_diagnosis(inc.id)
+    traces = {t.tool_name: TraceRead.model_validate(t) for t in await ingest.list_traces(db_session, inc.id)}
+    assert traces['triage_decision'].tokens_used == 12
+    assert traces['generate_remediation_plan'].tokens_used == 14
+    assert traces['k8s'].tokens_used is None
+    host = traces['host']
+    assert (host.input_tokens, host.output_tokens, host.tokens_used) == (10, 4, 14)
+    assert TraceRead.model_validate(next(t for t in events if t['tool_name'] == 'host')) == host
 
 
 @pytest.mark.parametrize('error, recovers, attempts', [(ConnectionError, True, 2), (TimeoutError, False, 2),

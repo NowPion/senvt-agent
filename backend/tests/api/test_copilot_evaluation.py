@@ -169,6 +169,19 @@ async def test_measured_tokens_are_summed_per_turn_without_guessing_missing_usag
     assert data['issues'][0]['reasons'] == ['tool_failed']
 
 
+async def test_incomplete_token_usage_does_not_count_as_a_fully_measured_turn(workspace):
+    client, path, service = workspace
+    service.llm_factory = lambda: Chat(responses=[
+        AIMessage(content='', tool_calls=[dict(name='unknown', args={}, id='tool')],
+                  response_metadata={'model_name': 'model'},
+                  usage_metadata={'input_tokens': 3, 'output_tokens': 2, 'total_tokens': 5}),
+        AIMessage(content='未上报用量'),
+    ])
+    await ask(client, path)
+    stats = (await report(client))['current']
+    assert stats['metered_answers'] == 0 and stats['total_tokens'] is None
+
+
 async def test_rolling_periods_model_splits_latest_twenty_and_measured_means(workspace, db_session, monkeypatch):
     from app.copilot import evaluation
     from app.copilot.models import CopilotEvaluation

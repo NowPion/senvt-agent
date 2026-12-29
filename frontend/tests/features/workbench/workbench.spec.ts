@@ -1341,7 +1341,7 @@ describe('workbench selection and resumption', () => {
     vi.spyOn(api, 'approveTicket').mockResolvedValue({ ticket_id: 't1', status: 'APPROVED', incident_state: 'Executing' });
     vi.spyOn(api, 'getIncident').mockResolvedValueOnce(incident).mockResolvedValue({
       ...incident, state: 'Escalated', pending_ticket: null,
-      traces: [{ id: 'trace', agent_role: 'Remediation & Verifier', tool_name: 'verify_recovery', summary: 'Recovery check FAILED', output_preview: '', duration_ms: 1, tokens_used: 0, created_at: timestamp }],
+      traces: [{ id: 'trace', agent_role: 'Remediation & Verifier', tool_name: 'verify_recovery', summary: 'Recovery check FAILED', output_preview: '', duration_ms: 1, tokens_used: null, input_tokens: null, output_tokens: null, created_at: timestamp }],
     });
     const store = useIncidentStore();
     store.activeIncident = incident;

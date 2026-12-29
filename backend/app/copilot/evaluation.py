@@ -5,13 +5,13 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import HTTPException
-from langchain_core.callbacks import UsageMetadataCallbackHandler
 from langchain_core.callbacks.base import BaseCallbackManager
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.usage import TokenMeter
 from app.copilot.knowledge_input import clean
 from app.copilot.models import CopilotEvaluation, CopilotMessage
 from app.copilot.supervisor import Task
@@ -78,7 +78,7 @@ class TurnMeter:
         self.observations = len(previous.observations) if previous else 0
         self.revisions = len(previous.revisions) if previous else 0
         self.model = '本地规则'
-        self.usage = UsageMetadataCallbackHandler()
+        self.usage = TokenMeter()
 
     def attach(self, llm):
         if llm is None:
@@ -104,8 +104,7 @@ class TurnMeter:
             runs = [o for o in task.observations[self.observations:] if o.duration_ms > 0]
         else:
             runs = [run for run in runs if run.failure_kind not in NOT_EXECUTED]
-        tokens = [usage.get('total_tokens') for usage in self.usage.usage_metadata.values()]
-        reported = sum(tokens) if tokens and all(type(n) is int and n >= 0 for n in tokens) else None
+        reported = self.usage.total_tokens
         return CopilotEvaluation(
             message_id=message.id, created_at=message.created_at, model=self.model,
             mode='investigate' if multi else 'chat', completed=complete,

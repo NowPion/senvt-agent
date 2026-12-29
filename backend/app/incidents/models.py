@@ -69,4 +69,6 @@ class AgentRunTrace(Record):
     summary: Mapped[str]
     output_preview: Mapped[str] = mapped_column(default='')
     duration_ms: Mapped[int] = mapped_column(default=0)
-    tokens_used: Mapped[int] = mapped_column(default=0)
+    tokens_used: Mapped[int | None]
+    input_tokens: Mapped[int | None]
+    output_tokens: Mapped[int | None]

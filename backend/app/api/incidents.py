@@ -31,7 +31,9 @@ class TraceRead(BaseModel):
     summary: str
     output_preview: str
     duration_ms: int
-    tokens_used: int
+    tokens_used: int | None
+    input_tokens: int | None
+    output_tokens: int | None
     created_at: datetime
 
 

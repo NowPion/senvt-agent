@@ -27,7 +27,9 @@ export interface TraceRead {
   summary: string;
   output_preview: string;
   duration_ms: number;
-  tokens_used: number;
+  tokens_used: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
   created_at: string;
 }
 

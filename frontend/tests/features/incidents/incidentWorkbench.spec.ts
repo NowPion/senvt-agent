@@ -50,7 +50,7 @@ describe('Frontend 18-point review fixes', () => {
           summary: 'Detected Release v2',
           output_preview: '',
           duration_ms: 120,
-          tokens_used: 310,
+          tokens_used: null, input_tokens: null, output_tokens: null,
           created_at: '2026-12-10T19:40:02Z',
         },
         {
@@ -60,7 +60,7 @@ describe('Frontend 18-point review fixes', () => {
           summary: 'Dispatching specialists',
           output_preview: '',
           duration_ms: 80,
-          tokens_used: 120,
+          tokens_used: 120, input_tokens: 90, output_tokens: 30,
           created_at: '2026-12-10T19:40:03Z',
         },
         {
@@ -70,7 +70,7 @@ describe('Frontend 18-point review fixes', () => {
           summary: 'OOMKilled exit code 137',
           output_preview: '',
           duration_ms: 480,
-          tokens_used: 520,
+          tokens_used: 520, input_tokens: 480, output_tokens: 40,
           created_at: '2026-12-10T19:40:04Z',
         },
       ],

@@ -40,7 +40,6 @@ class SpecialistEvidence(BaseModel):
     findings: list[str] = Field(default_factory=list)
     output_preview: str = ''
     duration_ms: int = 0
-    tokens_used: int = 0
 
 
 class ApprovalResumeInput(BaseModel):

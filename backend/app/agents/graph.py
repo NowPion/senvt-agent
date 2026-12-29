@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents.backends import AgentBackends, build_default_backends, recovery_verifier
 from app.agents.state import ApprovalResumeInput, DiagnosisGraphState, RCAReport, RemediationProposal, SpecialistEvidence
 from app.agents.tools import ROLE_LABELS
+from app.agents.usage import TokenMeter, measure_tokens
 from app.approvals.service import ApprovalService, DriftDetectedError, OneTimeExecutionToken, TokenVerificationError
 from app.assets.models import EnvironmentType
 from app.config import Settings
@@ -134,7 +135,7 @@ class DiagnosisRunner:
         tool_args: dict[str, Any] | None = None,
         output_preview: str = '',
         duration_ms: int = 0,
-        tokens_used: int = 0,
+        usage: TokenMeter | None = None,
     ) -> None:
         trace = AgentRunTrace(
             incident_id=incident_id,
@@ -144,7 +145,9 @@ class DiagnosisRunner:
             summary=scrub_sensitive_text(summary),
             output_preview=scrub_sensitive_text(output_preview),
             duration_ms=duration_ms,
-            tokens_used=tokens_used,
+            tokens_used=usage.total_tokens if usage else None,
+            input_tokens=usage.input_tokens if usage else None,
+            output_tokens=usage.output_tokens if usage else None,
         )
         session.add(trace)
         await session.commit()
@@ -159,6 +162,8 @@ class DiagnosisRunner:
                 'summary': trace.summary,
                 'output_preview': trace.output_preview,
                 'tokens_used': trace.tokens_used,
+                'input_tokens': trace.input_tokens,
+                'output_tokens': trace.output_tokens,
                 'duration_ms': trace.duration_ms,
                 'created_at': trace.created_at.isoformat(),
             },
@@ -241,7 +246,8 @@ class DiagnosisRunner:
                     }
 
                 triage_start = time.perf_counter()
-                decision = await self.backends.triage({**state, **releases})
+                with measure_tokens() as usage:
+                    decision = await self.backends.triage({**state, **releases})
                 triage_ms = max(1, int((time.perf_counter() - triage_start) * 1000))
                 next_round = round_count + 1 if (decision.need_more_evidence and decision.dispatch_specialists) else round_count
                 self.last_round_count = next_round
@@ -253,6 +259,7 @@ class DiagnosisRunner:
                     summary=decision.rationale or f'派发只读专家：{", ".join(decision.dispatch_specialists)}',
                     tool_args={'dispatch': decision.dispatch_specialists, 'round': next_round},
                     duration_ms=triage_ms,
+                    usage=usage,
                 )
                 if decision.need_more_evidence and decision.dispatch_specialists:
                     await self._set_incident_state(session, incident_id, IncidentState.INVESTIGATING)
@@ -277,7 +284,8 @@ class DiagnosisRunner:
             incident_id = UUID(state['incident_id'])
             role = state.get('active_specialist', 'host')
             started = time.perf_counter()
-            evidence = await _inspect(self.backends, role, state, min(45, self.diagnosis_timeout_seconds / 4))
+            with measure_tokens() as usage:
+                evidence = await _inspect(self.backends, role, state, min(45, self.diagnosis_timeout_seconds / 4))
             elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
             if evidence is None:
                 evidence = SpecialistEvidence(
@@ -296,7 +304,7 @@ class DiagnosisRunner:
                     summary=evidence.summary,
                     output_preview=evidence.output_preview or '\n'.join(evidence.findings[:5]),
                     duration_ms=evidence.duration_ms or elapsed_ms,
-                    tokens_used=evidence.tokens_used,
+                    usage=usage,
                 )
             return {'evidences': [evidence.model_dump(mode='json')]}
 
@@ -305,7 +313,8 @@ class DiagnosisRunner:
             async with self.session_factory() as session:
                 await self._set_incident_state(session, incident_id, IncidentState.PLANNING)
                 started = time.perf_counter()
-                proposal = await self.backends.planner(dict(state))
+                with measure_tokens() as usage:
+                    proposal = await self.backends.planner(dict(state))
                 plan_ms = max(1, int((time.perf_counter() - started) * 1000))
                 if proposal is None:
                     proposal = RemediationProposal(
@@ -324,6 +333,7 @@ class DiagnosisRunner:
                     summary=rca_dict['summary'],
                     output_preview='\n'.join(proposal.rca.key_evidence[:6]),
                     duration_ms=plan_ms,
+                    usage=usage,
                 )
 
                 if needs_review:

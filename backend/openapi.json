@@ -14761,8 +14761,37 @@
             "title": "Duration Ms"
           },
           "tokens_used": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Tokens Used"
+          },
+          "input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Input Tokens"
+          },
+          "output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Tokens"
           },
           "created_at": {
             "type": "string",
@@ -14779,6 +14808,8 @@
           "output_preview",
           "duration_ms",
           "tokens_used",
+          "input_tokens",
+          "output_tokens",
           "created_at"
         ],
         "title": "TraceRead"
