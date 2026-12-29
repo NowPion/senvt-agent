@@ -5,6 +5,7 @@ import json
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from openai import OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
@@ -153,7 +154,7 @@ async def _ask(llm, schema, instruction, facts, privacy: ModelContext):
         async with asyncio.timeout(25):
             return await invoke_structured(llm, schema, [SystemMessage(content=instruction + '\n' + UNTRUSTED_DATA_RULE),
                                                         HumanMessage(content=context)], fallback_factory=lambda _: None)
-    except (TimeoutError, AttributeError, NotImplementedError):
+    except (OpenAIError, TimeoutError, AttributeError, NotImplementedError):
         return None
 
 

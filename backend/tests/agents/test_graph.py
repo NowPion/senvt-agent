@@ -605,6 +605,44 @@ async def test_bounded_tool_loop_recovers_when_structured_output_returns_none():
     assert any('web-app' in f for f in evidence.findings)
 
 
+@pytest.mark.parametrize('error, recovers, attempts', [(ConnectionError, True, 2), (TimeoutError, False, 2),
+                                                     (FileNotFoundError, False, 1)])
+async def test_expert_outage_preserves_sibling_observations_and_only_retries_transient_reads(
+    error, recovers, attempts, session_factory, db_session, deployment_service,
+):
+    ingest = IncidentIngestService()
+    inc = await ingest.create_manual_incident(db_session, '排查磁盘和监控')
+    calls = {'host': 0, 'prometheus': 0}
+    received = {}
+
+    async def triage(state):
+        first = state['round_count'] == 0
+        return TriageDecision(need_more_evidence=first, dispatch_specialists=list(calls) if first else [])
+
+    async def inspect(role, state):
+        calls[role] += 1
+        if role == 'prometheus' and (not recovers or calls[role] == 1):
+            raise error('private endpoint')
+        return SpecialistEvidence(agent_role=role, tool_name='read', summary='已读取', findings=[role])
+
+    async def plan(state):
+        received.update({e['tool_name']: e['findings'] for e in state['evidences'] if not e['findings']})
+        received['valid'] = [item for row in state['evidences'] for item in row['findings']]
+        return RemediationProposal(rca=RCAReport(summary='待确认', root_cause='未确认', confidence=0),
+                                   requires_mutation=False)
+
+    runner = DiagnosisRunner(checkpointer=InMemorySaver(), session_factory=session_factory,
+                             deployment_service=deployment_service, approval_service=None, executor=None,
+                             backends=AgentBackends(triage, inspect, plan))
+    assert await runner.run_diagnosis(inc.id) == IncidentState.ESCALATED
+    assert calls == {'host': 1, 'prometheus': attempts}
+    assert set(received['valid']) == ({'host', 'prometheus'} if recovers else {'host'})
+    traces = await ingest.list_traces(db_session, inc.id)
+    assert not any('private endpoint' in t.summary or t.tool_name == 'diagnosis_error_guard' for t in traces)
+    if not recovers:
+        assert received['prometheus_readonly_inspect'] == []
+
+
 @pytest.mark.asyncio
 async def test_run_diagnosis_escalates_on_unhandled_backend_error(
     session_factory,

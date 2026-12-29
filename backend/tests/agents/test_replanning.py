@@ -151,7 +151,7 @@ async def test_correct_incomplete_review_once_without_collecting_again():
 
 
 async def test_review_cannot_cite_superseded_evidence_after_retry():
-    task, answer, calls, *_ = await execute([review([1], retry=['host']), review([1])])
+    task, answer, calls, *_ = await execute([review([1], retry=['host']), review([1]), review([1])])
     assert calls == ['host', 'host']
     assert task.status == 'partial' and not task.evidence_ids and '已核实' not in answer
 

@@ -160,6 +160,42 @@ async def test_expert_pairs_malformed_calls_without_echoing_arguments_or_replayi
     assert 'private-marker' not in str(messages_seen)
 
 
+@pytest.mark.parametrize('error', [TimeoutError, RuntimeError])
+async def test_structured_invocation_never_treats_service_or_program_errors_as_bad_json(error):
+    from app.agents.state import TriageDecision
+    from app.agents.tools import invoke_structured
+
+    class Unavailable:
+        def with_structured_output(self, schema, **options):
+            async def fail(messages):
+                raise error('unavailable')
+            return SimpleNamespace(ainvoke=fail)
+
+        async def ainvoke(self, messages):
+            pytest.fail('must not request a JSON correction on a provider failure')
+
+    with pytest.raises(error):
+        await invoke_structured(Unavailable(), TriageDecision, [], fallback_factory=lambda _: None)
+
+
+async def test_lost_summary_does_not_discard_successful_tool_measurements():
+    async def disk():
+        return 'disk=94%'
+
+    class Reader:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            if messages[-1].type == 'tool':
+                raise TimeoutError('model unavailable')
+            return AIMessage(content='', tool_calls=[dict(name='disk', args={}, id='read')])
+
+    result = await execute_bounded_tool_loop(llm=Reader(), tools=[StructuredTool.from_function(
+        name='disk', description='test', coroutine=disk)], system_prompt='', user_payload={})
+    assert result.findings == ['[disk] disk=94%'] and '未能完成总结' in result.summary
+
+
 async def test_expert_uses_the_tool_loops_final_answer_without_a_second_summary():
     async def disk():
         return 'disk=94%'

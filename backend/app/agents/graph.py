@@ -6,9 +6,13 @@ import time
 from typing import Any
 from uuid import UUID
 
+import httpx
+from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
+from mcp.shared.exceptions import McpError
+from openai import OpenAIError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +37,29 @@ logger = logging.getLogger(__name__)
 TracePublisher = Callable[[UUID, dict[str, Any]], Awaitable[None]]
 # The checkpointer persists Command.resume and pending writes as well as state.
 _execution_token: ContextVar[OneTimeExecutionToken | None] = ContextVar('execution_token', default=None)
+
+
+_TRANSIENT_READ = (ConnectionError, TimeoutError, httpx.TransportError, BrokenResourceError, ClosedResourceError, EndOfStream)
+_UNAVAILABLE = (*_TRANSIENT_READ, OSError, OpenAIError, McpError, httpx.HTTPStatusError)
+
+
+async def _inspect(backends: AgentBackends, role: str, state: DiagnosisGraphState, timeout: float):
+    # Retry only the failed read branch. SDK requests have their own bounded retry policy.
+    for attempt in range(2):
+        try:
+            async with asyncio.timeout(timeout):
+                return await backends.specialist(role, dict(state))
+        except ExceptionGroup as group:
+            # stdio MCP closes its AnyIO task group around the session.
+            if group.split(_UNAVAILABLE)[1] is not None:
+                raise
+            transient = group.split(_TRANSIENT_READ)[1] is None
+        except _UNAVAILABLE as exc:
+            transient = isinstance(exc, _TRANSIENT_READ)
+        if attempt or not transient:
+            return SpecialistEvidence(agent_role=ROLE_LABELS[role], tool_name=f'{role}_readonly_inspect',
+                                      summary=f'{ROLE_LABELS[role]} 暂不可用，未取得该维度的有效证据。')
+        await asyncio.sleep(0.2)
 
 
 class _Stopped(Exception):
@@ -250,7 +277,7 @@ class DiagnosisRunner:
             incident_id = UUID(state['incident_id'])
             role = state.get('active_specialist', 'host')
             started = time.perf_counter()
-            evidence = await self.backends.specialist(role, dict(state))
+            evidence = await _inspect(self.backends, role, state, min(45, self.diagnosis_timeout_seconds / 4))
             elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
             if evidence is None:
                 evidence = SpecialistEvidence(

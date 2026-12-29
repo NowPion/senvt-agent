@@ -5,8 +5,11 @@ import time
 from typing import Any
 from uuid import UUID
 
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
+from openai import OpenAIError
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -171,8 +174,9 @@ async def invoke_structured(
                 return result
             if isinstance(result, dict):
                 return schema.model_validate(result)
-    except Exception as exc:
-        raw_text = str(exc)
+    except (ValidationError, OutputParserException, json.JSONDecodeError):
+        # Never pass parser diagnostics or provider exceptions back as a diagnosis.
+        pass
 
     # Retry once asking for strict JSON or capture plain-text summary cleanly
     if hasattr(llm, 'ainvoke'):
@@ -202,8 +206,8 @@ async def invoke_structured(
                         break
             if candidate.startswith('{') and candidate.endswith('}'):
                 return schema.model_validate_json(candidate)
-        except Exception:
-            pass
+        except (ValidationError, OutputParserException, json.JSONDecodeError):
+            raw_text = ''
 
     return fallback_factory(raw_text)
 
@@ -333,21 +337,24 @@ async def execute_bounded_tool_loop(
             observe(name, False, '工具请求未执行', 0)
 
     summary = ''
-    if tools:
-        summary = await run_tools(llm=llm, messages=messages, tools=tools, budget=max_tool_calls,
-                                  record=record, rejected=rejected, privacy=privacy, invoke=invoke,
-                                  prometheus_tools=tools if prometheus else ())
+    try:
+        if tools:
+            summary = await run_tools(llm=llm, messages=messages, tools=tools, budget=max_tool_calls,
+                                      record=record, rejected=rejected, privacy=privacy, invoke=invoke,
+                                      prometheus_tools=tools if prometheus else ())
+        if collected_outputs and not summary:
+            messages.append(HumanMessage(content='请基于已核实的工具采集证据，用简体中文总结发现并输出 SpecialistEvidence。'))
+            result = await invoke_structured(llm, SpecialistEvidence, messages, fallback_factory=lambda _: None)
+            summary = result.summary if result else ''
+    except (OpenAIError, TimeoutError):
+        if not collected_outputs:
+            raise
 
     if not collected_outputs:
         return SpecialistEvidence(agent_role=role_label, tool_name=', '.join(used_tools) or 'readonly_inspect',
                                   summary='未获取有效的只读检查结果，请核对目标、权限和工具状态。',
                                   duration_ms=max(1, int((time.perf_counter() - started) * 1000)))
 
-    # Only a budget stop or empty final message needs another inference.
-    if not summary:
-        messages.append(HumanMessage(content='请基于已核实的工具采集证据，用简体中文总结发现并输出 SpecialistEvidence。'))
-        result = await invoke_structured(llm, SpecialistEvidence, messages, fallback_factory=lambda _: None)
-        summary = result.summary if result else ''
     # The dispatcher and the measured outputs own provenance, not the summarizer.
     findings = collected_outputs[:5]
     return SpecialistEvidence(

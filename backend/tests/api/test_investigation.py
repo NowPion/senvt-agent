@@ -124,7 +124,7 @@ async def test_redis_metrics_only_explicit_mode_and_review_cannot_cite_missing_e
     profile = (await client.post('/api/v1/databases', json={'engine': 'redis', 'name': 'cache', 'host': 'db.test',
         'port': 6379, 'username': 'reader', 'database': '0'})).json()
     model.plans = [dict(steps=[step('database')])]
-    model.reviews = [dict(summary='虚构结论', evidence_ids=[200], retry=[])]
+    model.reviews = [dict(summary='虚构结论', evidence_ids=[200], retry=[])] * 2  # initial review and citation repair
 
     async def inspect(reader, *, full, metrics_only):
         assert metrics_only

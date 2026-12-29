@@ -73,6 +73,8 @@ def build_default_backends(
             base_url=settings.llm_base_url,
             api_key=api_key,
             model=settings.llm_model,
+            max_retries=1,
+            timeout=30,
             temperature=0,
         )
         backend = ModelBackend(llm, session_factory, mcp_registry, host_toolset, max_tool_calls)
