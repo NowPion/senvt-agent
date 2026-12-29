@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
 import time
@@ -13,7 +14,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
 from mcp.shared.exceptions import McpError
 from openai import OpenAIError
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.backends import AgentBackends, build_default_backends, recovery_verifier
@@ -39,6 +40,24 @@ logger = logging.getLogger(__name__)
 TracePublisher = Callable[[UUID, dict[str, Any]], Awaitable[None]]
 # The checkpointer persists Command.resume and pending writes as well as state.
 _execution_token: ContextVar[OneTimeExecutionToken | None] = ContextVar('execution_token', default=None)
+_claim_xid: ContextVar[str | None] = ContextVar('diagnosis_claim_xid', default=None)
+
+
+@contextmanager
+def diagnosis_claim(xid: str):
+    """Share the PostgreSQL claim transaction identity, never its connection, with parallel nodes."""
+    binding = _claim_xid.set(xid)
+    try:
+        yield
+    finally:
+        _claim_xid.reset(binding)
+
+
+async def _check_claim(session: AsyncSession) -> None:
+    if xid := _claim_xid.get():
+        status = await session.scalar(text('SELECT pg_xact_status(CAST(CAST(:xid AS text) AS xid8))'), {'xid': xid})
+        if status != 'in progress':
+            raise asyncio.CancelledError('诊断认领事务已结束')
 
 
 _TRANSIENT_READ = (ConnectionError, TimeoutError, httpx.TransportError, BrokenResourceError, ClosedResourceError, EndOfStream)
@@ -74,6 +93,7 @@ async def _active(session: AsyncSession, incident_id: UUID) -> Incident:
     inc = await session.get(Incident, incident_id, with_for_update=True, populate_existing=True)
     if inc is None:
         raise LookupError('未找到故障记录')
+    await _check_claim(session)
     if inc.state in (IncidentState.RESOLVED, IncidentState.ESCALATED):
         raise _Stopped(inc.state)
     if inc.source == 'health_probe' and ':retired:' in (inc.dedup_key or ''):
@@ -138,6 +158,7 @@ class DiagnosisRunner:
         duration_ms: int = 0,
         usage: TokenMeter | None = None,
     ) -> None:
+        await _check_claim(session)
         trace = AgentRunTrace(
             incident_id=incident_id,
             agent_role=agent_role,

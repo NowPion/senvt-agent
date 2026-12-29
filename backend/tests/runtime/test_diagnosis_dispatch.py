@@ -110,6 +110,44 @@ async def test_takeover_recovers_all_three_sources_without_racing_the_live_fast_
     ])
 
 
+async def test_lost_database_claim_cannot_publish_a_second_plan_after_takeover(restart, db_session, monkeypatch):
+    first = restart().state.container
+    incident = await first.ingest_service.create_manual_incident(db_session, '检查服务')
+    planner = first.diagnosis_runner.backends.planner
+    dispatch = first.diagnosis_dispatch._dispatch
+    entered, finish = asyncio.Event(), asyncio.Event()
+    owner = None
+
+    async def hold(session, key):
+        nonlocal owner
+        owner = session
+        return await dispatch(session, key)
+
+    async def slow_plan(state):
+        entered.set()
+        await finish.wait()
+        return await planner(dict(state, rejection_guidance='旧执行者的过期方案'))
+
+    monkeypatch.setattr(first.diagnosis_dispatch, '_dispatch', hold)
+    first.diagnosis_runner.backends.planner = slow_plan
+    successor = restart().state.container
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        late = group.create_task(first.diagnosis_dispatch.start(incident.id))
+        await entered.wait()
+        await owner.invalidate()  # lose only the advisory-lock connection, not the model request
+        await successor.diagnosis_dispatch.recover_pending()
+        finish.set()
+    assert late.cancelled()
+    ticket, = await first.approval_service.list_for_incident(db_session, incident.id)
+    assert ticket.display_command == '重启' and ticket.status == TicketStatus.PENDING
+    plans = await db_session.scalars(select(AgentRunTrace.id).where(
+        AgentRunTrace.incident_id == incident.id, AgentRunTrace.tool_name == 'generate_remediation_plan'))
+    assert len(plans.all()) == 1
+    await successor.approval_service.approve_ticket(db_session, ticket.id, 'alice')
+    await successor.diagnosis_dispatch.recover_pending()
+    assert list(await db_session.scalars(select(AuditLog.ticket_id))) == [ticket.id]
+
+
 async def test_cancelled_read_only_diagnosis_reuses_completed_triage(restart, db_session):
     first = restart().state.container
     incident = await first.ingest_service.create_manual_incident(db_session, '排查订单服务')

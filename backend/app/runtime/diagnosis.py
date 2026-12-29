@@ -5,10 +5,10 @@ from contextlib import asynccontextmanager
 import logging
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.graph import DiagnosisRunner
+from app.agents.graph import DiagnosisRunner, diagnosis_claim
 from app.agents.state import ApprovalResumeInput
 from app.approvals.models import ApprovalTicket, TicketStatus
 from app.approvals.queue import decision_queue, require_incident_owner
@@ -51,11 +51,19 @@ class DiagnosisDispatcher:
             if not await session.scalar(select(func.pg_try_advisory_xact_lock(key))):
                 yield None
                 return
-            yield session
+            # A node checks this transaction ID after locking the incident. A dropped
+            # claim connection aborts the transaction even if its model request lives on.
+            xid = await session.scalar(text('SELECT pg_current_xact_id()::text'))
+            with diagnosis_claim(xid):
+                yield session
 
     async def start(self, incident_id: UUID, *, approval: bool = False) -> None:
         async with self._claim(incident_id, approval=approval) as session:
             if session is not None:
+                # Wait for an old writer that checked its claim just before disconnecting.
+                # Release this short row lock before running any graph node.
+                async with self.runner.session_factory() as barrier:
+                    await barrier.scalar(select(Incident.id).where(Incident.id == incident_id).with_for_update())
                 await self._dispatch(session, incident_id)
 
     async def decide_and_resume(self, session: AsyncSession, ticket_id: UUID, status: TicketStatus,
