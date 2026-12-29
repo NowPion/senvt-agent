@@ -366,6 +366,32 @@ async def test_pre_upgrade_checkpoint_cannot_block_a_session_after_a_later_inves
     assert (await client.post(url, json=dict(content='综合排查服务'))).status_code == 200
 
 
+async def test_takeover_without_model_preserves_verified_steps_for_next_resume(workspace, sample_prod_host):
+    client, path, service, model = workspace
+    host = sample_prod_host.id
+    old = utcnow() - timedelta(minutes=4)
+    record = dict(target=f'investigate:{host}:None:None:ops:{host}:None:None', reply_id=str(uuid4()),
+                  task=dict(status='running', steps=[step('host')], started_at=old.isoformat(), observations=[
+                      dict(role='host', tool_name='host_disk_inode', output='disk=93%', succeeded=True)]))
+    async with service.session_factory.begin() as session:
+        original = CopilotMessage(session_id=path.split('/')[-1], role='user', content='检查磁盘',
+                                  created_at=old, tool_runs=[record])
+        session.add(original)
+
+    async def resume(key):
+        result = await client.post(path + '/messages', json=dict(content='继续排查', mode='investigate', resume_id=str(key)))
+        return result.raise_for_status().json()
+
+    service.llm_factory = lambda: None
+    paused = await resume(original.id)
+    assert paused['task']['status'] == 'paused' and not paused['clarification']
+    assert paused['task']['observations'][0]['output'] == 'disk=93%'
+    service.llm_factory = lambda: model
+    model.reviews = [dict(summary='磁盘 93%', evidence_ids=[1])]
+    result = await resume(paused['id'])
+    assert result['task']['status'] == 'completed' and '93%' in result['content'] and not model.roles
+
+
 async def test_clarification_failure_during_planning_can_be_recovered_without_a_model(workspace):
     client, path, service, model = workspace
     model.plans = [dict(clarification=dict(question='哪个服务？'))]

@@ -449,7 +449,12 @@ class CopilotService:
             try:
                 privacy = await _model_context(session, chat_session, database) if llm is not None else NO_HOST
                 result = await investigate(session, llm, catalog, checkpoint, previous, preferences, privacy=privacy)
-                if isinstance(result, Clarification):
+                if isinstance(result, Clarification) and previous:
+                    # Ownership already moved. Keep a resumable copy if planning is unavailable.
+                    task = previous
+                    task.status = 'paused'
+                    reply_text = f'{result.question} 排查已暂停，已保留进度。'
+                elif isinstance(result, Clarification):
                     question = result
                     reply_text = question.question
                 else:
