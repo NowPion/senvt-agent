@@ -13,6 +13,7 @@ from app.approvals.service import StructuredActionPayload
 from app.assets.models import AssetK8sCluster
 from app.assets.service import AssetService
 from app.gateway.host_tools import HostReadonlyToolset
+from app.gateway.host_turn import HostReadTurn
 from app.gateway.policy import RemediationActionType, sanitize_and_wrap_tool_output
 from app.integrations.kubernetes import kube_api
 
@@ -50,9 +51,11 @@ class HeuristicBackend:
             try:
                 async with self.session_factory() as session:
                     if role == 'host' and state.get('host_id') and self.host_toolset is not None:
-                        tools = {t.name: t for t in self.host_toolset.build_tools(session, UUID(state['host_id']))}
-                        overview = str(await tools['host_overview_stats'].ainvoke({}))
-                        disk = str(await tools['host_disk_inode'].ainvoke({}))
+                        host_id = UUID(state['host_id'])
+                        async with HostReadTurn(host_id) as turn:
+                            tools = {t.name: t for t in self.host_toolset.build_tools(session, host_id, turn)}
+                            overview = str(await turn.invoke(tools['host_overview_stats'], {}))
+                            disk = str(await turn.invoke(tools['host_disk_inode'], {}))
                         return SpecialistEvidence(
                             agent_role=label,
                             tool_name='host_overview_stats,host_disk_inode',

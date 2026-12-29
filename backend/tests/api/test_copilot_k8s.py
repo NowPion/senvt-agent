@@ -270,11 +270,12 @@ async def test_non_cluster_expert_can_still_call_parameterized_prometheus_tools(
     async def metric(query: str):
         return f'observed {query}'
 
+    @asynccontextmanager
     async def tools(session, key):
         assert key == source.id
-        return [StructuredTool.from_function(name='prometheus_restarts', description='test', coroutine=metric)]
+        yield [StructuredTool.from_function(name='prometheus_restarts', description='test', coroutine=metric)]
 
-    c.service.mcp_registry = SimpleNamespace(get_prometheus_readonly_tools=tools)
+    c.service.mcp_registry = SimpleNamespace(prometheus_readonly_tools=tools)
     c.model.roles = ['prometheus']
     c.model.args = {'query': 'up'}
     path = await start(c, {'host_id': str(sample_prod_host.id)})

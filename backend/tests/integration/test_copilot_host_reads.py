@@ -71,6 +71,24 @@ async def peer(monkeypatch, db_session, asset_service, deployment_service, sampl
     return state
 
 
+async def test_diagnosis_and_investigation_own_one_connection_per_expert(peer, session_factory):
+    from app.agents.backends import build_default_backends
+    from app.copilot.catalog import Catalog
+
+    service = peer.service
+    service.session_factory = session_factory
+    backend = build_default_backends(session_factory=session_factory, host_toolset=service.host_toolset)
+    results = await backend.specialist('host', {'host_id': str(peer.chat.host_id)})
+    assert len(results.findings) == 2 and peer.commands == ['uptime', 'free -m', 'df -h', 'df -ih']
+    assert peer.opened == peer.closed == 1
+    catalog = Catalog(service, peer.chat, None, '检查磁盘')
+    async with catalog.tools('host') as tools:
+        disk = next(tool for tool in tools if tool.name == 'host_disk_inode')
+        await disk.ainvoke({})
+        assert peer.opened == 2 and peer.closed == 1
+    assert peer.closed == 2
+
+
 async def test_container_diagnostics_distinguish_connection_loss_from_blocked_and_repeated_reads(peer, db_session):
     peer.results = ['demo-web restarting', 'Name=/demo-web State=restarting',
                     asyncssh.ConnectionLost('private-marker'), asyncssh.ConnectionLost('private-marker')]

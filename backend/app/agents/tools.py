@@ -308,6 +308,7 @@ async def execute_bounded_tool_loop(
     role_label: str = 'Specialist',
     prometheus: bool = False,
     observe: Callable[[str, bool, str, int], None] | None = None,
+    invoke=None,
     privacy: ModelContext = NO_HOST,
 ) -> SpecialistEvidence:
     started = time.perf_counter()
@@ -333,7 +334,8 @@ async def execute_bounded_tool_loop(
 
     if tools:
         await run_tools(llm=llm, messages=messages, tools=tools, budget=max_tool_calls,
-                        record=record, rejected=rejected, privacy=privacy, prometheus_tools=tools if prometheus else ())
+                        record=record, rejected=rejected, privacy=privacy, invoke=invoke,
+                        prometheus_tools=tools if prometheus else ())
 
     if not collected_outputs:
         return SpecialistEvidence(agent_role=role_label, tool_name=', '.join(used_tools) or 'readonly_inspect',

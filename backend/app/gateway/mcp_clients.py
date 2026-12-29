@@ -5,6 +5,7 @@ from uuid import UUID
 
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_mcp_adapters.tools import load_mcp_tools
 from sqlalchemy.ext.asyncio import AsyncSession
 import yaml
 
@@ -49,16 +50,17 @@ class OpenSourceMCPRegistry:
                 'kubernetes': {
                     'transport': 'stdio',
                     'command': k8s_cmd,
-                    'args': ['-y', 'kubernetes-mcp-server@latest', '--read-only', '--kubeconfig', temp_path],
+                    'args': ['-y', 'kubernetes-mcp-server@0.2.0', '--read-only', '--kubeconfig', temp_path],
                 }
             })
-            tools = await client.get_tools()
-            yield [_wrap_readonly_tool(t) for t in tools]
+            async with client.session('kubernetes') as peer:
+                yield [_wrap_readonly_tool(t) for t in await load_mcp_tools(peer)]
         finally:
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
 
-    async def get_prometheus_readonly_tools(self, session: AsyncSession, datasource_id: UUID) -> list[BaseTool]:
+    @asynccontextmanager
+    async def prometheus_readonly_tools(self, session: AsyncSession, datasource_id: UUID):
         ds = await self.assets.get_decrypted_datasource_auth(session, datasource_id)
         env = {'PROMETHEUS_URL': ds.url}
         if ds.username and ds.password:
@@ -71,9 +73,9 @@ class OpenSourceMCPRegistry:
             'prometheus': {
                 'transport': 'stdio',
                 'command': prom_cmd,
-                'args': ['prometheus-mcp-server'],
+                'args': ['prometheus-mcp-server==1.6.2'],
                 'env': env,
             }
         })
-        tools = await client.get_tools()
-        return [_wrap_readonly_tool(t) for t in tools]
+        async with client.session('prometheus') as peer:
+            yield [_wrap_readonly_tool(t) for t in await load_mcp_tools(peer)]

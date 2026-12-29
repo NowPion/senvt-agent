@@ -9,6 +9,7 @@ from app.agents.tools import resolve_incident_datasource
 from app.assets.models import AssetHost
 from app.copilot.database import DatabaseTurn
 from app.copilot.kubernetes import ClusterScope
+from app.gateway.host_turn import HostReadTurn
 
 Role = Literal['host', 'docker', 'logs', 'database', 'prometheus', 'k8s']
 LABELS = {'host': '主机', 'docker': '容器', 'logs': '日志', 'database': '数据库', 'prometheus': '监控', 'k8s': '集群'}
@@ -20,8 +21,8 @@ _GROUPS = {
 }
 
 
-def host_catalog(toolset, session, host: AssetHost, turn=None):
-    args = (session, host.id) if turn is None else (session, host.id, turn)
+def host_catalog(toolset, session, host: AssetHost, turn: HostReadTurn):
+    args = (session, host.id, turn)
     common = toolset.build_tools(*args)
     diagnostics = toolset.build_container_tools(*args) if host.host_key_fingerprint else []
     return [*common, *diagnostics], {tool.name for tool in diagnostics}
@@ -88,9 +89,11 @@ class Catalog:
         async with self.factory() as session:
             if role in _GROUPS:
                 host = await session.get(AssetHost, self.chat.host_id)
-                tools, _ = host_catalog(self.hosts, session, host)
-                yield [t for t in tools if t.name in _GROUPS[role]]
+                async with HostReadTurn(host.id) as turn:
+                    tools, _ = host_catalog(self.hosts, session, host, turn)
+                    yield [t for t in tools if t.name in _GROUPS[role]]
             elif role == 'prometheus':
-                yield await self.mcp.get_prometheus_readonly_tools(session, self.datasource_id)
+                async with self.mcp.prometheus_readonly_tools(session, self.datasource_id) as tools:
+                    yield tools
             else:
                 raise ValueError('未授权的专家')

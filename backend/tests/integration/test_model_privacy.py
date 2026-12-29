@@ -1,4 +1,5 @@
 """Capture the actual LangChain inputs; no model, SSH peer or external service is needed."""
+from contextlib import asynccontextmanager
 from datetime import UTC
 import json
 import re
@@ -126,11 +127,12 @@ async def test_prometheus_resolves_only_exact_instance_matchers_locally(rig, db_
         received.append((query, step))
         return f'{request} 1'
 
+    @asynccontextmanager
     async def tools(session, key):
         assert key == source.id
-        return [StructuredTool.from_function(coroutine=query, name='execute_range_query', description='metrics')]
+        yield [StructuredTool.from_function(coroutine=query, name='execute_range_query', description='metrics')]
 
-    service.mcp_registry = SimpleNamespace(get_prometheus_readonly_tools=tools)
+    service.mcp_registry = SimpleNamespace(prometheus_readonly_tools=tools)
     suffix = ' + up{instance=~"h1:.*",job="h1:9100"} + up{instance="h2:9100"} + up{instance="h1-other"}'
     query_text = f'up{{job="api", instance = "{alias}:9100"}}' + suffix
     local = f'up{{job="api", instance = "{endpoint}:9100"}}' + suffix
@@ -167,10 +169,11 @@ async def test_prometheus_copied_selector_queries_the_original_series(rig, db_se
         received.append(query)
         return '1'
 
+    @asynccontextmanager
     async def tools(session, key):
-        return [StructuredTool.from_function(coroutine=query, name='execute_query', description='metrics')]
+        yield [StructuredTool.from_function(coroutine=query, name='execute_query', description='metrics')]
 
-    service.mcp_registry = SimpleNamespace(get_prometheus_readonly_tools=tools)
+    service.mcp_registry = SimpleNamespace(prometheus_readonly_tools=tools)
     chat = await service.create_session(db_session, host_id=host.id)
     projected = []
 

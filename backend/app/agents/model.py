@@ -17,6 +17,7 @@ from app.agents.state import RCAReport, RemediationProposal, SpecialistEvidence,
 from app.agents.tools import ROLE_LABELS, datasource_for_state, evidence_json, execute_bounded_tool_loop, invoke_structured
 from app.assets.models import AssetHost
 from app.gateway.host_tools import HostReadonlyToolset
+from app.gateway.host_turn import HostReadTurn
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
 from app.gateway.policy import RemediationActionType
 from app.security.model_context import ModelContext, NO_HOST
@@ -133,7 +134,7 @@ class ModelBackend:
 
         privacy = NO_HOST
 
-        async def inspect(tools: list[BaseTool]) -> SpecialistEvidence:
+        async def inspect(tools: list[BaseTool], turn: HostReadTurn | None = None) -> SpecialistEvidence:
             return await execute_bounded_tool_loop(
                 llm=self.llm,
                 system_prompt=prompts[role],
@@ -149,6 +150,7 @@ class ModelBackend:
                 max_tool_calls=self.max_tool_calls,
                 role_label=ROLE_LABELS[role],
                 prometheus=role == 'prometheus',
+                invoke=turn.invoke if turn else None,
             )
 
         if self.session_factory is not None:
@@ -158,11 +160,14 @@ class ModelBackend:
                     async with self.mcp_registry.k8s_readonly_tools(session, UUID(state['cluster_id'])) as tools:
                         return await inspect(tools)
                 if role == 'host' and state.get('host_id') and self.host_toolset is not None:
-                    return await inspect(self.host_toolset.build_tools(session, UUID(state['host_id'])))
+                    host_id = UUID(state['host_id'])
+                    async with HostReadTurn(host_id) as turn:
+                        return await inspect(self.host_toolset.build_tools(session, host_id, turn), turn)
                 if role == 'prometheus' and self.mcp_registry is not None:
                     ds = await datasource_for_state(session, state)
                     if ds:
-                        return await inspect(await self.mcp_registry.get_prometheus_readonly_tools(session, ds.id))
+                        async with self.mcp_registry.prometheus_readonly_tools(session, ds.id) as tools:
+                            return await inspect(tools)
         return await inspect([])
 
     async def planner(self, state: dict[str, Any]) -> RemediationProposal:

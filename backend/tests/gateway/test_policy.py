@@ -204,6 +204,10 @@ users:
         K8sClusterCreate(name='c1', env=EnvironmentType.PROD, allowed_namespaces=['default'], diagnostic_kubeconfig=valid_kc),
     )
 
+    from contextlib import asynccontextmanager
+
+    opened = []
+    closed = []
     captured_paths: list[str] = []
 
     class FakeMCPClient:
@@ -212,22 +216,32 @@ users:
             self.kc_path = args[args.index('--kubeconfig') + 1]
             captured_paths.append(self.kc_path)
 
-        async def get_tools(self):
-            kc_path = self.kc_path
+        @asynccontextmanager
+        async def session(self, server):
+            opened.append(server)
+            try:
+                yield self
+            finally:
+                assert os.path.exists(self.kc_path)
+                closed.append(server)
 
-            async def fake_pod_list() -> str:
-                assert os.path.exists(kc_path), 'Temp kubeconfig was deleted before tool execution!'
-                return 'pod/order-api-0 Running'
+    async def load_tools(session):
+        async def fake_pod_list() -> str:
+            assert os.path.exists(session.kc_path) and not closed
+            return 'pod/order-api-0 Running'
 
-            return [StructuredTool.from_function(coroutine=fake_pod_list, name='k8s_get_resource', description='list pods')]
+        return [StructuredTool.from_function(coroutine=fake_pod_list, name='k8s_get_resource', description='list pods')]
+
+    monkeypatch.setattr(mcp_clients, 'load_mcp_tools', load_tools)
 
     monkeypatch.setattr(mcp_clients, 'MultiServerMCPClient', FakeMCPClient)
     registry = mcp_clients.OpenSourceMCPRegistry(asset_service)
     assert not hasattr(registry, 'get_k8s_readonly_tools'), 'Unsafe eager-unlinking helper must be removed'
 
     async with registry.k8s_readonly_tools(db_session, cluster.id) as tools:
-        out = await tools[0].ainvoke({})
-        assert 'pod/order-api-0 Running' in out
+        for _ in range(2):
+            assert 'pod/order-api-0 Running' in await tools[0].ainvoke({})
+    assert opened == closed == ['kubernetes']
     assert len(captured_paths) == 1
     assert not os.path.exists(captured_paths[0])
 

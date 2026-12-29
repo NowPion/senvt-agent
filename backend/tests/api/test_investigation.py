@@ -71,7 +71,7 @@ async def test_dispatch_in_parallel_review_then_collect_missing_evidence(workspa
     gate = asyncio.Event()
     logs = []
 
-    def tools(session, host):
+    def tools(session, host, turn):
         async def disk():
             started.add('host')
             if 'docker' in started:

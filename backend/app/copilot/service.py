@@ -1,3 +1,4 @@
+from contextlib import AsyncExitStack
 import json
 import re
 import time
@@ -442,10 +443,10 @@ class CopilotService:
                 reply_text = ('排查已暂停，已保存进度。' if task.status == 'paused' else '排查已取消，不再派发新步骤。')
             user_msg.tool_runs = context
         else:
-            async with HostReadTurn(chat_session.host_id) as turn:
+            async with AsyncExitStack() as peers, HostReadTurn(chat_session.host_id) as turn:
                 reply_text, question, tool_runs, recalled = await self._chat(
                     session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter, turn,
-                    cluster=cluster)
+                    peers=peers, cluster=cluster)
 
         if recalled:
             user_msg.tool_runs = [{**context[0], 'memory_versions': knowledge.versions(recalled)}]
@@ -484,7 +485,7 @@ class CopilotService:
         return reply
 
     async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter,
-                    turn: HostReadTurn, cluster: ClusterScope | None = None):
+                    turn: HostReadTurn, peers: AsyncExitStack, cluster: ClusterScope | None = None):
         recalled = []
         host_env = EnvironmentType.DEV
         host_context_desc = '当前会话未绑定主机。'
@@ -529,7 +530,8 @@ class CopilotService:
                 cluster_id=chat_session.cluster_id,
             )
             if ds_row is not None and not ds_row.cluster_id:
-                prometheus_tools = await self.mcp_registry.get_prometheus_readonly_tools(session, ds_row.id)
+                prometheus_tools = await peers.enter_async_context(
+                    self.mcp_registry.prometheus_readonly_tools(session, ds_row.id))
                 tools.extend(prometheus_tools)
 
         if not (cluster or database or guide or question) and (chat_session.host_id or chat_session.app_id):
