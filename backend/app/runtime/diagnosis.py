@@ -39,19 +39,17 @@ class DiagnosisDispatcher:
         self.slots = asyncio.Semaphore(4)
 
     @asynccontextmanager
-    async def _claim(self, incident_id: UUID, *, wait: bool):
+    async def _claim(self, incident_id: UUID):
         # Do not lock incident rows across graph calls: graph nodes commit independently.
         key = func.hashtextextended(f'diagnosis:{incident_id}', 0)
         async with self.slots, self.runner.session_factory.begin() as session:
-            if wait:
-                await session.execute(select(func.pg_advisory_xact_lock(key)))
-            elif not await session.scalar(select(func.pg_try_advisory_xact_lock(key))):
+            if not await session.scalar(select(func.pg_try_advisory_xact_lock(key))):
                 yield None
                 return
             yield session
 
     async def start(self, incident_id: UUID) -> None:
-        async with self._claim(incident_id, wait=False) as session:
+        async with self._claim(incident_id) as session:
             if session is not None:
                 await self._dispatch(session, incident_id)
 
@@ -66,7 +64,9 @@ class DiagnosisDispatcher:
         if row.status != TicketStatus.PENDING:
             raise TicketConflictError(f'Ticket {ticket_id} is no longer PENDING or has expired')
         incident_id = row.incident_id
-        async with self._claim(incident_id, wait=True) as claim:
+        async with self._claim(incident_id) as claim:
+            if claim is None:
+                raise TicketConflictError('此故障正在处理中，请刷新后重试')
             ticket = await require_incident_owner(session, ticket_id)
             incident = await required(session, Incident, incident_id)
             if ticket.incident_id != incident_id or incident.state != IncidentState.AWAITING_APPROVAL:

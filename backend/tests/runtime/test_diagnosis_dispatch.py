@@ -266,6 +266,29 @@ async def test_recovery_never_executes_closed_expired_or_unverifiable_decisions(
     assert await db_session.scalar(select(AuditLog)) is None
 
 
+async def test_concurrent_decisions_do_not_wait_behind_a_live_incident_claim(restart, db_session):
+    owner = restart().state.container
+    incident = await owner.ingest_service.create_manual_incident(db_session, '排查订单服务')
+    issued, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_claim(_, event):
+        if event['event'] == 'approval_ticket':
+            issued.set()
+            await release.wait()
+
+    owner.diagnosis_runner.trace_publisher = hold_claim
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        group.create_task(owner.diagnosis_dispatch.start(incident.id))
+        await issued.wait()
+        ticket_id = await db_session.scalar(select(ApprovalTicket.id))
+        async with AsyncClient(transport=ASGITransport(app=restart()), base_url='http://test') as client:
+            responses = await asyncio.gather(*(client.post(f'/api/v1/approvals/{ticket_id}/approve', json={})
+                                               for _ in range(4)))
+        assert all(response.status_code == 409 for response in responses)
+        assert await db_session.scalar(select(ApprovalTicket.status)) == TicketStatus.PENDING
+        release.set()
+
+
 async def test_manual_api_keeps_fast_rejection_and_escalation_responses(restart, db_session):
     app = restart()
     async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
