@@ -193,6 +193,36 @@ async def test_committed_approval_recovers_once_without_storing_the_execution_to
         assert token.signature not in repr(snapshot)
 
 
+async def test_crash_immediately_before_grant_consumption_keeps_approval_recoverable(restart, db_session, monkeypatch):
+    first = restart().state.container
+    incident, ticket = await awaiting(first, db_session)
+    await first.approval_service.approve_ticket(db_session, ticket.id, 'alice')
+    entered = asyncio.Event()
+
+    async def blocked(*args, **kwargs):
+        entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(first.approval_service, 'verify_and_consume_token', blocked)
+    await cancel_worker(first.diagnosis_dispatch.recover_pending(), entered)
+    await db_session.refresh(incident)
+    await db_session.refresh(ticket)
+    assert incident.state == IncidentState.AWAITING_APPROVAL and ticket.token_consumed_at is None
+    successor = restart().state.container
+    observed = []
+
+    async def capture(key, event):
+        if event['event'] == 'state' and event['data']['state'] == 'Executing':
+            await db_session.refresh(incident)
+            await db_session.refresh(ticket)
+            observed.append((incident.state, ticket.token_consumed_at is not None))
+
+    successor.diagnosis_runner.trace_publisher = capture
+    await successor.diagnosis_dispatch.recover_pending()
+    assert observed == [(IncidentState.EXECUTING, True)]
+    assert list(await db_session.scalars(select(AuditLog.ticket_id))) == [ticket.id]
+
+
 async def test_crash_after_dispatch_without_a_result_hands_off_once_and_never_redispatches(restart, db_session):
     first = restart().state.container
     incident, ticket = await awaiting(first, db_session)

@@ -230,9 +230,7 @@ class ApprovalService:
                 raise TokenVerificationError('集群工单基线或目标已改变，拒绝执行')
         else:
             # The incident row serializes recovery and execution. Chat tickets have no incident.
-            owner = (await session.execute(select(Incident.state, Incident.source, Incident.dedup_key).where(
-                Incident.id == ticket.incident_id,
-            ).with_for_update())).one_or_none()
+            owner = await session.get(Incident, ticket.incident_id, with_for_update=True, populate_existing=True)
             if owner and (owner.state in TERMINAL_STATES or (
                     owner.source == 'health_probe' and ':retired:' in (owner.dedup_key or ''))):
                 raise TokenVerificationError('故障已恢复或原探针已变更，取消尚未执行的操作')
@@ -247,5 +245,8 @@ class ApprovalService:
         if result.rowcount != 1:
             await session.commit()
             raise TokenVerificationError('Execution token already consumed or ticket not approved')
+        # Only a consumed grant makes a crash ambiguous. Chat and cluster tickets have no incident.
+        if not cluster and owner is not None:
+            owner.state = IncidentState.EXECUTING
         await session.commit()
         return ticket

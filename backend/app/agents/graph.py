@@ -412,12 +412,15 @@ class DiagnosisRunner:
             incident_id = UUID(state['incident_id'])
             resume = ApprovalResumeInput.model_validate(state['resume_payload'])
             async with self.session_factory() as session:
-                await self._set_incident_state(session, incident_id, IncidentState.EXECUTING)
+                await _active(session, incident_id)
                 try:
                     token = _execution_token.get()
                     if token is None:
                         raise TokenVerificationError('Missing one-time execution token')
-                    res = await self.executor.execute_approved_action(session, resume.ticket_id, token)
+                    res = await self.executor.execute_approved_action(
+                        session, resume.ticket_id, token,
+                        on_started=lambda: self._emit(incident_id, 'state', {'state': IncidentState.EXECUTING.value}),
+                    )
                     await self._record_trace(
                         session,
                         incident_id,

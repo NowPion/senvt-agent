@@ -203,8 +203,12 @@ class ControlledExecutor:
         session: AsyncSession,
         ticket_id: UUID,
         token: OneTimeExecutionToken,
+        *,
+        on_started: Callable[[], Awaitable[None]] | None = None,
     ) -> ExecutionResult:
         ticket = await self.approvals.verify_and_consume_token(session, ticket_id, token)
+        if on_started:
+            await on_started()
         action = StructuredActionPayload.model_validate(ticket.action_payload)
 
         decision = PolicyEngine.classify_tool_call(action.action_type, action.params, env=ticket.env)
