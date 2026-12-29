@@ -1,5 +1,6 @@
 """The incident and its latest ticket are the durable queue; checkpoints describe where to resume."""
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 import logging
 from uuid import UUID
@@ -16,6 +17,9 @@ from app.db import required, utcnow
 from app.incidents.models import AgentRunTrace, Incident, IncidentState, TERMINAL_STATES
 
 logger = logging.getLogger(__name__)
+# In the default 15-connection pool allow two three-expert diagnoses (2 × 4),
+# two approvals (2 × 2), the worker lease and room for scans/API requests.
+_SLOTS_PER_LANE = 2
 _READ_ONLY = {IncidentState.DEDUPLICATING, IncidentState.TRIAGING, IncidentState.INVESTIGATING, IncidentState.PLANNING}
 _READ_NODES = {'triage_node', 'specialist_node', 'remediation_planner_node'}
 _UNCERTAIN = '变更已开始，执行结果不明，未自动重试，请人工核对执行记录及服务状态。'
@@ -35,21 +39,22 @@ async def _handoff(session: AsyncSession, incident_id: UUID, reason: str) -> Inc
 class DiagnosisDispatcher:
     def __init__(self, runner: DiagnosisRunner):
         self.runner = runner
-        # Each claim reserves one connection; leave room for graph nodes in the same pool.
-        self.slots = asyncio.Semaphore(4)
+        self.read_slots = asyncio.Semaphore(_SLOTS_PER_LANE)
+        self.approval_slots = asyncio.Semaphore(_SLOTS_PER_LANE)
 
     @asynccontextmanager
-    async def _claim(self, incident_id: UUID):
+    async def _claim(self, incident_id: UUID, *, approval: bool):
         # Do not lock incident rows across graph calls: graph nodes commit independently.
         key = func.hashtextextended(f'diagnosis:{incident_id}', 0)
-        async with self.slots, self.runner.session_factory.begin() as session:
+        slots = self.approval_slots if approval else self.read_slots
+        async with slots, self.runner.session_factory.begin() as session:
             if not await session.scalar(select(func.pg_try_advisory_xact_lock(key))):
                 yield None
                 return
             yield session
 
-    async def start(self, incident_id: UUID) -> None:
-        async with self._claim(incident_id) as session:
+    async def start(self, incident_id: UUID, *, approval: bool = False) -> None:
+        async with self._claim(incident_id, approval=approval) as session:
             if session is not None:
                 await self._dispatch(session, incident_id)
 
@@ -64,7 +69,7 @@ class DiagnosisDispatcher:
         if row.status != TicketStatus.PENDING:
             raise TicketConflictError(f'Ticket {ticket_id} is no longer PENDING or has expired')
         incident_id = row.incident_id
-        async with self._claim(incident_id) as claim:
+        async with self._claim(incident_id, approval=True) as claim:
             if claim is None:
                 raise TicketConflictError('此故障正在处理中，请刷新后重试')
             ticket = await require_incident_owner(session, ticket_id)
@@ -157,35 +162,62 @@ class DiagnosisDispatcher:
             rejection_guidance=ticket.rejection_guidance,
         ))
 
-    async def recover_pending(self) -> None:
+    async def _candidates(self):
         pending = select(ApprovalTicket.id).where(
             ApprovalTicket.incident_id == Incident.id, ApprovalTicket.status == TicketStatus.PENDING,
             ApprovalTicket.expires_at > utcnow(),
         ).exists()
         async with self.runner.session_factory() as session:
-            keys = list(await session.scalars(select(Incident.id).where(
+            return await session.execute(select(Incident.id, Incident.state).where(
                 or_(Incident.source.in_(('alertmanager', 'health_probe', 'manual')), Incident.source.startswith('manual:')),
                 Incident.state.not_in(TERMINAL_STATES), ~pending,
-            ).order_by((Incident.state == IncidentState.AWAITING_APPROVAL).desc(), Incident.created_at)))
+            ).order_by(Incident.created_at))
 
-        async def recover(key):
-            try:
-                await self.start(key)
-            except Exception as exc:
-                if asyncio.current_task().cancelling():
-                    raise asyncio.CancelledError from exc
-                logger.warning('事件 %s 续跑失败 (%s)', key, type(exc).__name__)
+    async def recover_pending(self, *, interval_seconds: float | None = None) -> None:
+        """Drain once, or refresh unclaimed work periodically without waiting for slow runs."""
+        queues = {False: deque(), True: deque()}
+        running: dict[UUID, bool] = {}
 
-        for offset in range(0, len(keys), 4):
-            await asyncio.gather(*(recover(key) for key in keys[offset:offset + 4]))
+        async def drain(approval: bool):
+            queue = queues[approval]
+            while queue:
+                key = queue.popleft()
+                running[key] = approval
+                try:
+                    await self.start(key, approval=approval)
+                except Exception as exc:
+                    if asyncio.current_task().cancelling():
+                        raise asyncio.CancelledError from exc
+                    logger.warning('事件 %s 续跑失败 (%s)', key, type(exc).__name__)
+                finally:
+                    del running[key]
+
+        # A cancelled child leaves its slot free on the next scan. Cancelling the
+        # owner instead stops and joins every child before releasing the worker lease.
+        async with asyncio.TaskGroup() as jobs:
+            while True:
+                try:
+                    candidates = await self._candidates()
+                except Exception as exc:
+                    if asyncio.current_task().cancelling():
+                        raise asyncio.CancelledError from exc
+                    if interval_seconds is None:
+                        raise
+                    logger.warning('诊断任务扫描失败 (%s)', type(exc).__name__)
+                else:
+                    for queue in queues.values():
+                        queue.clear()
+                    for key, state in candidates:
+                        if key not in running:
+                            queues[state == IncidentState.AWAITING_APPROVAL].append(key)
+                    for approval, queue in queues.items():
+                        free = _SLOTS_PER_LANE - sum(lane == approval for lane in running.values())
+                        for _ in range(min(free, len(queue))):
+                            jobs.create_task(drain(approval))
+                if interval_seconds is None:
+                    break
+                await asyncio.sleep(interval_seconds)
 
 
-async def diagnosis_loop(services) -> None:
-    while True:
-        try:
-            await services.diagnosis_dispatch.recover_pending()
-        except Exception as exc:
-            if asyncio.current_task().cancelling():
-                raise asyncio.CancelledError from exc
-            logger.warning('诊断任务扫描失败 (%s)', type(exc).__name__)
-        await asyncio.sleep(10)
+async def diagnosis_loop(services, interval_seconds: float = 10) -> None:
+    await services.diagnosis_dispatch.recover_pending(interval_seconds=interval_seconds)

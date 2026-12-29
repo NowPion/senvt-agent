@@ -17,6 +17,7 @@ from app.gateway.policy import RemediationActionType
 from app.incidents.ingest import AlertmanagerWebhookPayload
 from app.incidents.models import AgentRunTrace, Incident, IncidentState
 from app.incidents.signals import resolve_signal
+from app.runtime.diagnosis import diagnosis_loop
 
 
 @pytest.fixture
@@ -264,6 +265,110 @@ async def test_recovery_never_executes_closed_expired_or_unverifiable_decisions(
     if reason == 'pending_timeout':
         assert ticket.status == TicketStatus.EXPIRED
     assert await db_session.scalar(select(AuditLog)) is None
+
+
+async def test_worker_rescans_for_new_decisions_while_an_earlier_execution_is_slow(restart, db_session):
+    services = restart().state.container
+    _, slow = await awaiting(services, db_session)
+    _, later = await awaiting(services, db_session)
+    await services.approval_service.approve_ticket(db_session, slow.id, 'alice')
+    started, stopped, resumed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def execute(session, action):
+        if started.is_set():
+            resumed.set()
+            return '已发送'
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    services.executor.custom_handlers[RemediationActionType.DOCKER_RESTART_CONTAINER] = execute
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        worker = group.create_task(diagnosis_loop(services, interval_seconds=0.02))
+        await started.wait()
+        await services.approval_service.approve_ticket(db_session, later.id, 'bob')
+        await resumed.wait()
+        assert not stopped.is_set()
+        await db_session.refresh(later)
+        assert later.token_consumed_at is not None
+        worker.cancel()
+    assert stopped.is_set()
+
+
+async def test_three_expert_diagnoses_leave_connections_and_capacity_for_approval(restart, db_session, session_factory):
+    app = restart()
+    services = app.state.container
+    _, ticket = await awaiting(services, db_session)
+    incidents = [await services.ingest_service.create_manual_incident(db_session, f'问题 {n}') for n in range(4)]
+    full, release = asyncio.Event(), asyncio.Event()
+    inspecting = set()
+
+    async def triage(state):
+        return TriageDecision(need_more_evidence=not state['round_count'],
+                              dispatch_specialists=['prometheus', 'host', 'k8s'])
+
+    async def inspect(role, state):
+        async with session_factory() as session:
+            await session.execute(select(1))
+            inspecting.add((state['incident_id'], role))
+            if len(inspecting) == 6:
+                full.set()
+            await release.wait()
+
+    services.diagnosis_runner.backends.triage = triage
+    services.diagnosis_runner.backends.specialist = inspect
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        for incident in incidents:
+            group.create_task(services.diagnosis_dispatch.start(incident.id))
+        await full.wait()
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.post(f'/api/v1/approvals/{ticket.id}/approve', json={})
+        assert response.status_code == 200 and response.json()['status'] == 'APPROVED'
+        assert len(inspecting) == 6
+        assert await db_session.scalar(select(AuditLog.succeeded).where(AuditLog.ticket_id == ticket.id))
+        release.set()
+    assert len(inspecting) == 12
+
+
+async def test_cancelled_recovery_does_not_stop_scanning_or_orphan_a_sibling(restart, db_session, monkeypatch):
+    services = restart().state.container
+    first = await services.ingest_service.create_manual_incident(db_session, '本次认领失效')
+    sibling = await services.ingest_service.create_manual_incident(db_session, '慢诊断')
+    entered, stopped, retried = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    dispatcher = services.diagnosis_dispatch
+    start = dispatcher.start
+    cancelled = False
+
+    async def lose_claim_once(key, **kwargs):
+        nonlocal cancelled
+        if key == first.id and not cancelled:
+            cancelled = True
+            await entered.wait()
+            raise asyncio.CancelledError('后台任务执行权已转移')
+        await start(key, **kwargs)
+        if key == first.id:
+            retried.set()
+
+    async def triage(state):
+        if state['incident_id'] == str(sibling.id):
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+        return TriageDecision(need_more_evidence=False)
+
+    services.diagnosis_runner.backends.triage = triage
+    monkeypatch.setattr(dispatcher, 'start', lose_claim_once)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        worker = group.create_task(diagnosis_loop(services, interval_seconds=0.02))
+        await retried.wait()
+        assert await db_session.scalar(select(ApprovalTicket.incident_id)) == first.id
+        assert not stopped.is_set()
+        worker.cancel()
+    assert stopped.is_set()
 
 
 async def test_concurrent_decisions_do_not_wait_behind_a_live_incident_claim(restart, db_session):
