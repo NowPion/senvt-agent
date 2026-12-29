@@ -22,6 +22,7 @@ from app.deployments.deployers import MUTATION_TIMEOUT
 from app.deployments.models import Application
 from app.deployments.service import DeploymentService
 from app.gateway.executor import ControlledExecutor
+from app.incidents.evidence import snapshot
 from app.incidents.models import AgentRunTrace, Incident, IncidentState
 from app.incidents.recovery import can_recheck
 from app.incidents.signals import enqueue_resolution
@@ -472,7 +473,8 @@ class DiagnosisRunner:
                 'cluster_id': str(inc.cluster_id) if inc.cluster_id else None,
                 'env': inc.env.value,
                 'title': inc.title,
-                'alert_context': {'raw_alerts': inc.raw_alerts, 'user_query': inc.user_query},
+                'alert_context': {'raw_alerts': inc.raw_alerts, 'user_query': inc.user_query,
+                                  'opening': await snapshot(session, incident_id)},
                 'recent_deploy_diffs': [],
                 'round_count': 0,
                 'hypotheses': [],

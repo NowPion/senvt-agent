@@ -35,7 +35,7 @@ def _alert_context(state: dict[str, Any]) -> dict:
                                                      'deployment', 'container', 'service') if key in labels},
             'annotations': {key: annotations[key] for key in ('summary', 'description') if key in annotations},
         })
-    return {'user_query': context.get('user_query'), 'raw_alerts': alerts}
+    return {'user_query': context.get('user_query'), 'raw_alerts': alerts, 'opening': context.get('opening')}
 
 
 async def _privacy(session, state: dict[str, Any]) -> ModelContext:
@@ -101,6 +101,7 @@ class ModelBackend:
                 SystemMessage(content=TRIAGE_PROMPT),
                 HumanMessage(content=evidence_json(privacy, {
                     'title': state.get('title'),
+                    'alert_context': _alert_context(state),
                     'host_alias': 'h1' if state.get('host_id') else None,
                     'env': state.get('env'),
                     'round_count': round_count,
@@ -201,6 +202,7 @@ class ModelBackend:
                 SystemMessage(content=REMEDIATION_PLANNER_PROMPT),
                 HumanMessage(content=evidence_json(privacy, {
                     'title': state.get('title'),
+                    'alert_context': _alert_context(state),
                     'host_alias': 'h1' if state.get('host_id') else None,
                     'env': state.get('env'),
                     'app_id': state.get('app_id'),

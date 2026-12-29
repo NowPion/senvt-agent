@@ -213,6 +213,40 @@ async def test_investigation_masks_plan_prior_observations_and_review(rig, db_se
     assert [key for key, _ in rig.executed] == [host.id, host.id]
 
 
+async def test_diagnosis_shares_frozen_opening_and_full_redacted_goal(rig, db_session, deployment_service):
+    from langgraph.checkpoint.memory import InMemorySaver
+    from app.agents.backends import AgentBackends
+    from app.agents.graph import DiagnosisRunner
+    from app.incidents.ingest import IncidentIngestService
+    from app.operations.monitor.models import MonitorPoint, MonitorTarget
+
+    host, model = rig.host, rig.model
+    db_session.add(MonitorTarget(host_id=host.id))
+    await db_session.flush()
+    point = MonitorPoint(host_id=host.id, sampled_at=utcnow(), cpu_pct=0, disk_pct=97)
+    db_session.add(point)
+    await db_session.commit()
+    goal = '请检查' + '服务响应异常，' * 40 + f'{host.name} 不要重启，只读检查'
+    incident = await IncidentIngestService().create_manual_incident(db_session, goal, host_id=host.id)
+    point.disk_pct = 12
+    await db_session.commit()
+    model.answers = [dict(need_more_evidence=True, dispatch_specialists=['host']), call('host_network_ports'),
+                     dict(agent_role='host', tool_name='ports', summary='HTTP 503'),
+                     dict(rca=dict(summary='503', root_cause='待复核', confidence=0.1, evidence_ids=[1]),
+                          requires_mutation=False)]
+    backend = ModelBackend(model, rig.session_factory, None, rig.tools, 1)
+    runner = DiagnosisRunner(checkpointer=InMemorySaver(), session_factory=rig.session_factory,
+                             deployment_service=deployment_service, approval_service=None, executor=None,
+                             backends=AgentBackends(backend.triage, backend.specialist, backend.planner))
+    await runner.run_diagnosis(incident.id)
+    model.transcript(host)
+    assert not model.answers
+    for request in (model.requests[0], model.requests[1], model.requests[-1]):
+        context = json.loads(request[1]['content'])['alert_context']
+        assert context['user_query'].endswith('不要重启，只读检查')
+        assert context['opening']['host']['disk_pct'] == 97 and context['opening']['host']['cpu_pct'] == 0
+
+
 async def test_diagnosis_masks_alerts_diffs_tool_arguments_and_planner_retry_then_binds_locally(rig):
     host, model = rig.host, rig.model
     backend = ModelBackend(model, rig.session_factory, None, rig.tools, 1)
