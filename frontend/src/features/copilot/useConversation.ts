@@ -437,7 +437,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
 
   async function decide(ticket: ProposedTicketRead, approve: boolean) {
     const id = active.value?.id;
-    if (!id || busy.value || ticket.status !== 'PENDING' || Date.parse(ticket.expires_at) <= Date.now()) return;
+    if (!id || busy.value || progress.value || ticket.status !== 'PENDING' || Date.parse(ticket.expires_at) <= Date.now()) return;
     const version = selection;
     deciding.value = ticket.id;
     error.value = '';

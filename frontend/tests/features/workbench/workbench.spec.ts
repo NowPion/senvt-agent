@@ -1282,6 +1282,41 @@ describe('workbench selection and resumption', () => {
     } finally { wrapper.unmount(); }
   });
 
+  it('blocks approval and rejection until an idle investigation finishes syncing', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const ticket = { id: 'c1', action_type: 'docker_restart_container', display_command: 'restart api', env: 'prod' as const,
+      rollback_hint: '', status: 'PENDING' as const, approver: null, expires_at: '2099-01-01T00:00:00Z',
+      execution_succeeded: null, execution_output: null };
+    const proposal = { ...reply('proposal'), proposed_ticket: ticket };
+    const running = { ...reply('user'), role: 'user' as const,
+      task: { status: 'running' as const, steps: [], observations: [], evidence_ids: [] } };
+    const info = { message_id: 'user', request_id: 'old', total: 3, verified: 1, can_resume: true };
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValueOnce({ ...session, investigation: info, messages: [proposal, running] })
+      .mockResolvedValue({ ...session, messages: [proposal, reply('saved')] });
+    vi.spyOn(api, 'investigationProgress').mockResolvedValue({ ...info, completed: true, can_resume: false });
+    const approve = vi.spyOn(api, 'approveCopilotTicket').mockResolvedValue(reply('approved'));
+    const reject = vi.spyOn(api, 'rejectCopilotTicket').mockResolvedValue({ ...ticket, status: 'REJECTED' });
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    try {
+      const button = '[data-testid="btn-copilot-approve"]';
+      expect(wrapper.get(button).attributes('disabled')).toBeDefined();
+      const card = wrapper.getComponent({ name: 'CopilotMessage' });
+      for (const decision of [true, false]) {
+        card.vm.$emit('decide', ticket, decision);
+        await flushPromises();
+      }
+      expect(approve).not.toHaveBeenCalled();
+      expect(reject).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(wrapper.text()).toContain('摘要 saved');
+      expect(wrapper.get(button).attributes('disabled')).toBeUndefined();
+      await wrapper.get(button).trigger('click');
+      await flushPromises();
+      expect(approve).toHaveBeenCalledOnce();
+      expect(wrapper.text()).toContain('摘要 approved');
+    } finally { wrapper.unmount(); }
+  });
+
   it('does not offer a second inline approval if the session snapshot still says pending', async () => {
     vi.spyOn(api, 'getCopilotSession').mockImplementation(async () => ({
       ...session, messages: [{

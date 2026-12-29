@@ -300,7 +300,7 @@ function submit(event?: KeyboardEvent) {
         <CopilotMessage v-for="message in active?.messages" :key="message.id" :message="message" :now="now"
           :aria-current="message.id === reviewTarget ? 'true' : undefined" :tabindex="message.id === reviewTarget ? -1 : undefined"
           :current="message.id === active?.messages.at(-1)?.id && !(selectedDatabase && !investigate && message.memory_target?.database === false)"
-          :busy="busy || !!failedId || !!targetChanged || !!deleting || unavailable"
+          :busy="busy || !!progress || !!failedId || !!targetChanged || !!deleting || unavailable"
           :deciding="deciding" @decide="decide" @answer="answerQuestion" @feedback="message.feedback = $event"
           @remember="memory = { source: $event }" @reference="memory = { referenceId: $event }" />
         <p v-if="reviewId && !reviewTarget && !loading && !failedId" role="status" class="muted text-sm">未找到指定回复，可在当前对话中查看其他消息。</p>
