@@ -1,5 +1,6 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { api } from '../../app/api';
+import type { LiveReply } from './replyStream';
 import { sameSshRoute, type DatabaseProfile } from '../databases/api';
 import type { CopilotMessageRead, CopilotSessionDetailRead, CopilotSessionRead, InvestigationProgress, ProposedTicketRead } from './types';
 
@@ -100,6 +101,8 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   const failedId = ref('');
   const deleting = ref('');
   const sending = ref(false);
+  const live = ref<LiveReply | null>(null);
+  let reader: AbortController | undefined;
   const deciding = ref('');
   const progress = ref<InvestigationProgress | null>(null);
   const stopping = ref<'pause' | 'cancel' | ''>('');
@@ -290,6 +293,9 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   }
 
   function stopTracking() {
+    reader?.abort();
+    reader = undefined;
+    live.value = null;
     tracked = '';
     window.clearTimeout(progressTimer);
     progress.value = null;
@@ -389,6 +395,8 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       const tracking = !localScan && (investigate.value || answerClarification || /综合排查|联合诊断|多维排查|全面排查/.test(text));
       const requestId = tracking ? globalThis.crypto?.randomUUID?.() : undefined;
       if (requestId) track(id, requestId);
+      reader = new AbortController();
+      live.value = { text: '', tools: new Map() };
       const answer = await api.sendCopilotMessage(id, {
         ...(requestId && { request_id: requestId }),
         content: text, ...target, ...(selected && { database_id: selected.id }),
@@ -398,6 +406,18 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
         ...(remember.value && { remember: true }),
         ...(answerClarification && { clarification_id: latest.id }),
         ...(selected?.available_databases && { database_name: selected.database }),
+      }, {
+        signal: reader.signal,
+        onEvent(event) {
+          const pending = live.value;
+          if (!pending || version !== selection || id !== active.value?.id) return;
+          switch (event.type) {
+            case 'delta': pending.text += event.text; break;
+            case 'reset': pending.text = ''; break;
+            case 'tool': pending.tools.set(event.id, event); break;
+            case 'stage': pending.stage = event.stage; break;
+          }
+        },
       });
       if (version !== selection) return;
       stopTracking();
@@ -489,7 +509,7 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   return {
     sessions, active, draft, hostId, appId, clusterId, namespace, clusterName, clusterMode, clusterError,
     investigate, style, remember, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
-    listError, error, listing, loading, failedId, deleting, sending, deciding,
+    listError, error, listing, loading, failedId, deleting, sending, deciding, live,
     busy, requiresNewSession, loadList, open, newChat, remove, send, decide, progress, stopping, disconnected, stopInvestigation,
   };
 }

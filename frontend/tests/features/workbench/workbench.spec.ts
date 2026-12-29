@@ -78,6 +78,102 @@ async function ask(wrapper: VueWrapper, text: string) {
   await flushPromises();
 }
 
+function replyStream() {
+  const encoder = new TextEncoder();
+  let input!: ReadableStreamDefaultController<Uint8Array>;
+  const cancel = vi.fn();
+  const body = new ReadableStream<Uint8Array>({ start(controller) { input = controller; }, cancel });
+  const request = vi.fn().mockResolvedValue(new Response(body, { headers: { 'Content-Type': 'application/x-ndjson' } }));
+  vi.stubGlobal('fetch', request);
+  return {
+    request, cancel, input,
+    async frame(event: unknown) {
+      const bytes = encoder.encode(`${JSON.stringify(event)}\n`);
+      input.enqueue(bytes.slice(0, -4));
+      input.enqueue(bytes.slice(-4));
+      await flushPromises();
+    },
+  };
+}
+
+describe('运维助手实时输出', () => {
+  it('updates independent tool calls in place and replaces tentative text with the single persisted answer', async () => {
+    const answer = { ...reply('final'), content: '已复核：磁盘正常' };
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValueOnce(session).mockResolvedValue({ ...session, messages: [answer] });
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    const { request, frame } = replyStream();
+    try {
+      await ask(wrapper, '检查磁盘');
+      await frame({ type: 'delta', text: '我来核查' });
+      expect(wrapper.text()).toContain('我来核查');
+      await frame({ type: 'reset' });
+      await frame({ type: 'stage', stage: 'collect' });
+      const host = { type: 'tool', name: 'host_disk_inode', id: 1, role: '主机' };
+      const other = { ...host, id: 2, role: '日志' };
+      await frame({ ...host, status: 'running' });
+      await frame({ ...other, status: 'running' });
+      await frame({ ...other, status: 'failed', duration_ms: 73 });
+      const tools = () => wrapper.findAll('[aria-label="实时工具调用"] li');
+      expect(tools()).toHaveLength(2);
+      expect(tools()[0].text()).toMatch(/主机.*host_disk_inode.*执行中/);
+      expect(tools()[1].text()).toMatch(/日志.*失败.*73 ms/);
+      expect(wrapper.text()).not.toContain('我来核查');
+      await frame({ ...host, status: 'succeeded', duration_ms: 201 });
+      expect(tools()[0].text()).toMatch(/成功.*201 ms/);
+      await frame({ type: 'delta', text: '正在' });
+      await frame({ type: 'delta', text: '写入中文答复' });
+      expect(wrapper.text()).toContain('正在写入中文答复');
+      await frame({ type: 'message', message: answer });
+      expect(wrapper.text()).not.toContain('写入中文答复');
+      expect(wrapper.text().match(/已复核：磁盘正常/g)).toHaveLength(1);
+      expect(tools()).toHaveLength(0);
+      expect(request).toHaveBeenCalledOnce();
+      expect(new Headers(request.mock.calls[0][1].headers).get('Accept')).toBe('application/x-ndjson');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('leaves a failed stream editable and never posts the same request again', async () => {
+    vi.spyOn(api, 'getCopilotSession').mockResolvedValue(session);
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    const { request, input, frame } = replyStream();
+    try {
+      await ask(wrapper, '看一下');
+      await frame({ type: 'delta', text: '不完整的回复' });
+      input.close();
+      await flushPromises();
+      expect(wrapper.text()).toContain('未确认发送结果');
+      expect(wrapper.text()).not.toContain('不完整的回复');
+      expect(wrapper.get<HTMLInputElement>(chatInput).element.value).toBe('看一下');
+      expect(request).toHaveBeenCalledOnce();
+    } finally { wrapper.unmount(); }
+  });
+
+  it('detaches the stream on a session switch and clears unfinished text', async () => {
+    vi.spyOn(api, 'getCopilotSession').mockImplementation(async id => ({ ...session, id }));
+    const { wrapper, router } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    const { cancel, frame } = replyStream();
+    try {
+      await ask(wrapper, '看看进程');
+      await frame({ type: 'delta', text: '旧主机的回答' });
+      expect(wrapper.text()).toContain('旧主机的回答');
+      await router.push('/workbench?mode=copilot&sessionId=s2');
+      await flushPromises();
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(wrapper.text()).not.toContain('旧主机的回答');
+      expect(wrapper.text()).not.toContain('未确认发送结果');
+    } finally { wrapper.unmount(); }
+  });
+
+  it('preserves transient rows beyond the log frame size without fetching a second answer', async () => {
+    const large = reply('large', '大'.repeat(24000));
+    const { frame, request } = replyStream();
+    const result = api.sendCopilotMessage('s1', { content: '查询记录' }, { onEvent: vi.fn(), signal: new AbortController().signal });
+    await frame({ type: 'message', message: large });
+    expect(await result).toEqual(large);
+    expect(request).toHaveBeenCalledOnce();
+  });
+});
+
 beforeEach(() => {
   setActivePinia(createPinia());
   vi.spyOn(api, 'listApps').mockResolvedValue([]);
@@ -150,12 +246,12 @@ describe('copilot Kubernetes scope', () => {
       expect(api.sendCopilotMessage).not.toHaveBeenCalled();
       await ask(wrapper, '检查 Pod');
       expect(api.createCopilotSession).toHaveBeenCalledWith(expect.objectContaining(target));
-      expect(api.sendCopilotMessage).toHaveBeenCalledWith('s1', expect.objectContaining({ ...target, content: '检查 Pod' }));
+      expect(api.sendCopilotMessage).toHaveBeenCalledWith('s1', expect.objectContaining({ ...target, content: '检查 Pod' }), expect.anything());
       expect(router.currentRoute.value.query.sessionId).toBe('s1');
       expect(wrapper.text()).toContain('orders');
       await wrapper.get('button[aria-label="综合排查"]').trigger('click');
       await ask(wrapper, '联合检查');
-      expect(api.sendCopilotMessage).toHaveBeenLastCalledWith('s1', expect.objectContaining({ ...target, mode: 'investigate' }));
+      expect(api.sendCopilotMessage).toHaveBeenLastCalledWith('s1', expect.objectContaining({ ...target, mode: 'investigate' }), expect.anything());
       expect(api.createCopilotSession).toHaveBeenCalledTimes(1);
     } finally { wrapper.unmount(); }
   });
@@ -241,7 +337,7 @@ describe('copilot Kubernetes scope', () => {
       await flushPromises();
       if (allowed) {
         expect(api.sendCopilotMessage).toHaveBeenCalledOnce();
-        expect(api.sendCopilotMessage).toHaveBeenCalledWith('s1', expect.objectContaining({ ...target, resume_id: 'user' }));
+        expect(api.sendCopilotMessage).toHaveBeenCalledWith('s1', expect.objectContaining({ ...target, resume_id: 'user' }), expect.anything());
       } else {
         expect(api.sendCopilotMessage).not.toHaveBeenCalled();
         expect(wrapper.text()).toContain('无法确认集群');
@@ -299,7 +395,7 @@ describe('copilot read-only database scope', () => {
     try {
       await wrapper.get('button[aria-label="本机项目分析"]').trigger('click');
       await flushPromises();
-      expect(send).toHaveBeenCalledWith('s1', expect.objectContaining({ mode: 'project', content: '分析本机 senvt-agent 项目源码' }));
+      expect(send).toHaveBeenCalledWith('s1', expect.objectContaining({ mode: 'project', content: '分析本机 senvt-agent 项目源码' }), expect.anything());
       expect(send.mock.calls[0][1].database_id).toBeUndefined();
     } finally { wrapper.unmount(); }
   });
@@ -421,7 +517,7 @@ describe('copilot read-only database scope', () => {
       await ask(wrapper, 'api');
       expect(send).toHaveBeenCalledWith('s1', expect.objectContaining({
         request_id: expect.any(String), content: 'api', clarification_id: 'ask',
-      }));
+      }), expect.anything());
     } finally { wrapper.unmount(); }
   });
 
@@ -445,7 +541,7 @@ describe('copilot read-only database scope', () => {
       await wrapper.get('input[aria-label="参考历史工具"]').setValue(true);
       await wrapper.get('button[aria-label="继续排查"]').trigger('click');
       await flushPromises();
-      expect(send).toHaveBeenCalledWith('s1', expect.objectContaining({ mode: 'investigate', resume_id: 'retry', style: 'brief', remember: true }));
+      expect(send).toHaveBeenCalledWith('s1', expect.objectContaining({ mode: 'investigate', resume_id: 'retry', style: 'brief', remember: true }), expect.anything());
       expect(localStorage.getItem('senvt.copilot.style')).toBe('brief');
     } finally {
       wrapper.unmount();
@@ -467,7 +563,7 @@ describe('copilot read-only database scope', () => {
       await databaseSelect(wrapper).setValue('cache');
       expect(wrapper.text()).toContain('不读取业务行');
       await ask(wrapper, '检查缓存');
-      expect(send).toHaveBeenCalledWith('s1', { mode: 'investigate', database_id: 'cache', content: '检查缓存', host_id: 'h1', app_id: null, request_id: expect.any(String) });
+      expect(send).toHaveBeenCalledWith('s1', { mode: 'investigate', database_id: 'cache', content: '检查缓存', host_id: 'h1', app_id: null, request_id: expect.any(String) }, expect.anything());
       await toggle.trigger('click');
       expect(databaseSelect(wrapper).props('modelValue')).toBe('');
       expect(databaseOptions(wrapper).map(o => o.value)).not.toContain('cache');
@@ -516,13 +612,13 @@ describe('copilot read-only database scope', () => {
       const target = { host_id: 'h1', app_id: 'a1' };
       expect(create).toHaveBeenCalledWith({ title: '新运维对话', ...target });
       expect(router.currentRoute.value.query).toEqual({ mode: 'copilot', sessionId: 's1' });
-      expect(send).toHaveBeenNthCalledWith(1, 's1', { content: '最新记录', ...target, database_id: 'db1' });
+      expect(send).toHaveBeenNthCalledWith(1, 's1', { content: '最新记录', ...target, database_id: 'db1' }, expect.anything());
       expect(wrapper.get('td').text()).toBe('第一条');
       await ask(wrapper, '再查一次');
-      expect(send).toHaveBeenNthCalledWith(2, 's1', { content: '再查一次', ...target, database_id: 'db1' });
+      expect(send).toHaveBeenNthCalledWith(2, 's1', { content: '再查一次', ...target, database_id: 'db1' }, expect.anything());
       await wrapper.get('button[aria-label="清除数据库"]').trigger('click');
       await ask(wrapper, '查看日志');
-      expect(send).toHaveBeenNthCalledWith(3, 's1', { content: '查看日志', ...target });
+      expect(send).toHaveBeenNthCalledWith(3, 's1', { content: '查看日志', ...target }, expect.anything());
       const messages = wrapper.findAll('[data-testid="copilot-message"]');
       expect(messages.map(item => item.findAll('td').map(cell => cell.text()))).toEqual([['第一条'], ['第二条'], []]);
       await databaseSelect(wrapper).setValue('db1');
@@ -617,7 +713,7 @@ describe('copilot read-only database scope', () => {
       expect(send).not.toHaveBeenCalled();
       expect(selector.props('modelValue')).toBe('db1');
       await ask(wrapper, '计数');
-      expect(send).toHaveBeenCalledWith('s2', { content: '计数', database_id: 'db1', host_id: 'h1', app_id: null });
+      expect(send).toHaveBeenCalledWith('s2', { content: '计数', database_id: 'db1', host_id: 'h1', app_id: null }, expect.anything());
       expect(selector.props('modelValue')).toBe('');
     } finally { wrapper.unmount(); }
   });
@@ -672,7 +768,7 @@ describe('copilot read-only database scope', () => {
         await ask(wrapper, '查看表');
         expect(send).toHaveBeenNthCalledWith(index + 1, 's1', {
           content: '查看表', host_id: 'h1', app_id: null, database_id: 'db1', database_name: name,
-        });
+        }, expect.anything());
         expect(select.props('modelValue')).toBe(options[index].value);
       }
       vi.mocked(api.listDatabases).mockResolvedValue([{ ...shared, available_databases: ['shop'] }]);
@@ -749,7 +845,7 @@ describe('copilot read-only database scope', () => {
     try {
       await databaseSelect(wrapper).setValue('db1');
       await ask(wrapper, '查订单');
-      expect(send).toHaveBeenCalledWith('s1', { content: '查订单', host_id: null, app_id: null, database_id: 'db1' });
+      expect(send).toHaveBeenCalledWith('s1', { content: '查订单', host_id: null, app_id: null, database_id: 'db1' }, expect.anything());
     } finally { wrapper.unmount(); }
   });
 
@@ -784,7 +880,7 @@ describe('copilot read-only database scope', () => {
       expect(wrapper.text()).toContain('数据库列表加载失败');
       await ask(wrapper, '查看内存');
       expect(send).toHaveBeenCalledTimes(2);
-      expect(send).toHaveBeenLastCalledWith('s1', { content: '查看内存', host_id: 'h1', app_id: null });
+      expect(send).toHaveBeenLastCalledWith('s1', { content: '查看内存', host_id: 'h1', app_id: null }, expect.anything());
       await wrapper.get('button[aria-label="重试加载数据库"]').trigger('click');
       await flushPromises();
       expect(wrapper.text()).toContain('暂无可用数据库');
@@ -1237,8 +1333,8 @@ describe('workbench selection and resumption', () => {
         await flushPromises();
       }
       expect(create).toHaveBeenCalledOnce();
-      expect(send).toHaveBeenNthCalledWith(1, 's2', { content: '检查可用空间', app_id: null, host_id: null });
-      expect(send).toHaveBeenNthCalledWith(2, 's2', { content: '按目录汇总', app_id: null, host_id: null });
+      expect(send).toHaveBeenNthCalledWith(1, 's2', { content: '检查可用空间', app_id: null, host_id: null }, expect.anything());
+      expect(send).toHaveBeenNthCalledWith(2, 's2', { content: '按目录汇总', app_id: null, host_id: null }, expect.anything());
     } finally { wrapper.unmount(); }
   });
 

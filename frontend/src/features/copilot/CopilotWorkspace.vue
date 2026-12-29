@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch, type DirectiveBinding } from 'vue';
+import { computed, nextTick, ref, shallowRef, watch, type DirectiveBinding } from 'vue';
 import { connectionLabel, engines } from '../databases/api';
 import { localTime } from '../incidents/labels';
 import { useTargets } from '../incidents/useTargets';
@@ -7,6 +7,7 @@ import { useConversation, type ChatLink } from './useConversation';
 import { toolCounts } from './toolRuns';
 import type { MemorySource } from './types';
 import CopilotMessage from './CopilotMessage.vue';
+import LiveReply from './LiveReply.vue';
 import MemoryDialog from './MemoryDialog.vue';
 import AppIcon from '../../shared/AppIcon.vue';
 
@@ -15,7 +16,7 @@ const emit = defineEmits<{ select: [id: string, replace?: boolean] }>();
 const { apps, hosts, errors, load, loading: loadingTargets } = useTargets(false);
 const {
   sessions, active, draft, hostId, appId, clusterId, namespace, clusterName, clusterMode, clusterError, databaseKey, databases, selectedDatabase, databaseState, databaseNotice, loadDatabases,
-  listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession, investigate,
+  listError, error, listing, loading, failedId, deleting, sending, deciding, busy, requiresNewSession, investigate, live,
   loadList, open, newChat, remove, send, decide, style, remember, progress, stopping, disconnected, stopInvestigation,
 } = useConversation(props, (id, replace) => emit('select', id, replace));
 const containerName = computed(() => {
@@ -67,6 +68,13 @@ function invalidateReference(id: string) {
 }
 const historyAction = computed(() => historyOpen.value ? '收起历史对话' : '展开历史对话');
 const scrollArea = ref<HTMLElement>();
+// Check the pre-render position so reading older messages doesn't fight the stream.
+watch([() => live.value?.text, () => live.value?.tools.size, () => live.value?.stage, progress], async () => {
+  const area = scrollArea.value;
+  if (!area || !live.value || area.scrollHeight - area.clientHeight - area.scrollTop > 48) return;
+  await nextTick();
+  if (area === scrollArea.value && live.value) area.scrollTop = area.scrollHeight;
+});
 const now = ref(Date.now());
 watch(() => active.value?.messages.map((message) => message.proposed_ticket?.status), (_, __, cleanup) => {
   let timer: number | undefined;
@@ -305,9 +313,10 @@ function submit(event?: KeyboardEvent) {
           @remember="memory = { source: $event }" @reference="memory = { referenceId: $event }" />
         <p v-if="reviewId && !reviewTarget && !loading && !failedId" role="status" class="muted text-sm">未找到指定回复，可在当前对话中查看其他消息。</p>
         <p v-if="sending" class="user-message">{{ draft }}</p>
+        <LiveReply v-if="live" :reply="live" />
         <div v-if="progress" class="flex flex-wrap items-center gap-2 text-sm" role="status">
           <span v-if="progress.total">已核实 {{ progress.verified }} / {{ progress.total }}</span>
-          <span v-else>正在制定排查计划…</span>
+          <span v-else-if="!live">正在制定排查计划…</span>
           <span v-if="disconnected" class="muted">进度暂时不可用，正在重连…</span>
           <span v-else-if="progress.can_resume && !stopping" class="muted">排查进度已超过 3 分钟未更新。</span>
           <span v-if="stopping" class="muted">本批结束后{{ stopping === 'pause' ? '暂停' : '取消' }}</span>
@@ -316,7 +325,7 @@ function submit(event?: KeyboardEvent) {
             <button type="button" class="mode" aria-label="取消排查" @click="stopInvestigation('cancel')">取消排查</button>
           </template>
         </div>
-        <p v-else-if="sending || deciding || (loading && active)" class="muted text-sm" role="status">
+        <p v-else-if="!live && (sending || deciding || (loading && active))" class="muted text-sm" role="status">
           {{ sending ? '正在等待回复…' : deciding ? '正在提交决定，请勿重复操作…' : '正在同步消息…' }}
         </p>
       </div>

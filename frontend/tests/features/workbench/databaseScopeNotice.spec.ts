@@ -147,7 +147,7 @@ describe('copilot read-only database selection notices', () => {
       await ask(wrapper, '查看 users 表最新 10 条');
       expect(send).toHaveBeenCalledWith('s1', {
         content: '查看 users 表最新 10 条', host_id: 'h1', app_id: null, database_id: 'db1',
-      });
+      }, expect.anything());
     } finally { wrapper.unmount(); }
   });
 
@@ -168,7 +168,7 @@ describe('copilot read-only database selection notices', () => {
       await ask(wrapper, '按 id 倒序取 10 条');
       expect(send).toHaveBeenCalledWith('s1', expect.objectContaining({
         clarification_id: 'ask-db', content: '按 id 倒序取 10 条',
-      }));
+      }), expect.anything());
     } finally { wrapper.unmount(); }
   });
 });

@@ -83,6 +83,10 @@ function stepStatus(role: string) {
         <li v-for="(step, index) in message.task.steps" :key="step.role">
           {{ index + 1 }}. {{ step.objective }}
           <span class="muted"> · {{ stepStatus(step.role) }}</span>
+          <div v-for="(obs, i) in message.task.observations.filter(item => item.role === step.role && item.duration_ms)"
+            :key="i" class="muted ml-4 text-xs">
+            <code>{{ obs.tool_name }}</code> · {{ obs.succeeded ? '成功' : '失败' }} · {{ formatDuration(obs.duration_ms) }}
+          </div>
         </li>
       </ol>
     </details>

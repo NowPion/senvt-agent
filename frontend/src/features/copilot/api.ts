@@ -1,4 +1,5 @@
 import { request, requestVoid } from '../../shared/api/http';
+import { receiveReply, type StreamOptions } from './replyStream';
 import type { EvaluationDays, EvaluationResponse } from '../evaluation/types';
 import type { ProposedTicketRead, CopilotSessionRead, CopilotMessageRead, CopilotSessionDetailRead, FeedbackValue, InvestigationProgress, MemoryInput, MemoryItem, ReviewCaseStatus } from './types';
 
@@ -41,7 +42,7 @@ export const copilotApi = {
     requestVoid(`/api/v1/copilot/sessions/${id}/messages/${messageId}/control`, {
       method: 'POST', body: JSON.stringify({ action }),
     }),
-  sendCopilotMessage: (sessionId: string, payload: {
+  sendCopilotMessage: async (sessionId: string, payload: {
     request_id?: string;
     content: string;
     host_id?: string | null;
@@ -55,11 +56,13 @@ export const copilotApi = {
     resume_id?: string;
     style?: 'brief' | 'detailed' | 'default';
     remember?: boolean;
-  }) =>
-    request<CopilotMessageRead>(`/api/v1/copilot/sessions/${sessionId}/messages`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }, stream: StreamOptions) => {
+    const response = await fetch(`/api/v1/copilot/sessions/${sessionId}/messages`, {
+      method: 'POST', signal: stream.signal, body: JSON.stringify(payload),
+      headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+    });
+    return receiveReply(response, sessionId, stream);
+  },
   approveCopilotTicket: (sessionId: string, ticketId: string, approver = 'operator') =>
     request<CopilotMessageRead>(`/api/v1/copilot/sessions/${sessionId}/tickets/${ticketId}/approve`, {
       method: 'POST',

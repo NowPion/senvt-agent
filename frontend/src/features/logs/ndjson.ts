@@ -2,6 +2,7 @@
 // chunk: a chunk can contain many records or just part of one multibyte character.
 export async function readNdjson<T>(
   body: ReadableStream<Uint8Array>, signal: AbortSignal, onFrame: (frame: T) => boolean,
+  maxRecordBytes = 65536,
 ): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -29,7 +30,7 @@ export async function readNdjson<T>(
         const newline = value.indexOf(10, start);
         const end = newline < 0 ? value.length : newline;
         bytes += end - start;
-        if (bytes > 65536) throw new Error('日志行超出限制');
+        if (bytes > maxRecordBytes) throw new Error('单条流式记录超出限制');
         pending += decoder.decode(value.subarray(start, end), { stream: newline < 0 });
         if (newline < 0) break;
         if (pending.trim() && onFrame(JSON.parse(pending))) return;
