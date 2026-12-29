@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.excerpts import excerpt
 from app.agents.state import SpecialistEvidence
 from app.assets.models import AssetDatasource
 from app.deployments.models import Application
@@ -129,7 +130,7 @@ def evidence_json(privacy: ModelContext, facts: dict) -> str:
                         findings.append(prefix + sep + replay.output(name, output))
                     else:
                         findings.append(privacy.text(finding))
-                projected.update(findings=findings, output_preview='\n'.join(findings)[:1200])
+                projected.update(findings=findings, output_preview=excerpt('\n'.join(findings), 1200))
             else:
                 projected = privacy.data(row, protocol=True)
             data[key].append(projected)
@@ -330,7 +331,7 @@ async def execute_bounded_tool_loop(
         if ok and output:
             if name not in used_tools:
                 used_tools.append(name)
-            collected_outputs.append(f'[{name}] {output[:400]}')
+            collected_outputs.append(f'[{name}] {excerpt(output, 400)}')
 
     def rejected(name):
         if observe:
@@ -356,11 +357,11 @@ async def execute_bounded_tool_loop(
                                   duration_ms=max(1, int((time.perf_counter() - started) * 1000)))
 
     # The dispatcher and the measured outputs own provenance, not the summarizer.
-    findings = collected_outputs[:5]
     return SpecialistEvidence(
-        agent_role=role_label, tool_name=', '.join(used_tools), findings=findings,
+        agent_role=role_label, tool_name=', '.join(used_tools), findings=collected_outputs,
         summary=summary[:600] or f'{role_label} 采集到 {len(collected_outputs)} 项只读结果，模型未能完成总结。',
-        output_preview='\n'.join(findings)[:1200], duration_ms=max(1, int((time.perf_counter() - started) * 1000)),
+        output_preview=excerpt('\n'.join(collected_outputs), 1200),
+        duration_ms=max(1, int((time.perf_counter() - started) * 1000)),
     )
 
 

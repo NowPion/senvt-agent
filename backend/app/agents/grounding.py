@@ -1,6 +1,7 @@
 """Facts the planner can cite. IDs are positions in the incident's append-only observations."""
 from datetime import datetime
 
+from app.agents.excerpts import excerpt
 from app.security.vault import scrub_sensitive_text
 
 
@@ -25,7 +26,7 @@ def citations(facts: dict[int, dict], refs: list[int]) -> list[str]:
     result = []
     for key in refs:
         row = facts[key]
-        detail = scrub_sensitive_text('；'.join(row['findings']))[:400]
+        detail = excerpt(scrub_sensitive_text('；'.join(row['findings'])), 400)
         result.append(f'[{key}] {row["agent_role"]}：{detail}')
     return result
 

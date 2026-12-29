@@ -220,6 +220,30 @@ async def test_expert_uses_the_tool_loops_final_answer_without_a_second_summary(
     assert result.findings == ['[disk] disk=94%']
 
 
+async def test_late_anomaly_survives_expert_handoff_preview_and_citation():
+    from app.agents.grounding import citations, observations
+
+    async def probe(index: int):
+        normal = ''.join(f'worker {i} ok\n' for i in range(65))
+        return normal + ('OOMKilled\n' if index == 6 else '') + normal
+
+    class Reader:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            if messages[-1].type == 'tool':
+                return AIMessage(content='发现异常，待复核')
+            return AIMessage(content='', tool_calls=[dict(name='probe', args=dict(index=i), id=str(i)) for i in range(7)])
+
+    evidence = await execute_bounded_tool_loop(llm=Reader(), system_prompt='', user_payload={}, tools=[
+        StructuredTool.from_function(name='probe', description='test', coroutine=probe)])
+    facts = observations({'evidences': [evidence.model_dump()]})
+    assert 'OOMKilled' in evidence.findings[-1]
+    assert 'OOMKilled' in evidence.output_preview and len(evidence.output_preview) <= 1200
+    assert 'OOMKilled' in citations(facts, [1])[0]
+
+
 async def test_failed_calls_not_credited_when_sibling_succeeds():
     async def probe():
         return 'disk=40%'

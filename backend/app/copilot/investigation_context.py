@@ -1,8 +1,7 @@
 """Fit projected investigation facts without clipping the JSON or renumbering evidence."""
-from itertools import groupby
 import json
-import re
 
+from app.agents.excerpts import excerpt
 from app.agents.tools import evidence_json
 from app.gateway.policy import sanitize_and_wrap_tool_output
 from app.security.model_context import ModelContext
@@ -10,40 +9,8 @@ from app.security.model_context import ModelContext
 
 _LIMIT = 24_000
 _FRAME_BYTES = len(sanitize_and_wrap_tool_output('').encode())
-_ALERT = re.compile(r'\b(?:error|fatal|panic|fail(?:ed|ure)?|timeout|exception|denied|warn(?:ing)?|[45]\d\d)\b'
-                    r'|异常|失败|错误|超时|告警|未核实', re.I)
 # The wrapper splits lines, including these characters that JSON leaves unescaped.
 _LINE_BREAKS = str.maketrans({'\x85': r'\u0085', '\u2028': r'\u2028', '\u2029': r'\u2029'})
-
-
-def excerpt(text: str, limit: int) -> str:
-    """Keep the start, recent state and windows around the first and last anomalies."""
-    if len(text) <= limit:
-        return text
-    lines = []
-    for line, group in groupby(text.split('\n')):
-        count = sum(1 for _ in group)
-        lines.append(line if count == 1 else f'{line} [×{count}]')
-    text = '\n'.join(lines)
-    if len(text) <= limit:
-        return text
-    centers = [0]
-    for match in _ALERT.finditer(text):
-        if len(centers) == 3:
-            centers.pop()
-        centers.append(match.start())
-    centers.append(len(text))
-    gap = '\n…\n'
-    width = (limit - (len(centers) - 1) * len(gap)) // len(centers)
-    windows = []
-    end = 0
-    for center in centers:
-        start = min(max(0, center - width // 2), len(text) - width)
-        if start > end:
-            windows.append(gap)
-        windows.append(text[max(start, end):start + width])
-        end = start + width
-    return ''.join(windows)
 
 
 def _encode(value) -> str:

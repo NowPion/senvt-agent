@@ -8,11 +8,12 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from openai import OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
+from app.agents.excerpts import excerpt
 from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
 from app.agents.tools import invoke_structured, run_tools
 from app.copilot.catalog import Catalog, LABELS, Role
 from app.copilot.clarification import Clarification, ask_user
-from app.copilot.investigation_context import excerpt, investigation_context
+from app.copilot.investigation_context import investigation_context
 from app.copilot.kubernetes import diagnostic_error, nodes_unverified, partial_cluster_reply
 from app.db import utcnow
 from app.security.model_context import ModelContext, NO_HOST

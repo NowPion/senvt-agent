@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.backends import AgentBackends, build_default_backends, recovery_verifier
+from app.agents.excerpts import excerpt
 from app.agents.state import ApprovalResumeInput, DiagnosisGraphState, RCAReport, RemediationProposal, SpecialistEvidence
 from app.agents.tools import ROLE_LABELS
 from app.agents.usage import TokenMeter, measure_tokens
@@ -302,7 +303,7 @@ class DiagnosisRunner:
                     agent_role=ROLE_LABELS.get(role, evidence.agent_role),
                     tool_name=evidence.tool_name,
                     summary=evidence.summary,
-                    output_preview=evidence.output_preview or '\n'.join(evidence.findings[:5]),
+                    output_preview=evidence.output_preview or excerpt('\n'.join(evidence.findings), 1200),
                     duration_ms=evidence.duration_ms or elapsed_ms,
                     usage=usage,
                 )
