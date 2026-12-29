@@ -160,6 +160,30 @@ async def test_expert_pairs_malformed_calls_without_echoing_arguments_or_replayi
     assert 'private-marker' not in str(messages_seen)
 
 
+async def test_expert_uses_the_tool_loops_final_answer_without_a_second_summary():
+    async def disk():
+        return 'disk=94%'
+
+    class Reader:
+        def __init__(self):
+            self.requests = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.requests += 1
+            if messages[-1].type == 'tool':
+                return AIMessage(content='根分区已使用 94%，需要核实增长趋势。')
+            return AIMessage(content='', tool_calls=[dict(name='disk', args={}, id='read')])
+
+    model = Reader()
+    result = await execute_bounded_tool_loop(llm=model, tools=[StructuredTool.from_function(
+        name='disk', description='test', coroutine=disk)], system_prompt='', user_payload={})
+    assert model.requests == 2 and '根分区已使用 94%' in result.summary
+    assert result.findings == ['[disk] disk=94%']
+
+
 async def test_failed_calls_not_credited_when_sibling_succeeds():
     async def probe():
         return 'disk=40%'

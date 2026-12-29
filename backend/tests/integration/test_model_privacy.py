@@ -138,7 +138,6 @@ async def test_prometheus_resolves_only_exact_instance_matchers_locally(rig, db_
     local = f'up{{job="api", instance = "{endpoint}:9100"}}' + suffix
     model.answers = [call('execute_range_query', query=query_text, step='60s'), AIMessage(content='采样成功')]
     if mode == 'diagnosis':
-        model.answers.append(dict(agent_role='prometheus', tool_name='metrics', summary='目标可用'))
         backend = ModelBackend(model, rig.session_factory, service.mcp_registry, rig.tools, 2)
         evidence = await backend.specialist('prometheus', dict(host_id=str(host.id), title=request))
         assert request in evidence.output_preview

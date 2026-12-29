@@ -332,47 +332,29 @@ async def execute_bounded_tool_loop(
         if observe:
             observe(name, False, '工具请求未执行', 0)
 
+    summary = ''
     if tools:
-        await run_tools(llm=llm, messages=messages, tools=tools, budget=max_tool_calls,
-                        record=record, rejected=rejected, privacy=privacy, invoke=invoke,
-                        prometheus_tools=tools if prometheus else ())
+        summary = await run_tools(llm=llm, messages=messages, tools=tools, budget=max_tool_calls,
+                                  record=record, rejected=rejected, privacy=privacy, invoke=invoke,
+                                  prometheus_tools=tools if prometheus else ())
 
     if not collected_outputs:
         return SpecialistEvidence(agent_role=role_label, tool_name=', '.join(used_tools) or 'readonly_inspect',
                                   summary='未获取有效的只读检查结果，请核对目标、权限和工具状态。',
                                   duration_ms=max(1, int((time.perf_counter() - started) * 1000)))
 
-    messages.append(
-        HumanMessage(
-            content='请基于以上已核实的工具采集证据，全部使用简体中文总结发现并输出 SpecialistEvidence。'
-        )
-    )
-
-    def _fallback_evidence(raw_text: str) -> SpecialistEvidence:
-        summary_text = f'{role_label} 采集到 {len(collected_outputs)} 项只读结果，模型未能完成总结。'
-        findings = collected_outputs[:5]
-        return SpecialistEvidence(
-            agent_role=role_label,
-            tool_name=', '.join(used_tools) if used_tools else 'readonly_inspect',
-            summary=summary_text[:600],
-            findings=findings,
-            output_preview='\n'.join(findings)[:1200],
-        )
-
-    evidence = await invoke_structured(
-        llm,
-        SpecialistEvidence,
-        messages,
-        fallback_factory=_fallback_evidence,
-    )
-    elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
+    # Only a budget stop or empty final message needs another inference.
+    if not summary:
+        messages.append(HumanMessage(content='请基于已核实的工具采集证据，用简体中文总结发现并输出 SpecialistEvidence。'))
+        result = await invoke_structured(llm, SpecialistEvidence, messages, fallback_factory=lambda _: None)
+        summary = result.summary if result else ''
     # The dispatcher and the measured outputs own provenance, not the summarizer.
-    evidence.agent_role = role_label
-    evidence.tool_name = ', '.join(used_tools)
-    evidence.findings = collected_outputs[:5]
-    evidence.output_preview = '\n'.join(evidence.findings)[:1200]
-    evidence.duration_ms = elapsed_ms
-    return evidence
+    findings = collected_outputs[:5]
+    return SpecialistEvidence(
+        agent_role=role_label, tool_name=', '.join(used_tools), findings=findings,
+        summary=summary[:600] or f'{role_label} 采集到 {len(collected_outputs)} 项只读结果，模型未能完成总结。',
+        output_preview='\n'.join(findings)[:1200], duration_ms=max(1, int((time.perf_counter() - started) * 1000)),
+    )
 
 
 async def resolve_incident_datasource(
