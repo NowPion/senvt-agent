@@ -34,3 +34,4 @@ class AppContainer:
     notifier_service: AlertNotifierService
     prober_service: HealthProberService
     running_releases: set[asyncio.Task[None]] = field(default_factory=set, repr=False)
+    running_turns: set[asyncio.Task[None]] = field(default_factory=set, repr=False)

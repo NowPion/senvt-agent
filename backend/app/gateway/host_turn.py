@@ -31,7 +31,9 @@ class RemoteExitError(RuntimeError):
 
 
 class TurnRejected(RuntimeError):
-    pass
+    def __init__(self, reason: str, *, blocked: bool = False):
+        super().__init__(reason)
+        self.blocked = blocked
 
 
 def _failure(exc, stage) -> tuple[FailureKind, str]:
@@ -114,7 +116,7 @@ class HostReadTurn(AsyncExitStack):
                     self._failed.add(key)
                 self.failure_kind = kind
                 if kind in NOT_EXECUTED:
-                    raise TurnRejected(str(failure)) from None
+                    raise TurnRejected(str(failure), blocked=True) from None
                 raise failure from None
             if name == 'docker_logs_stats' and type(tail) is int:
                 self._logs[key] = tail

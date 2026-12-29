@@ -1771,7 +1771,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SendCopilotMessageRequest"
+                  "$ref": "#/components/schemas/SendCopilotMessageRequest"
               }
             }
           }
@@ -1783,6 +1783,11 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CopilotMessageRead"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }

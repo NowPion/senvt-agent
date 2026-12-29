@@ -9,6 +9,7 @@ from openai import OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from app.agents.excerpts import excerpt
+from app.agents.live import TurnStream
 from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
 from app.agents.tools import invoke_structured, run_tools
 from app.copilot.catalog import Catalog, LABELS, Role
@@ -166,7 +167,7 @@ async def _ask(llm, schema, instruction, facts, privacy: ModelContext):
 
 
 async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observation], retry: bool,
-                      privacy: ModelContext) -> list[Observation]:
+                      privacy: ModelContext, live: TurnStream | None) -> list[Observation]:
     calls = []
     attempt = 1 + max((o.attempt for o in evidence if o.role == step.role), default=0)
 
@@ -214,7 +215,7 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
                     messages=[SystemMessage(content=prompt), HumanMessage(content=context_json)], privacy=privacy,
                     rejected=lambda name: observe(name, False, '工具请求未执行', 0),
                     replay_args=lambda tool, args: catalog.cluster.audit_args(tool, args) if getattr(catalog, 'cluster', None) else {},
-                    error_text=diagnostic_error, invoke=invoke,
+                    error_text=diagnostic_error, invoke=invoke, live=live, role=LABELS[step.role],
                     prometheus_tools=tools if step.role == 'prometheus' and not getattr(catalog, 'cluster', None) else ())
     except Exception:
         observe(step.role, False, '专家检查未完成，请核对目标、工具和连接。', 0)
@@ -223,13 +224,16 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
     return calls
 
 
-async def _collect(llm, catalog, task, steps, retry, checkpoint, privacy):
+async def _collect(llm, catalog, task, steps, retry, checkpoint, privacy, live):
     pending = list(steps)
+    if live and pending:
+        await live.emit({'type': 'stage', 'stage': 'retry' if retry else 'collect'})
     while pending:
         ready = [step for step in pending if set(step.depends_on) <= task.successful()][:3]
         if not ready:
             break
-        results = await asyncio.gather(*(_specialist(llm, catalog, step, task.observations, retry, privacy) for step in ready))
+        results = await asyncio.gather(*(_specialist(llm, catalog, step, task.observations, retry, privacy, live)
+                                         for step in ready))
         task.observations.extend(obs for batch in results for obs in batch)
         pending = [s for s in pending if s not in ready]
         task.pending = [s.role for s in pending]
@@ -282,7 +286,9 @@ async def _review(llm, catalog, task, available, preferences, final, privacy):
 
 
 async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task | None = None, preferences: str = '',
-                      *, privacy: ModelContext = NO_HOST):
+                      *, privacy: ModelContext = NO_HOST, live: TurnStream | None = None):
+    if live:
+        await live.emit({'type': 'stage', 'stage': 'plan'})
     available = await catalog.available(session)
     if not available:
         return ask_user('要检查哪个目标？请先在上方选择主机、应用或数据库，再发送排查要求。')
@@ -309,8 +315,10 @@ async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task
         async with asyncio.timeout(120):
             completed_rounds = min(len(task.revisions), _MAX_REVISIONS)
             await _collect(llm, catalog, task, [s for s in task.steps if s.role not in task.successful()],
-                           bool(completed_rounds), checkpoint, privacy)
+                           bool(completed_rounds), checkpoint, privacy, live)
             for number in range(completed_rounds, _MAX_REVISIONS + 1):
+                if live:
+                    await live.emit({'type': 'stage', 'stage': 'review'})
                 final = number == _MAX_REVISIONS
                 review = await _review(llm, catalog, task, available, preferences, final, privacy)
                 if (len(task.successful()) == len(task.steps) and
@@ -330,7 +338,7 @@ async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task
                 task.pending = [s.role for s in steps]
                 task.revisions.append(task.pending.copy())
                 await checkpoint(task)
-                await _collect(llm, catalog, task, steps, True, checkpoint, privacy)
+                await _collect(llm, catalog, task, steps, True, checkpoint, privacy, live)
     except TimeoutError:
         review = None
     return task, task.report(review)

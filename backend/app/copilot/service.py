@@ -14,6 +14,7 @@ from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.backends import recovery_verifier
+from app.agents.live import TurnStream
 from app.agents.tools import _unwrap_tool_output, history_summary, model_knowledge, resolve_incident_datasource, run_tools
 from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
 from app.approvals.models import ApprovalTicket, AuditLog, ClusterApprovalTicket
@@ -110,6 +111,7 @@ class CopilotService:
             api_key=api_key,
             model=self.settings.llm_model,
             temperature=0,
+            stream_usage=True,
         )
 
     async def list_sessions(self, session: AsyncSession) -> list[CopilotSessionRead]:
@@ -337,6 +339,7 @@ class CopilotService:
         resume_id: UUID | None = None,
         style: str = 'default',
         remember: bool = False,
+        live: TurnStream | None = None,
     ) -> CopilotMessageRead:
         chat_session = await required(session, CopilotSession, session_id)
         cluster = None
@@ -448,7 +451,7 @@ class CopilotService:
                 catalog.knowledge = knowledge.context(recalled)
             try:
                 privacy = await _model_context(session, chat_session, database) if llm is not None else NO_HOST
-                result = await investigate(session, llm, catalog, checkpoint, previous, preferences, privacy=privacy)
+                result = await investigate(session, llm, catalog, checkpoint, previous, preferences, privacy=privacy, live=live)
                 if isinstance(result, Clarification) and previous:
                     # Ownership already moved. Keep a resumable copy if planning is unavailable.
                     task = previous
@@ -469,7 +472,7 @@ class CopilotService:
             async with AsyncExitStack() as peers, HostReadTurn(chat_session.host_id) as turn:
                 reply_text, question, tool_runs, recalled = await self._chat(
                     session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter, turn,
-                    peers=peers, cluster=cluster)
+                    peers=peers, cluster=cluster, live=live)
 
         if recalled:
             user_msg.tool_runs = [{**context[0], 'memory_versions': knowledge.versions(recalled)}]
@@ -483,7 +486,7 @@ class CopilotService:
             id=reply_id,
             session_id=session_id,
             role='assistant',
-            content=scrub_sensitive_text(reply_text) if cluster else reply_text,
+            content=scrub_sensitive_text(reply_text),
             tool_runs=records,
             proposed_ticket_id=created_ticket_ids[-1] if created_ticket_ids else None,
             duration_ms=total_ms,
@@ -508,7 +511,8 @@ class CopilotService:
         return reply
 
     async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter,
-                    turn: HostReadTurn, peers: AsyncExitStack, cluster: ClusterScope | None = None):
+                    turn: HostReadTurn, peers: AsyncExitStack, cluster: ClusterScope | None = None,
+                    live: TurnStream | None = None):
         recalled = []
         host_env = EnvironmentType.DEV
         host_context_desc = '当前会话未绑定主机。'
@@ -669,6 +673,16 @@ class CopilotService:
                 if database and database.answer and all(run.succeeded for run in tool_runs):
                     return database.answer
 
+            def missing_cluster_evidence():
+                return not any(r.succeeded for r in tool_runs) or any(
+                    not r.succeeded and r.tool_name in {'k8s_overview', 'prometheus_restarts'} for r in tool_runs)
+
+            def preview():
+                if created_ticket_ids or (database and database.clarification):
+                    return False
+                # The cluster policy can override a model verdict, including one made before any tool ran.
+                return not cluster or not (missing_cluster_evidence() or any(nodes_unverified(r.output) for r in tool_runs))
+
             if ambiguous:
                 question = ask_user('你想查看用户资料，还是这些用户的订单记录？', ['用户资料', '订单记录'])
                 last_text = question.question
@@ -678,7 +692,7 @@ class CopilotService:
                     last_text = await run_tools(llm=llm, tools=tools, messages=messages, budget=self.max_tool_calls,
                         interrupt=interrupt, blocked=blocked, record=record, replay_args=replay,
                         error_text=error_text, finished=finished, invoke=invoke, reuse_reads=bool(cluster), privacy=privacy,
-                        prometheus_tools=prometheus_tools)
+                        prometheus_tools=prometheus_tools, live=live, preview=preview)
                 except (OpenAIError, TimeoutError):
                     if created_ticket_ids:
                         last_text = '已生成审批工单，等待确认，尚未执行变更。'
@@ -687,24 +701,21 @@ class CopilotService:
                     else:
                         raise
 
+            summary_stream = live if preview() else None
             if not last_text:
-                last_text = await _summarize(llm, messages, _FINAL_ANSWER)
+                last_text = await _summarize(llm, messages, _FINAL_ANSWER, summary_stream)
 
             if tool_runs and _PROGRESS_ONLY.fullmatch(last_text):
                 # Ask once for the missing conclusion, without replaying tools or approvals.
                 last_text = await _summarize(
-                    llm, messages, f'上一条回复只说明了检查计划。{_FINAL_ANSWER}从已确认的事实开始回答。',
+                    llm, messages, f'上一条回复只说明了检查计划。{_FINAL_ANSWER}从已确认的事实开始回答。', summary_stream,
                 )
                 if _PROGRESS_ONLY.fullmatch(last_text):
                     last_text = ''
 
             if question:
                 reply_text = question.question
-            elif cluster and (
-                not tool_runs
-                or not any(r.succeeded for r in tool_runs)
-                or any(not r.succeeded and r.tool_name in {'k8s_overview', 'prometheus_restarts'} for r in tool_runs)
-            ):
+            elif cluster and missing_cluster_evidence():
                 reply_text = '本轮集群排查未取得完整证据，不能判定正常。请核对目标、权限和采样情况。'
             elif cluster and any(nodes_unverified(r.output) for r in tool_runs):
                 reply_text = partial_cluster_reply([r.output for r in tool_runs if r.succeeded and r.output])
@@ -731,7 +742,8 @@ class CopilotService:
                 for tname in ('docker_ps_inspect', 'host_overview_stats'):
                     t_start = time.perf_counter()
                     try:
-                        out = str(await turn.invoke(tool_map[tname], {}))
+                        tool = tool_map[tname]
+                        out = str(await live.call(tool, {}, turn.invoke) if live else await turn.invoke(tool, {}))
                         ok = True
                     except Exception as exc:
                         out = str(exc)

@@ -141,6 +141,8 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
             finally:
                 # Disconnected streams no longer count as ASGI requests. Keep the database
                 # and mutation locks available until their releases finish verification and audit.
+                if services.running_turns:
+                    await asyncio.gather(*services.running_turns, return_exceptions=True)
                 if services.running_releases:
                     await asyncio.gather(*services.running_releases, return_exceptions=True)
 

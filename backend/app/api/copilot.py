@@ -1,11 +1,12 @@
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.copilot_memory import PrivateCopilotRoute, router as memory_router
+from app.api.copilot_stream import MEDIA_TYPE, stream_reply
 from app.api.deps import get_container, get_session
 from app.runtime.container import AppContainer
 from app.approvals.service import DriftDetectedError, TicketConflictError
@@ -142,29 +143,22 @@ async def control_investigation(session_id: UUID, message_id: UUID, body: Contro
     await request_stop(session, session_id, message_id, body)
 
 
-@router.post('/sessions/{session_id}/messages', response_model=CopilotMessageRead)
+@router.post('/sessions/{session_id}/messages', response_model=CopilotMessageRead,
+             responses={200: {'content': {MEDIA_TYPE: {'schema': {'type': 'string'}}}}})
 async def send_copilot_message(
     session_id: UUID,
     body: SendCopilotMessageRequest,
+    request: Request,
     response: Response,
     session: AsyncSession = Depends(get_session),
     container: AppContainer = Depends(get_container),
 ):
-    response.headers['Cache-Control'] = 'no-store'
+    payload = body.model_dump()
+    if request.headers.get('accept') == MEDIA_TYPE:
+        return stream_reply(container, session_id, payload)
+    response.headers['Vary'] = 'Accept'
     try:
-        return await container.copilot_service.send_message(
-            session,
-            session_id,
-            body.content,
-            host_id=body.host_id,
-            app_id=body.app_id,
-            cluster_id=body.cluster_id,
-            namespace=body.namespace,
-            database_id=body.database_id,
-            database_name=body.database_name,
-            clarification_id=body.clarification_id, request_id=body.request_id,
-            mode=body.mode, resume_id=body.resume_id, style=body.style, remember=body.remember,
-        )
+        return await container.copilot_service.send_message(session, session_id, **payload)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

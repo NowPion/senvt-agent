@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.excerpts import excerpt
+from app.agents.live import TurnStream
 from app.agents.state import SpecialistEvidence
 from app.assets.models import AssetDatasource
 from app.deployments.models import Application
@@ -219,6 +220,7 @@ def _error(call_id, reason):
 
 async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blocked=None, finished=None,
                     replay_args=None, error_text=str, rejected=None, reuse_reads=False, invoke=None,
+                    live: TurnStream | None = None, role: str | None = None, preview=None,
                     privacy: ModelContext = NO_HOST, prometheus_tools: tuple[BaseTool, ...] | list[BaseTool] = ()) -> str:
     """One protocol for chat and specialists. Policies own the scope, audit and stop conditions."""
     registry = {t.name: t for t in tools}
@@ -227,7 +229,10 @@ async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blo
     projection = _ToolReplay(privacy)
     cached: dict[tuple[str, str], str] = {}
     while budget > 0:
-        response = await bound.ainvoke(messages)
+        if live and preview and preview():
+            response = await live.answer(bound, messages)
+        else:
+            response = await bound.ainvoke(messages)
         calls = getattr(response, 'tool_calls', None) or []
         invalid = getattr(response, 'invalid_tool_calls', None) or []
         if not calls and not invalid:
@@ -275,7 +280,10 @@ async def run_tools(*, llm, messages, tools, budget, record, interrupt=None, blo
                 result = _error(cid, f'未知工具：{name}')
             else:
                 try:
-                    raw = await invoke(tool, args) if invoke else await tool.ainvoke(args)
+                    if live:
+                        raw = await live.call(tool, args, invoke, role)
+                    else:
+                        raw = await invoke(tool, args) if invoke else await tool.ainvoke(args)
                     output = _ensure_wrapped_tool_output(str(raw))
                     result = ToolMessage(tool_call_id=cid, content=output)
                 except TurnRejected as exc:
