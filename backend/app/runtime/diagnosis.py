@@ -111,10 +111,14 @@ class DiagnosisDispatcher:
         snapshot = await runner.graph.aget_state(config)
         state = snapshot.values
         same_thread = state.get('incident_id') == str(incident_id)
+        # A live snapshot already projects completed task writes. If the process died
+        # before the next checkpoint, `next` is empty but ainvoke(None) still advances.
+        written = {task.name for task in snapshot.tasks if task.result is not None} if not snapshot.next else set()
         if not ticket and incident.state in _READ_ONLY:
             if not state:
                 return await runner.run_diagnosis(incident_id)
-            if same_thread and snapshot.next and set(snapshot.next) <= _READ_NODES and not state.get('resume_payload'):
+            steps = set(snapshot.next) or written
+            if same_thread and steps and steps <= _READ_NODES and not state.get('resume_payload'):
                 return await runner.continue_diagnosis(incident_id)
             return await _handoff(session, incident_id, _MISMATCH)
 
@@ -123,12 +127,16 @@ class DiagnosisDispatcher:
                    and receipt.get('decision') == ticket.status.value.lower())
         if incident.state in (IncidentState.EXECUTING, IncidentState.VERIFYING) or (ticket and ticket.token_consumed_at):
             if (resumed and ticket.status == TicketStatus.APPROVED and ticket.token_consumed_at
-                    and snapshot.next == ('verifier_node',) and state.get('execution_succeeded')):
+                    and (snapshot.next == ('verifier_node',) or written == {'executor_node'})
+                    and state.get('execution_succeeded')):
                 return await runner.continue_diagnosis(incident_id)
             return await _handoff(session, incident_id, _UNCERTAIN)
         if not ticket or not same_thread or ticket.status == TicketStatus.EXPIRED:
             return await _handoff(session, incident_id, _MISMATCH)
-        if resumed and ticket.status == TicketStatus.REJECTED and snapshot.next == ('remediation_planner_node',):
+        gate_written = (written == {'hitl_gate_node'} and len(snapshot.tasks) == 1
+                        and snapshot.tasks[0].result.get('resume_payload') == receipt)
+        if (resumed and ticket.status == TicketStatus.REJECTED
+                and (snapshot.next == ('remediation_planner_node',) or gate_written)):
             return await runner.continue_diagnosis(incident_id)
         if incident.state != IncidentState.AWAITING_APPROVAL:
             return await _handoff(session, incident_id, _MISMATCH)
@@ -151,9 +159,9 @@ class DiagnosisDispatcher:
         if (state.get('pending_ticket_id') != str(ticket.id)
                 or (state.get('proposal') or {}).get('action') != ticket.action_payload):
             return await _handoff(session, incident_id, _MISMATCH)
-        if resumed and token and snapshot.next == ('executor_node',):
+        if resumed and token and (snapshot.next == ('executor_node',) or gate_written):
             return await runner.continue_diagnosis(incident_id, token=token)
-        if snapshot.next != ('hitl_gate_node',):
+        if snapshot.next != ('hitl_gate_node',) and written != {'remediation_planner_node'}:
             return await _handoff(session, incident_id, _MISMATCH)
         if not snapshot.interrupts:
             await runner.continue_diagnosis(incident_id)

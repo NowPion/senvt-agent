@@ -193,6 +193,40 @@ async def test_committed_approval_recovers_once_without_storing_the_execution_to
         assert token.signature not in repr(snapshot)
 
 
+@pytest.mark.parametrize('decision', ['approved', 'rejected'])
+async def test_gate_writes_survive_crash_before_the_next_checkpoint(restart, db_session, decision):
+    first = restart().state.container
+    incident, ticket = await awaiting(first, db_session)
+    config = {'configurable': {'thread_id': str(incident.id)}}
+    graph = first.diagnosis_runner.graph
+    data = {'decision': decision, 'ticket_id': str(ticket.id)}
+    if decision == 'approved':
+        await first.approval_service.approve_ticket(db_session, ticket.id, 'alice')
+        stop = 'executor_node'
+    else:
+        data['rejection_guidance'] = '请改用备用方案'
+        await first.approval_service.reject_ticket(db_session, ticket.id, 'alice', data['rejection_guidance'])
+        stop = 'remediation_planner_node'
+    await graph.ainvoke(Command(resume=data), config=config, interrupt_before=[stop])
+    # Simulate the missing checkpoint in this test's schema, leaving real persisted task writes intact.
+    latest = await graph.aget_state(config)
+    assert latest.next == (stop,)
+    await db_session.execute(text('DELETE FROM checkpoints WHERE thread_id=:thread AND checkpoint_id=:checkpoint'),
+                             dict(thread=str(incident.id), checkpoint=latest.config['configurable']['checkpoint_id']))
+    await db_session.commit()
+    snapshot = await graph.aget_state(config)
+    assert not snapshot.next and snapshot.tasks[0].result['resume_payload']['decision'] == decision
+    for _ in range(2):
+        await restart().state.container.diagnosis_dispatch.recover_pending()
+    logs = list(await db_session.scalars(select(AuditLog.ticket_id)))
+    if decision == 'approved':
+        assert logs == [ticket.id]
+    else:
+        assert not logs
+        previous, current = await first.approval_service.list_for_incident(db_session, incident.id)
+        assert previous.id == ticket.id and current.display_command == '请改用备用方案'
+
+
 async def test_crash_immediately_before_grant_consumption_keeps_approval_recoverable(restart, db_session, monkeypatch):
     first = restart().state.container
     incident, ticket = await awaiting(first, db_session)
