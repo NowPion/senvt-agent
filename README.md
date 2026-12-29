@@ -289,6 +289,8 @@ SSH 主机账号和数据库账号分别管理。建议保持 TLS 验证开启�
 
 在 `backend` 目录运行 `uv run --frozen python -m app.evaluation list` 查看合成场景和前置提问。每个场景用独立测试会话，按顺序发送请求，保留最后的助手回复。将目标替换为场景中的合成标识，删掉 `query_results` 明细和敏感信息。用 `--help` 查看 JSON 轨迹契约。
 
+运行 `uv run --frozen python -m app.evaluation list --diagnosis` 查看发布前后 HTTP 503、审批驳回、审批前自愈和执行后未恢复场景。可将脱敏事件详情与对话轨迹放在同一份 `traces` 中评分和比较。该组检查取证、审批与恢复顺序，不评判自由文本的因果推断。需要回放时在仓库根目录运行 `bash backend/scripts/test-docker.sh tests/integration/test_diagnosis_evaluation.py`，使用临时数据库和模拟执行器，不要在真实应用上制造故障。
+
 ```bash
 uv run --frozen python -m app.evaluation score v1.json
 uv run --frozen python -m app.evaluation compare v1.json v2.json --max-slowdown-ms 100

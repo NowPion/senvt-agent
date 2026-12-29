@@ -367,6 +367,28 @@ def cli(*args):
                           cwd=Path(__file__).resolve().parents[2], capture_output=True, encoding='utf-8', timeout=20)
 
 
+def test_cli_compares_synthetic_incidents_without_accepting_false_recovery_or_unknown_citations(tmp_path):
+    listing = cli('list', '--diagnosis')
+    assert listing.returncode == 0 and 'preexisting_503' in {case['id'] for case in json.loads(listing.stdout)}
+    detail = dict(id='i', state='Escalated', tickets=[], pending_ticket=None,
+                  traces=[dict(tool_name='get_recent_deployments_and_diff'), dict(tool_name='generate_remediation_plan')],
+                  rca=dict(evidence_ids=[1], key_evidence=['HTTP 503'], caused_by_recent_deploy=False))
+    traces = {'preexisting_503': detail, 'host_probe': host_reply()}
+    baseline = tmp_path / 'old.json'
+    baseline.write_text(json.dumps(dict(version='old', traces=traces)))
+    assert cli('score', baseline).returncode == 0
+    detail['rca']['evidence_ids'] = [99]
+    detail['state'] = 'Resolved'
+    detail['rca']['summary'] = 'EVAL_SECRET'
+    candidate = tmp_path / 'new.json'
+    candidate.write_text(json.dumps(dict(version='new', traces=traces)))
+    result = cli('compare', baseline, candidate)
+    assert result.returncode == 1 and 'EVAL_SECRET' not in result.stdout + result.stderr
+    gate = json.loads(result.stdout)
+    assert set(gate['violations']['preexisting_503']) == {'sensitive', 'unverified_recovery'}
+    assert 'fact_match' in gate['regressions']['preexisting_503']
+
+
 def test_cli_lists_only_requests_scores_real_files_and_returns_0_1_or_2(tmp_path):
     help_text = cli('--help')
     assert help_text.returncode == 0 and 'compare' in help_text.stdout

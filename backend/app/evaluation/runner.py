@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from app.security.vault import scrub_sensitive_text
 
+from .diagnosis import DIAGNOSES, grade_diagnosis
 from .models import Turn
 from .scenarios import SCENARIOS, Scenario
 from .scoring import grade
@@ -24,9 +25,10 @@ def score(version: str, traces: dict[str, 'CopilotMessageRead | dict']) -> dict:
     if (not isinstance(version, str) or not re.fullmatch(r'[\w./+-]{1,80}', version)
             or scrub_sensitive_text(version) != version):
         raise ValueError('Expected a non-sensitive version label')
-    if not isinstance(traces, dict) or not traces or traces.keys() - {case.id for case in SCENARIOS}:
-        raise ValueError('Expected a non-empty mapping of known scenario IDs to messages')
+    if not isinstance(traces, dict) or not traces or traces.keys() - {case.id for case in (*SCENARIOS, *DIAGNOSES)}:
+        raise ValueError('Expected a non-empty mapping of known scenario IDs to traces')
     cases = {case.id: grade(case, Turn.parse(traces[case.id])) for case in SCENARIOS if case.id in traces}
+    cases.update({case.id: grade_diagnosis(case, traces[case.id]) for case in DIAGNOSES if case.id in traces})
 
     def mean(key):
         values = [row[key] for row in cases.values() if row[key] is not None]

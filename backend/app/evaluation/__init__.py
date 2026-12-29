@@ -1,6 +1,8 @@
-"""Offline, evidence-based evaluation of redacted CopilotMessageRead turns."""
+"""Offline, evidence-based evaluation of redacted Copilot turns and incident workflows."""
+
+from .diagnosis import DIAGNOSES
 
 from .runner import compare, run, score
 from .scenarios import SCENARIOS
 
-__all__ = ['SCENARIOS', 'compare', 'run', 'score']
+__all__ = ['DIAGNOSES', 'SCENARIOS', 'compare', 'run', 'score']
