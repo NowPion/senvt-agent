@@ -11958,6 +11958,11 @@
           "can_resume": {
             "type": "boolean",
             "title": "Can Resume"
+          },
+          "completed": {
+            "type": "boolean",
+            "title": "Completed",
+            "default": false
           }
         },
         "type": "object",

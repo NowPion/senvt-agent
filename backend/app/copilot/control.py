@@ -26,6 +26,7 @@ class Progress(BaseModel):
     verified: int
     control: Action | None
     can_resume: bool
+    completed: bool = False
 
 
 def _request(session_id):
@@ -70,6 +71,13 @@ async def progress(session, session_id, request_id):
     ).order_by(CopilotMessage.created_at.desc()).limit(1))
     if meta := _running(message):
         return snapshot(message, Task.model_validate(meta['task']))
+    # Only finalization clears the checkpoint while keeping both IDs. A takeover revokes reply_id.
+    if message and message.tool_runs:
+        meta = message.tool_runs[0]
+        if (meta.get('request_id') == str(request_id) and meta.get('reply_id') and not meta.get('task')
+                and meta.get('target', '').startswith('investigate:')):
+            return Progress(message_id=message.id, request_id=request_id, total=0, verified=0,
+                            control=None, can_resume=False, completed=True)
     return None
 
 

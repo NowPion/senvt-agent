@@ -356,16 +356,17 @@ describe('copilot read-only database scope', () => {
     } finally { wrapper.unmount(); }
   });
 
-  it('loads the persisted answer when a live POST stalls but polling confirms completion', async () => {
+  it.each(['before', 'after'])('loads the saved reply when a POST stalls and ends %s the first poll', async timing => {
     vi.spyOn(api, 'getCopilotSession').mockResolvedValueOnce(session)
       .mockResolvedValue({ ...session, messages: [reply('saved')] });
     const send = vi.spyOn(api, 'sendCopilotMessage').mockImplementation(async () => {
       await vi.advanceTimersByTimeAsync(4000);
       return reply('late');
     });
-    vi.spyOn(api, 'investigationProgress').mockResolvedValueOnce({
-      message_id: 'm1', request_id: 'request', total: 1, verified: 0, can_resume: false,
-    }).mockResolvedValue(null);
+    const info = { message_id: 'm1', request_id: 'request', total: 1, verified: 0, can_resume: false };
+    const poll = vi.spyOn(api, 'investigationProgress');
+    if (timing === 'after') poll.mockResolvedValueOnce(info);
+    poll.mockResolvedValue({ ...info, completed: true });
     const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
     try {
       vi.useFakeTimers();
@@ -373,6 +374,8 @@ describe('copilot read-only database scope', () => {
       await send.mock.results[0].value;
       await flushPromises();
       expect(wrapper.text()).toContain('摘要 saved');
+      expect(poll).toHaveBeenCalledTimes(timing === 'before' ? 1 : 2);
+      expect(wrapper.find('[aria-label="暂停排查"]').exists()).toBe(false);
       expect(wrapper.text()).not.toContain('摘要 late');
       expect(send).toHaveBeenCalledOnce();
     } finally { wrapper.unmount(); }

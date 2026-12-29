@@ -304,13 +304,8 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       const current = await api.investigationProgress(id, requestId).catch(() => undefined);
       if (version !== selection || tracked !== requestId) return;
       disconnected.value = current === undefined;
-      if (current) {
-        progress.value = current;
-        if (current.control) stopping.value = current.control;
-      }
-      // A stalled POST must not hide a completed result or block takeover. Before the first
-      // checkpoint, null can also mean that the server hasn't received the request yet.
-      if ((current === null && progress.value) || (current?.can_resume && sending.value)) {
+      // A fast reply may be final before the first poll. Null alone does not confirm acceptance.
+      if (current?.completed || (current === null && progress.value) || (current?.can_resume && sending.value)) {
         if (sending.value) {
           sending.value = false;
           draft.value = '';
@@ -318,6 +313,10 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
         void loadList();
         await open(id, true);
         return;
+      }
+      if (current) {
+        progress.value = current;
+        if (current.control) stopping.value = current.control;
       }
       progressTimer = window.setTimeout(poll, 2000);
     };

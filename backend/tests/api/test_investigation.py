@@ -215,7 +215,9 @@ async def test_progress_and_control_apply_to_the_exact_running_task_at_a_batch_b
     assert not reply['can_feedback']
     assert (await client.get('/api/v1/copilot/evaluation')).json()['current']['answers'] == 0
     assert (await client.post(command, json={'action': action})).status_code == 409
-    assert (await client.get(path + '/investigation/' + request_id)).json() is None
+    finished = (await client.get(path + '/investigation/' + request_id)).json()
+    assert finished['completed'] and not finished['can_resume'] and not finished['control']
+    assert 'first-private-measurement' not in str(finished) and reply['id'] not in str(finished)
     model.reviews = [dict(summary='补查完成', evidence_ids=[1, 2])]
     retry = await client.post(url, json=dict(content='继续排查', mode='investigate', resume_id=reply['id']))
     if action == 'pause':
@@ -223,6 +225,21 @@ async def test_progress_and_control_apply_to_the_exact_running_task_at_a_batch_b
         assert calls == ['host', 'docker']
     else:
         assert retry.status_code == 409 and calls == ['host']
+
+
+async def test_progress_distinguishes_a_fast_reply_from_an_unaccepted_request(workspace):
+    client, path, service, _ = workspace
+    service.llm_factory = lambda: None
+    request_id = str(uuid4())
+    tracking = '/investigation/' + request_id
+    assert (await client.get(path + tracking)).json() is None
+    response = await client.post(path + '/messages', json=dict(content='综合排查主机', request_id=request_id))
+    assert response.status_code == 200 and response.json()['clarification']
+    result = (await client.get(path + tracking)).json()
+    assert result['completed'] and result['request_id'] == request_id
+    assert '模型不可用' not in str(result) and '综合排查主机' not in str(result)
+    other = (await client.post('/api/v1/copilot/sessions', json={})).json()
+    assert (await client.get('/api/v1/copilot/sessions/' + other['id'] + tracking)).json() is None
 
 
 @pytest.mark.parametrize('boundary', ['checkpoint', 'reply'])

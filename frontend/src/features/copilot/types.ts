@@ -130,6 +130,7 @@ export interface InvestigationProgress {
   verified: number;
   control?: 'pause' | 'cancel' | null;
   can_resume: boolean;
+  completed?: boolean;
 }
 
 export interface CopilotSessionDetailRead extends CopilotSessionRead {
