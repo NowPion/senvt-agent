@@ -234,7 +234,7 @@ async def test_docker_name_survives_specialist_handoff_without_exposing_other_co
             evidence = data['evidences'][0]
             assert evidence['findings'][0] == evidence['output_preview']
             name = evidence['findings'][0].split('\t')[1]
-            return dict(rca=dict(summary='异常', root_cause='无响应', confidence=0.8), requires_mutation=True,
+            return dict(rca=dict(summary='异常', root_cause='无响应', confidence=0.8, evidence_ids=[1]), requires_mutation=True,
                         action=dict(action_type='docker_restart_container', params=dict(container_name=name),
                                     display_command='重启所选容器'))
         return call('docker_ps_inspect')

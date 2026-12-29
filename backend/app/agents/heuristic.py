@@ -6,12 +6,12 @@ import httpx
 from kubernetes_asyncio import client as k8s_client
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.grounding import citations, observations, rollback_options
 from app.agents.state import RCAReport, RemediationProposal, SpecialistEvidence, TriageDecision
 from app.agents.tools import ROLE_LABELS, datasource_for_state
 from app.approvals.service import StructuredActionPayload
 from app.assets.models import AssetK8sCluster
 from app.assets.service import AssetService
-from app.deployments.models import ReleaseStatus
 from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.policy import RemediationActionType, sanitize_and_wrap_tool_output
 from app.integrations.kubernetes import kube_api
@@ -111,38 +111,26 @@ class HeuristicBackend:
         )
 
     async def planner(self, state: dict[str, Any]) -> RemediationProposal:
-        # The deployment service supplies a two-hour window in descending version order.
-        releases = state.get('recent_deploy_diffs') or []
         active = state.get('active_version')
         app_id = state.get('app_id')
-        alerts = state.get('alert_context', {}).get('raw_alerts') or []
-        firing = any(alert.get('status', '').lower() == 'firing' for alert in alerts)
-        evidence = [e['summary'] for e in state.get('evidences', []) if e.get('findings')]
-        if firing:
-            evidence.insert(0, f'收到触发中的告警：{state.get("title", "")}')
+        facts = observations(state)
+        refs = list(facts)
+        evidence = citations(facts, refs)
         if active:
             evidence.append(f'当前生效版本为 v{active}。')
-
         if state.get('rejection_guidance'):
             reason = '值班人员已驳回回滚建议，未自动重复提交。'
-        elif not app_id or not active:
-            reason = '未找到关联应用的生效版本，无法确认变更范围。'
-        elif not (state.get('healthcheck_url') or '').strip():
-            reason = '应用未配置当前健康检查，不能自动回滚。'
-        elif not firing:
-            reason = '没有关联的触发中告警，不能仅凭近期发布判断是否需要回滚。'
-        elif not releases or releases[0]['version'] != active or releases[0]['status'] != ReleaseStatus.SUCCEEDED:
-            reason = '最近两小时没有与生效版本一致的最新成功发布，请核实发布结果。'
         else:
-            target = next((r['version'] for r in releases if r['version'] < active and r['status'] == ReleaseStatus.SUCCEEDED
-                           and r.get('health') and r['health'].get('healthy')), None)
-            if target is not None:
+            targets, reason = rollback_options(state, facts)
+            if targets:
+                target = targets[0]
                 evidence.append(f'当前 v{active} 已发布，回滚目标 v{target} 有健康验证记录。')
                 return RemediationProposal(
                     rca=RCAReport(
                         summary=f'当前版本 v{active} 存在关联告警，建议核实变更影响后审批是否回滚至 v{target}。',
                         root_cause='尚未确认发布与告警的因果关系，请比对告警起始时间、发布差异和服务日志。',
                         confidence=0.0,
+                        evidence_ids=refs,
                         key_evidence=evidence,
                     ),
                     requires_mutation=True,
@@ -154,13 +142,13 @@ class HeuristicBackend:
                         rollback_hint=f'如需撤销回滚，请先复核配置和数据兼容性，再重新发布 v{active}。',
                     ),
                 )
-            reason = '最近两小时没有更早且通过健康验证的版本可供回滚。'
 
         return RemediationProposal(
             rca=RCAReport(
                 summary=f'{reason}请人工复核。',
                 root_cause='现有证据不足以确认根因，请结合监控和服务日志继续排查。',
                 confidence=0.0,
+                evidence_ids=refs,
                 key_evidence=evidence,
             ),
             requires_mutation=False,

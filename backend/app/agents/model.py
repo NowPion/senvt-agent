@@ -5,6 +5,7 @@ from uuid import UUID
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool
 
+from app.agents.grounding import ALERT_ROLE, citations, observations, rollback_options
 from app.agents.prompts import (
     HOST_SPECIALIST_PROMPT,
     K8S_SPECIALIST_PROMPT,
@@ -164,11 +165,11 @@ class ModelBackend:
         return await inspect([])
 
     async def planner(self, state: dict[str, Any]) -> RemediationProposal:
-        evidence_lines = [e['summary'] for e in state.get('evidences', []) if e.get('summary') and e.get('findings')]
-        if not evidence_lines and not state.get('recent_deploy_diffs'):
+        facts = observations(state)
+        if not facts:
             return RemediationProposal(
                 rca=RCAReport(
-                    summary='缺少可核实的巡检结果和近期发布记录。',
+                    summary='缺少可核实的当前巡检结果或触发中告警。',
                     root_cause='无法确认根因，请检查关联资产、监控数据源和巡检权限。',
                     confidence=0.0,
                 ),
@@ -182,7 +183,7 @@ class ModelBackend:
                     summary=summary,
                     root_cause='模型未返回结构化变更动作，当前保留只读诊断结论，建议结合上方专家证据人工复核。',
                     confidence=0.0,
-                    key_evidence=evidence_lines[:6],
+                    evidence_ids=list(facts),
                     caused_by_recent_deploy=False,
                 ),
                 requires_mutation=False,
@@ -207,35 +208,48 @@ class ModelBackend:
                     'has_healthcheck': bool((state.get('healthcheck_url') or '').strip()),
                     'cluster_id': state.get('cluster_id'),
                     'recent_deploy_diffs': state.get('recent_deploy_diffs', []),
-                    'evidences': state.get('evidences', []),
+                    'evidences': list(facts.values()),
                     'rejection_guidance': state.get('rejection_guidance'),
                 })),
             ],
             fallback_factory=_fallback_planner,
         )
+        rca = proposal.rca
+        refs = list(dict.fromkeys(rca.evidence_ids))
+        valid = bool(refs) and facts.keys() >= set(refs)
+        rca.evidence_ids = refs if valid else []
+        rca.key_evidence = citations(facts, rca.evidence_ids)
         action = proposal.action
-        if action and action.action_type in {
+
+        def decline(reason: str) -> RemediationProposal:
+            return RemediationProposal(rca=RCAReport(
+                summary=reason, root_cause='证据不足，请人工复核。', confidence=0,
+                evidence_ids=rca.evidence_ids, key_evidence=rca.key_evidence,
+            ), requires_mutation=False)
+
+        if not valid:
+            return decline('诊断结论未引用有效的本轮观测。')
+        if not proposal.requires_mutation or action is None:
+            return RemediationProposal(rca=rca, requires_mutation=False)
+        roles = {facts[key]['agent_role'] for key in refs}
+        if action.action_type == RemediationActionType.APP_ROLLBACK_RELEASE:
+            targets, reason = rollback_options(state, facts)
+            if reason:
+                return decline(reason)
+            if ALERT_ROLE not in roles or not rca.caused_by_recent_deploy or state.get('rejection_guidance'):
+                return decline('发布与当前故障的关联未获确认，或回滚已被驳回。')
+            version = action.params.get('target_version')
+            if str(action.app_id) != state['app_id'] or type(version) is not int or version not in targets:
+                return decline('建议的回滚目标缺少同一应用的已验证健康记录。')
+        elif action.action_type in {
             RemediationActionType.DOCKER_RESTART_CONTAINER, RemediationActionType.HOST_SYSTEMCTL_RESTART,
             RemediationActionType.HOST_CLEAN_LOG_DIR, RemediationActionType.HOST_CUSTOM_COMMAND,
         }:
-            if not state.get('host_id'):
-                return RemediationProposal(rca=proposal.rca, requires_mutation=False)
-            # The incident, never a model-generated ID, determines the actual SSH target.
+            if not state.get('host_id') or ROLE_LABELS['host'] not in roles:
+                return decline('缺少目标主机的有效巡检证据。')
             action.host_id = UUID(state['host_id'])
-        if action and action.action_type == RemediationActionType.APP_ROLLBACK_RELEASE:
-            if not (state.get('healthcheck_url') or '').strip():
-                return RemediationProposal(rca=RCAReport(
-                    summary='应用未配置当前健康检查，禁止自动回滚。',
-                    root_cause='缺少当前探针，历史发布健康记录不足以证明现在可以安全回滚。',
-                    confidence=0, key_evidence=evidence_lines[:6],
-                ), requires_mutation=False)
-            version = action.params.get('target_version')
-            if not (action.app_id and str(action.app_id) == state.get('app_id') and type(version) is int
-                    and any(item['version'] == version and version < (state.get('active_version') or 0)
-                            and item['status'] == 'succeeded' and (item.get('health') or {}).get('healthy') is True
-                            for item in state.get('recent_deploy_diffs', []))):
-                return RemediationProposal(rca=RCAReport(
-                    summary='建议的回滚目标缺少同一应用的已验证健康记录，请到发布历史核实。',
-                    root_cause='当前证据不足以确定安全的回滚版本。', confidence=0, key_evidence=evidence_lines[:6],
-                ), requires_mutation=False)
+        else:
+            if not state.get('cluster_id') or ROLE_LABELS['k8s'] not in roles:
+                return decline('缺少目标集群的有效巡检证据。')
+            action.cluster_id = UUID(state['cluster_id'])
         return proposal

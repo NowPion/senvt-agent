@@ -776,8 +776,12 @@ async def test_offline_rollback_rejected_without_current_healthcheck():
     assert proposal.action is None
     assert not proposal.requires_mutation
 
-@pytest.mark.parametrize('health,expected', [(True, True), (False, False), (None, False)])
-async def test_model_rollback_requires_evidence_for_that_specific_target(health, expected):
+@pytest.mark.parametrize('health,alarm,refs,cause,expected', [
+    (True, '10:01', [1], True, True), (False, '10:01', [1], True, False), (None, '10:01', [1], True, False),
+    (True, None, [], True, False), (True, '10:01', [], True, False), (True, '10:01', [1, 7], True, False),
+    (True, '10:01', [1], False, False), (True, '09:00', [1], True, False),
+])
+async def test_model_rollback_requires_evidence_for_that_specific_target(health, alarm, refs, cause, expected):
     from app.agents.model import ModelBackend
     app_id = str(uuid4())
 
@@ -786,22 +790,29 @@ async def test_model_rollback_requires_evidence_for_that_specific_target(health,
             return self
 
         async def ainvoke(self, _messages):
-            return {'rca': {'summary': '建议回滚', 'root_cause': '新版本异常', 'confidence': 0.8},
+            return {'rca': {'summary': '建议回滚', 'root_cause': '新版本异常', 'confidence': 0.8,
+                            'evidence_ids': refs, 'key_evidence': ['虚构日志'], 'caused_by_recent_deploy': cause},
                     'requires_mutation': True, 'action': {
                         'app_id': app_id, 'action_type': 'app_rollback_release', 'display_command': '回滚到 v2',
                         'params': {'target_version': 2, 'confirm_unverified': True},
                     }}
 
     backend = ModelBackend(Planner(), None, None, None, 1)
-    proposal = await backend.planner({
+    state = {
         'app_id': app_id, 'active_version': 3, 'healthcheck_url': 'https://service.test/health',
+        'alert_context': {'raw_alerts': [{'status': 'firing', 'startsAt': f'2026-01-01T{alarm}:00Z'}] if alarm else []},
         'recent_deploy_diffs': [
+            {'version': 3, 'status': 'succeeded', 'created_at': '2026-01-01T10:00:00Z'},
             {'version': 2, 'status': 'succeeded', 'health': {'healthy': health} if health is not None else None},
             {'version': 1, 'status': 'succeeded', 'health': {'healthy': True}},
         ],
-    })
+    }
+    proposal = await backend.planner(state)
     assert proposal.requires_mutation is expected
     assert (proposal.action is not None) is expected
+    assert '虚构日志' not in proposal.rca.key_evidence
+    if alarm in (None, '09:00'):
+        assert not (await build_default_backends().planner(state)).requires_mutation
 
 
 @pytest.mark.asyncio
@@ -815,7 +826,8 @@ async def test_model_rollback_rejected_without_current_healthcheck():
             return self
 
         async def ainvoke(self, _messages):
-            return {'rca': {'summary': '建议回滚', 'root_cause': '新版本异常', 'confidence': 0.8},
+            return {'rca': {'summary': '建议回滚', 'root_cause': '新版本异常', 'confidence': 0.8,
+                            'evidence_ids': [1], 'caused_by_recent_deploy': True},
                     'requires_mutation': True, 'action': {
                         'app_id': app_id, 'action_type': 'app_rollback_release', 'display_command': '回滚到 v1',
                         'params': {'target_version': 1, 'confirm_unverified': True},
@@ -824,6 +836,7 @@ async def test_model_rollback_rejected_without_current_healthcheck():
     backend = ModelBackend(Planner(), None, None, None, 1)
     proposal = await backend.planner({
         'app_id': app_id, 'active_version': 2, 'healthcheck_url': None,
+        'alert_context': {'raw_alerts': [{'status': 'firing'}]},
         'recent_deploy_diffs': [
             {'version': 2, 'status': 'succeeded', 'health': None},
             {'version': 1, 'status': 'succeeded', 'health': {'healthy': True}},

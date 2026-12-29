@@ -2,7 +2,7 @@ import operator
 from typing import Annotated, Any, Literal, TypedDict
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from app.approvals.service import OneTimeExecutionToken, StructuredActionPayload
 
@@ -12,6 +12,7 @@ class RCAReport(BaseModel):
     summary: str
     root_cause: str
     confidence: float = Field(ge=0.0, le=1.0)
+    evidence_ids: list[StrictInt] = Field(default_factory=list)
     key_evidence: list[str] = Field(default_factory=list)
     caused_by_recent_deploy: bool = False
 

@@ -60,6 +60,29 @@ async def test_failed_or_empty_probe_cannot_create_findings(mode):
     assert not decision.requires_mutation and decision.rca.confidence == 0
 
 
+@pytest.mark.parametrize('refs, allowed', [([1], False), ([2], True), ([2, 3], False), ([], False)])
+async def test_mutation_must_cite_the_latest_matching_expert(refs, allowed):
+    class Planner:
+        def with_structured_output(self, schema, **options):
+            return self
+
+        async def ainvoke(self, messages):
+            return dict(rca=dict(summary='异常', root_cause='服务无响应', confidence=0.7,
+                                 key_evidence=['猜测'], evidence_ids=refs), requires_mutation=True,
+                        action=dict(action_type='docker_restart_container', params={'container_name': 'web'},
+                                    display_command='重启 web'))
+
+    state = dict(host_id=str(uuid4()), evidences=[
+        dict(agent_role=ROLE_LABELS['host'], summary='旧状态', findings=['HTTP 200']),
+        dict(agent_role=ROLE_LABELS['host'], summary='异常', findings=['HTTP 503']),
+    ])
+    proposal = await ModelBackend(Planner(), None, None, None, 1).planner(state)
+    assert proposal.requires_mutation is allowed and (proposal.action is not None) is allowed
+    assert '猜测' not in proposal.rca.key_evidence
+    if allowed:
+        assert proposal.rca.evidence_ids == [2] and 'HTTP 503' in proposal.rca.key_evidence[0]
+
+
 async def test_remote_nonzero_exit_is_not_a_successful_tool(monkeypatch, db_session, asset_service, sample_prod_host):
     @asynccontextmanager
     async def failed_command(*args):

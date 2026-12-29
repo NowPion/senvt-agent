@@ -223,7 +223,7 @@ async def test_diagnosis_masks_alerts_diffs_tool_arguments_and_planner_retry_the
                                                             'senvt_host_id': str(host.id)},
                                                 'generatorURL': 'https://probe.internal.invalid/dashboard',
                                                 'ssh_port': host.port, 'password': 'pw-do-not-send'}]})
-    plan = dict(rca=dict(summary='异常', root_cause='进程退出', confidence=0.8), requires_mutation=True,
+    plan = dict(rca=dict(summary='异常', root_cause='进程退出', confidence=0.8, evidence_ids=[1]), requires_mutation=True,
                 action=dict(action_type='docker_restart_container', params=dict(container_name='biz-web'),
                             display_command='docker restart biz-web'))
     model.answers = [dict(need_more_evidence=True, dispatch_specialists=['host']),
