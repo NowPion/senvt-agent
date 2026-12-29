@@ -34,7 +34,7 @@ async def receive_alertmanager_webhook(
     outcomes = await container.ingest_service.ingest_alertmanager_payload(session, payload)
     for outcome in outcomes:
         if outcome.should_trigger_diagnosis:
-            background_tasks.add_task(container.diagnosis_runner.run_diagnosis, outcome.incident_id)
+            background_tasks.add_task(container.diagnosis_dispatch.start, outcome.incident_id)
 
     return {
         'accepted': True,

@@ -290,7 +290,6 @@ class IncidentIngestService:
         await session.flush()
         await capture(session, inc)
         await session.commit()
-        await session.refresh(inc)
         return inc
 
     async def get_incident(self, session: AsyncSession, incident_id: UUID) -> Incident:

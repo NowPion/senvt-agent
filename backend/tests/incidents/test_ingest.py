@@ -1,15 +1,14 @@
 import asyncio
-from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from app.api.webhooks import router as webhook_router
+from app.agents.state import TriageDecision
 from app.assets.models import EnvironmentType
 from app.assets.schemas import HostCreate, K8sClusterCreate
 from app.deployments.models import Application, DeployTargetType
+from app.factory import create_app
 from app.incidents.ingest import AlertmanagerWebhookPayload, IncidentIngestService
 from app.incidents.models import IncidentState
 from app.incidents.prober import HealthProberService
@@ -122,7 +121,7 @@ def _k8s_app(slug, cluster, namespace='default'):
     ('orders-api', 'orders-api'),
 ])
 async def test_native_cluster_webhook_persists_target_and_diagnoses_once(
-    session_factory, db_session, stage_cluster, sample_prod_host, pod, expected_app,
+    session_factory, db_session, master_key, stage_cluster, sample_prod_host, pod, expected_app,
 ):
     orders_api = _k8s_app('orders-api', stage_cluster)
     db_session.add_all([
@@ -136,12 +135,13 @@ async def test_native_cluster_webhook_persists_target_and_diagnoses_once(
         labels['instance'] = f'{sample_prod_host.ip}:8080'
 
     diagnoses = []
-    app = FastAPI()
-    app.include_router(webhook_router)
-    app.state.container = SimpleNamespace(
-        session_factory=session_factory, ingest_service=IncidentIngestService(), webhook_token=uuid4().hex,
-        diagnosis_runner=SimpleNamespace(run_diagnosis=diagnoses.append),
-    )
+
+    async def triage(state):
+        diagnoses.append(UUID(state['incident_id']))
+        return TriageDecision(need_more_evidence=False)
+
+    app = create_app(session_factory=session_factory, master_key=master_key, signing_key='test', webhook_token=uuid4().hex)
+    app.state.container.diagnosis_runner.backends.triage = triage
     async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
         for first in (True, False):
             response = await client.post('/api/v1/webhooks/alertmanager', json={'alerts': [{'labels': labels}]},

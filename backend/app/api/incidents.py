@@ -160,7 +160,7 @@ async def investigate_manually(
         cluster_id=body.cluster_id,
         creator=body.creator,
     )
-    background_tasks.add_task(container.diagnosis_runner.run_diagnosis, inc.id)
+    background_tasks.add_task(container.diagnosis_dispatch.start, inc.id)
     return inc
 
 

@@ -6,12 +6,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.state import ApprovalResumeInput
 from app.api.assets import ClusterRoute
 from app.api.deps import get_container, get_session
 from app.api.incidents import TicketSummaryRead
 from app.approvals.models import ClusterExecutionState, TicketStatus
-from app.approvals.queue import decision_queue, require_cluster_owner, require_incident_owner
+from app.approvals.queue import decision_queue, require_cluster_owner
 from app.approvals.service import DriftDetectedError, TicketConflictError, TokenVerificationError
 from app.assets.k8s_probe import AccessDenied, AuthenticationFailed
 from app.assets.models import AssetK8sCluster
@@ -242,6 +241,16 @@ async def escalate_cluster_ticket(ticket_id: UUID, body: ClusterDecisionRequest,
     return {'ticket_id': str(ticket_id), 'status': 'ESCALATED'}
 
 
+async def _decide(session, container, ticket_id, status, actor, guidance=''):
+    try:
+        state = await container.diagnosis_dispatch.decide_and_resume(session, ticket_id, status, actor, guidance)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (TicketConflictError, DriftDetectedError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {'ticket_id': str(ticket_id), 'status': status.value, 'incident_state': state.value}
+
+
 @router.post('/approvals/{ticket_id}/approve')
 async def approve_ticket(
     ticket_id: UUID,
@@ -249,23 +258,7 @@ async def approve_ticket(
     session: AsyncSession = Depends(get_session),
     container: AppContainer = Depends(get_container),
 ):
-    try:
-        ticket = await require_incident_owner(session, ticket_id)
-        token = await container.approval_service.approve_ticket(session, ticket_id, approver=body.approver)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except TicketConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    try:
-        final_state = await container.diagnosis_runner.resume_after_approval(
-            ticket.incident_id,
-            ApprovalResumeInput(decision='approved', ticket_id=ticket_id, token=token),
-        )
-    except DriftDetectedError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    return {'ticket_id': str(ticket_id), 'status': 'APPROVED', 'incident_state': final_state.value}
+    return await _decide(session, container, ticket_id, TicketStatus.APPROVED, body.approver)
 
 
 @router.post('/approvals/{ticket_id}/reject')
@@ -275,24 +268,7 @@ async def reject_ticket(
     session: AsyncSession = Depends(get_session),
     container: AppContainer = Depends(get_container),
 ):
-    try:
-        await require_incident_owner(session, ticket_id)
-        ticket = await container.approval_service.reject_ticket(
-            session,
-            ticket_id,
-            approver=body.approver,
-            guidance=body.guidance,
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except TicketConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    next_state = await container.diagnosis_runner.resume_after_approval(
-        ticket.incident_id,
-        ApprovalResumeInput(decision='rejected', ticket_id=ticket_id, rejection_guidance=body.guidance),
-    )
-    return {'ticket_id': str(ticket_id), 'status': 'REJECTED', 'incident_state': next_state.value}
+    return await _decide(session, container, ticket_id, TicketStatus.REJECTED, body.approver, body.guidance)
 
 
 @router.post('/approvals/{ticket_id}/escalate')
@@ -302,19 +278,7 @@ async def escalate_ticket(
     session: AsyncSession = Depends(get_session),
     container: AppContainer = Depends(get_container),
 ):
-    try:
-        await require_incident_owner(session, ticket_id)
-        ticket = await container.approval_service.escalate_ticket(session, ticket_id, operator=body.operator)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except TicketConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    final_state = await container.diagnosis_runner.resume_after_approval(
-        ticket.incident_id,
-        ApprovalResumeInput(decision='escalated', ticket_id=ticket_id),
-    )
-    return {'ticket_id': str(ticket_id), 'status': 'ESCALATED', 'incident_state': final_state.value}
+    return await _decide(session, container, ticket_id, TicketStatus.ESCALATED, body.operator)
 
 
 @router.get('/audit-logs', response_model=list[AuditLogRead])

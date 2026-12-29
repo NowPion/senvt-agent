@@ -11,10 +11,10 @@ from sqlalchemy import select
 
 from app.deployments.models import Application
 from app.incidents.delivery import delivery_loop
-from app.incidents.signals import handoff_interrupted_probes
 from app.operations.monitor.service import monitor_loop
 from app.operations.schedules.service import scheduler_loop
 from app.runtime.container import AppContainer
+from app.runtime.diagnosis import diagnosis_loop
 from app.runtime.health import beat
 from app.runtime.migrations import MIGRATION_LOCK_ID, migration_transaction, upgrade_schema
 from app.runtime.worker import supervise
@@ -30,7 +30,7 @@ class MonitoringLoop:
 
     async def _diagnose(self, incident_id):
         try:
-            await self.services.diagnosis_runner.run_diagnosis(incident_id)
+            await self.services.diagnosis_dispatch.start(incident_id)
         except Exception:
             logger.exception('Background diagnosis failed for incident %s', incident_id)
 
@@ -124,11 +124,8 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
             async def jobs(_connection):
                 async with AsyncExitStack() as active:
                     if engine is not None and run_workers:
-                        if run_prober:
-                            async with services.session_factory.begin() as session:
-                                await handoff_interrupted_probes(session)
                         tasks = [asyncio.create_task(loop(services), name=loop.__name__)
-                                 for loop in (scheduler_loop, monitor_loop, delivery_loop)]
+                                 for loop in (scheduler_loop, monitor_loop, delivery_loop, diagnosis_loop)]
                         active.push_async_callback(_stop_personal_tasks, tasks)
                     if run_prober:
                         monitor = MonitoringLoop(services, interval_seconds)

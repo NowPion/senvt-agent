@@ -20,6 +20,7 @@ from app.api import webhooks as webhooks_api
 from app.api import overview as overview_api
 from app.api import metrics as metrics_api
 from app.runtime.container import AppContainer
+from app.runtime.diagnosis import DiagnosisDispatcher
 from app.runtime.events import TraceEventBroker
 from app.runtime.local_console import LocalConsole, register_frontend
 from app.runtime.lifespan import application_lifespan
@@ -160,6 +161,7 @@ def create_app(
         executor=executor,
         ingest_service=ingest_service,
         diagnosis_runner=runner,
+        diagnosis_dispatch=DiagnosisDispatcher(runner),
         database_tls_key=hmac.digest(resolved_master_key, b'senvt/database-tls/preview/v1', 'sha256'),
         webhook_token=resolved_webhook_token,
         trace_broker=trace_broker,

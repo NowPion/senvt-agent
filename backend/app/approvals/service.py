@@ -13,7 +13,7 @@ from app.approvals.models import ApprovalTicket, ClusterApprovalTicket, TicketSt
 from app.assets.models import EnvironmentType
 from app.db import required, utcnow
 from app.gateway.policy import PolicyEngine, RemediationActionType, RiskLevel
-from app.incidents.models import AgentRunTrace, Incident, IncidentState
+from app.incidents.models import AgentRunTrace, Incident, IncidentState, TERMINAL_STATES
 from app.security.vault import scrub_sensitive_text
 
 
@@ -184,9 +184,18 @@ class ApprovalService:
                              *, cluster: bool = False) -> OneTimeExecutionToken:
         jti = ('cluster-' if cluster else '') + uuid4().hex
         ticket = await self._decide(session, ticket_id, approver, TicketStatus.APPROVED, cluster=cluster, token_jti=jti)
-        token_exp = min(utcnow() + timedelta(minutes=5), ticket.expires_at)
-        sig = self._sign(jti, ticket.id, ticket.payload_sha256, token_exp)
-        return OneTimeExecutionToken(jti=jti, ticket_id=ticket.id, payload_sha256=ticket.payload_sha256,
+        return self.execution_token(ticket)
+
+    def execution_token(self, ticket: ApprovalTicket | ClusterApprovalTicket) -> OneTimeExecutionToken:
+        """Reconstruct the original grant, never a new nonce or a fresh five-minute window."""
+        if (ticket.status != TicketStatus.APPROVED or not ticket.token_jti or not ticket.decided_at
+                or ticket.token_consumed_at is not None):
+            raise TokenVerificationError('Execution ticket is not available')
+        token_exp = min(ticket.decided_at + timedelta(minutes=5), ticket.expires_at)
+        if token_exp <= utcnow():
+            raise TokenVerificationError('Execution token has expired')
+        sig = self._sign(ticket.token_jti, ticket.id, ticket.payload_sha256, token_exp)
+        return OneTimeExecutionToken(jti=ticket.token_jti, ticket_id=ticket.id, payload_sha256=ticket.payload_sha256,
                                      expires_at=token_exp, signature=sig)
 
     async def reject_ticket(self, session: AsyncSession, ticket_id: UUID, approver: str, guidance: str,
@@ -224,7 +233,7 @@ class ApprovalService:
             owner = (await session.execute(select(Incident.state, Incident.source, Incident.dedup_key).where(
                 Incident.id == ticket.incident_id,
             ).with_for_update())).one_or_none()
-            if owner and (owner.state == IncidentState.RESOLVED or (
+            if owner and (owner.state in TERMINAL_STATES or (
                     owner.source == 'health_probe' and ':retired:' in (owner.dedup_key or ''))):
                 raise TokenVerificationError('故障已恢复或原探针已变更，取消尚未执行的操作')
         computed_hash = canonical_payload_sha256(ticket.action_payload)

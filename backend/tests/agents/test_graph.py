@@ -200,6 +200,10 @@ async def test_graph_correlates_deploy_pauses_for_l2_replans_on_reject_and_verif
     )
     assert final_state == IncidentState.RESOLVED
     assert scaled_calls == [{'namespace': 'default', 'deployment_name': 'order-api', 'replicas': 4}]
+    config = {'configurable': {'thread_id': str(outcome.incident_id)}}
+    async for checkpoint in runner.checkpointer.alist(config):
+        assert token.signature not in str(checkpoint.checkpoint)
+        assert token.signature not in str(checkpoint.pending_writes)
 
 
 @pytest.mark.asyncio

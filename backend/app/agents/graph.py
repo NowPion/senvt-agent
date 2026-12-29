@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 import logging
 import time
 from typing import Any
@@ -14,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents.backends import AgentBackends, build_default_backends, recovery_verifier
 from app.agents.state import ApprovalResumeInput, DiagnosisGraphState, RCAReport, RemediationProposal, SpecialistEvidence
 from app.agents.tools import ROLE_LABELS
-from app.approvals.service import ApprovalService, DriftDetectedError, TokenVerificationError
+from app.approvals.service import ApprovalService, DriftDetectedError, OneTimeExecutionToken, TokenVerificationError
 from app.assets.models import EnvironmentType
 from app.config import Settings
 from app.db import required, utcnow
@@ -30,6 +31,8 @@ from app.security.vault import scrub_sensitive_text
 
 logger = logging.getLogger(__name__)
 TracePublisher = Callable[[UUID, dict[str, Any]], Awaitable[None]]
+# The checkpointer persists Command.resume and pending writes as well as state.
+_execution_token: ContextVar[OneTimeExecutionToken | None] = ContextVar('execution_token', default=None)
 
 
 class _Stopped(Exception):
@@ -340,11 +343,12 @@ class DiagnosisRunner:
         async def hitl_gate_node(state: DiagnosisGraphState) -> dict[str, Any]:
             resume_raw = interrupt({'ticket_id': state['pending_ticket_id']})
             resume = ApprovalResumeInput.model_validate(resume_raw)
+            decision = resume.model_dump(mode='json', exclude={'token'})
             if str(resume.ticket_id) != state['pending_ticket_id']:
                 raise ValueError('审批单与当前等待的修复方案不匹配，已停止执行')
             if resume.decision == 'rejected':
                 return {
-                    'resume_payload': resume.model_dump(mode='json'),
+                    'resume_payload': decision,
                     'rejection_guidance': resume.rejection_guidance or '值班人员已驳回该方案',
                     'pending_ticket_id': None,
                 }
@@ -353,10 +357,10 @@ class DiagnosisRunner:
                 async with self.session_factory() as session:
                     await self._set_incident_state(session, incident_id, IncidentState.ESCALATED)
                 return {
-                    'resume_payload': resume.model_dump(mode='json'),
+                    'resume_payload': decision,
                     'final_state': IncidentState.ESCALATED.value,
                 }
-            return {'resume_payload': resume.model_dump(mode='json')}
+            return {'resume_payload': decision}
 
         def route_after_hitl(state: DiagnosisGraphState):
             decision = (state.get('resume_payload') or {}).get('decision')
@@ -372,9 +376,10 @@ class DiagnosisRunner:
             async with self.session_factory() as session:
                 await self._set_incident_state(session, incident_id, IncidentState.EXECUTING)
                 try:
-                    if resume.token is None:
+                    token = _execution_token.get()
+                    if token is None:
                         raise TokenVerificationError('Missing one-time execution token')
-                    res = await self.executor.execute_approved_action(session, resume.ticket_id, resume.token)
+                    res = await self.executor.execute_approved_action(session, resume.ticket_id, token)
                     await self._record_trace(
                         session,
                         incident_id,
@@ -489,19 +494,27 @@ class DiagnosisRunner:
         return await self._invoke(incident_id, initial_state)
 
     async def resume_after_approval(self, incident_id: UUID, resume: ApprovalResumeInput) -> IncidentState:
-        return await self._invoke(incident_id, Command(resume=resume.model_dump(mode='json')))
+        decision = resume.model_dump(mode='json', exclude={'token'})
+        return await self._invoke(incident_id, Command(resume=decision), resume.token)
 
-    async def _invoke(self, incident_id: UUID, request: DiagnosisGraphState | Command) -> IncidentState:
+    async def continue_diagnosis(self, incident_id: UUID, token: OneTimeExecutionToken | None = None) -> IncidentState:
+        return await self._invoke(incident_id, None, token)
+
+    async def _invoke(self, incident_id: UUID, request: DiagnosisGraphState | Command | None,
+                      token: OneTimeExecutionToken | None = None) -> IncidentState:
+        binding = _execution_token.set(token)
         try:
             return await self._run(incident_id, request)
         except _Stopped as stopped:
             return stopped.state
+        finally:
+            _execution_token.reset(binding)
 
-    async def _run(self, incident_id: UUID, request: DiagnosisGraphState | Command) -> IncidentState:
+    async def _run(self, incident_id: UUID, request: DiagnosisGraphState | Command | None) -> IncidentState:
         config = {'configurable': {'thread_id': str(incident_id)}}
         resuming = isinstance(request, Command)
         timeout = self.diagnosis_timeout_seconds
-        if resuming and request.resume['decision'] == 'approved':
+        if _execution_token.get() is not None or (resuming and request.resume['decision'] == 'approved'):
             timeout = max(timeout, MUTATION_TIMEOUT + self.verification_cooldown_seconds + 60)
         try:
             async with asyncio.timeout(timeout):

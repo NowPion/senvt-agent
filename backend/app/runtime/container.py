@@ -12,6 +12,7 @@ from app.gateway.executor import ControlledExecutor
 from app.incidents.ingest import IncidentIngestService
 from app.incidents.notifier import AlertNotifierService
 from app.incidents.prober import HealthProberService
+from app.runtime.diagnosis import DiagnosisDispatcher
 from app.runtime.events import TraceEventBroker
 
 
@@ -24,6 +25,7 @@ class AppContainer:
     executor: ControlledExecutor
     ingest_service: IncidentIngestService
     diagnosis_runner: DiagnosisRunner
+    diagnosis_dispatch: DiagnosisDispatcher
     database_tls_key: bytes = field(repr=False)
     webhook_token: str
     trace_broker: TraceEventBroker
