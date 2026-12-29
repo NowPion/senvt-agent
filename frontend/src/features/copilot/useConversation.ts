@@ -341,12 +341,18 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
   async function send(resumeId?: string, localScan = false) {
     const text = draft.value.trim();
     if (!text || busy.value || failedId.value || clusterError.value || link.invalidClusterLink) return;
-    if (progress.value && resumeId !== progress.value.message_id) return;
-    const version = selection;
+    const takeover = progress.value;
+    if (takeover && resumeId !== takeover.message_id) return;
     const key = databaseKey.value;
     const selected = selectedDatabase.value;
     const scoped = clusterMode.value;
     if (scoped && (localScan || key || hostId.value || appId.value || !clusterId.value || !namespace.value)) return;
+    if (takeover) {
+      // A poll already in flight must not sync history while the new target is being checked.
+      ++selection;
+      stopTracking();
+    }
+    const version = selection;
     const target = scoped
       ? { cluster_id: clusterId.value, namespace: namespace.value! }
       : { host_id: hostId.value || null, app_id: appId.value || null };
@@ -382,7 +388,6 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
         && !(selected && !investigate.value && latest.memory_target?.database === false);
       const tracking = !localScan && (investigate.value || answerClarification || /综合排查|联合诊断|多维排查|全面排查/.test(text));
       const requestId = tracking ? globalThis.crypto?.randomUUID?.() : undefined;
-      stopTracking();
       if (requestId) track(id, requestId);
       const answer = await api.sendCopilotMessage(id, {
         ...(requestId && { request_id: requestId }),
@@ -421,6 +426,11 @@ export function useConversation(link: ChatLink, navigate: (id: string, replace?:
       if (version === selection) {
         stopTracking();
         sending.value = false;
+        // A successful POST or history sync advances selection; a failed preflight does not.
+        if (takeover && active.value) {
+          progress.value = takeover;
+          track(active.value.id, takeover.request_id);
+        }
       }
     }
   }

@@ -221,6 +221,37 @@ describe('copilot Kubernetes scope', () => {
     } finally { wrapper.unmount(); }
   });
 
+  it.each([true, false])('isolates an old poll during takeover preflight (allowed: %s)', async allowed => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const running = { ...reply('user'), role: 'user' as const,
+      task: { status: 'running' as const, steps: [], observations: [], evidence_ids: [] } };
+    const info = { message_id: 'user', request_id: 'old', total: 3, verified: 1, can_resume: true };
+    vi.mocked(api.getCopilotSession).mockResolvedValueOnce({ ...bound, messages: [running], investigation: info });
+    const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
+    vi.mocked(api.listK8sClusters).mockImplementationOnce(async () => {
+      await flushPromises();
+      return allowed ? [cluster] : [];
+    });
+    const poll = vi.spyOn(api, 'investigationProgress').mockImplementationOnce(async () => {
+      await wrapper.get('button[aria-label="继续排查"]').trigger('click');
+      return info;
+    }).mockResolvedValue({ ...info, verified: 2 });
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      await flushPromises();
+      if (allowed) {
+        expect(api.sendCopilotMessage).toHaveBeenCalledOnce();
+        expect(api.sendCopilotMessage).toHaveBeenCalledWith('s1', expect.objectContaining({ ...target, resume_id: 'user' }));
+      } else {
+        expect(api.sendCopilotMessage).not.toHaveBeenCalled();
+        expect(wrapper.text()).toContain('无法确认集群');
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(poll).toHaveBeenLastCalledWith('s1', 'old');
+        expect(wrapper.text()).toContain('已核实 2 / 3');
+      }
+    } finally { wrapper.unmount(); }
+  });
+
   it('restores a bound history and blocks a stale or revoked namespace before sending', async () => {
     vi.mocked(api.listCopilotSessions).mockResolvedValue([bound]);
     const { wrapper } = await openPage('/workbench?mode=copilot&sessionId=s1');
