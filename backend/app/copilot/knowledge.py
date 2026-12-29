@@ -1,6 +1,7 @@
 """Explicit, source-bound knowledge for the local operator. Never learn from raw messages."""
 import asyncio
 from datetime import datetime
+from heapq import heapify, heappop
 import re
 from typing import Literal
 from uuid import UUID
@@ -204,34 +205,89 @@ def _relevance(item, goal: Symptoms):
     return 0
 
 
+_RECALL_LIMIT = 5
+_PROBE_LIMIT = 2 * _RECALL_LIMIT
+
+
+async def _rank(session, query, scope, question):
+    # Stream projections, not ORM objects or their bodies. Do not truncate by recency:
+    # an old correction can outrank every newer entry.
+    queries = [query]
+    if scope.startswith('ops:'):
+        queries.append(review_cases.candidates(scope))
+    ranked = []
+    for statement in queries:
+        rows = await session.stream(statement.execution_options(yield_per=256))
+        try:
+            async for row in rows:
+                if score := _relevance(row, question):
+                    ranked.append((-score, -row.updated_at.timestamp(), row.kind == 'review', row.id, row))
+        finally:
+            await rows.close()
+    heapify(ranked)
+    return ranked
+
+
+async def _hydrate(session, query, scope, batch):
+    # Recheck the scope and the exact ranked version after any catalog I/O. Column
+    # projections also avoid reusing stale objects from the session's identity map.
+    ids = [row.id for row in batch if row.kind != 'review']
+    versions = [row.id for row in batch if row.kind == 'review']
+    hits = {}
+    if ids:
+        bodies = query.add_columns(CopilotMemory.detail, CopilotMemory.source_id).where(CopilotMemory.id.in_(ids))
+        hits.update({(row.kind, row.id): row for row in await session.execute(bodies)})
+    if versions:
+        reviews = await review_cases.available(session, scope=scope, versions=versions)
+        hits.update({('review', row.version): row for row in reviews})
+    for candidate in batch:
+        row = hits.get((candidate.kind, candidate.id))
+        if row and row.updated_at == candidate.updated_at and row.topic == candidate.topic:
+            if row.kind == 'term' and (row.schema_name, row.table, row.column) != (
+                    candidate.schema_name, candidate.table, candidate.column):
+                continue
+            yield row
+
+
 async def retrieve(session, meta, goal, database):
     if not meta.get('memory_label'):
         return []
     scope = _scope(meta)
-    selected = CopilotMemory.scope == scope
-    if database and (db_scope := _scope(meta, term=True)) != scope:
-        selected |= (CopilotMemory.scope == db_scope) & (CopilotMemory.kind == 'term')
-    rows = list(await session.scalars(select(CopilotMemory).where(selected)))
-    rows.extend(await review_cases.available(session, scope=scope))
-    question = Symptoms.parse(goal)
-    ranked = [(score, row) for row in rows if (score := _relevance(row, question))]
-    ranked.sort(key=lambda hit: (hit[0], hit[1].updated_at), reverse=True)
-    # Validate only matched terms. A stale mapping or slow catalog must not block a turn.
-    candidates = [row for _, row in ranked[:5]]
+    selected = (CopilotMemory.scope == scope) & CopilotMemory.kind.in_(('note', 'correction', 'case'))
+    if database:
+        selected |= (CopilotMemory.scope == _scope(meta, term=True)) & (CopilotMemory.kind == 'term')
+    query = select(CopilotMemory.id, CopilotMemory.kind, CopilotMemory.topic, CopilotMemory.updated_at,
+                   CopilotMemory.schema_name, CopilotMemory.table, CopilotMemory.column).where(selected)
+    ranked = await _rank(session, query, scope, Symptoms.parse(goal))
     tables, result = {}, []
-    try:
-        async with asyncio.timeout(6):
-            for row in candidates:
-                if row.kind == 'term':
-                    if not database:
-                        continue
-                    try:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 6
+    reviews_left = _PROBE_LIMIT
+    while ranked and len(result) < _RECALL_LIMIT:
+        batch = []
+        while ranked and len(batch) < _RECALL_LIMIT - len(result):
+            row = heappop(ranked)[-1]
+            if row.kind == 'review':
+                if not reviews_left:
+                    continue
+                reviews_left -= 1
+            if row.kind == 'term':
+                key = (row.schema_name, row.table)
+                if key not in tables and (len(tables) >= _PROBE_LIMIT or loop.time() >= deadline):
+                    continue
+                try:
+                    async with asyncio.timeout_at(deadline):
                         await _check_term(database, row, tables)
-                    except HTTPException:
-                        continue
-                result.append(row)
-    except TimeoutError:
-        return [row for row in candidates if row.kind != 'term']
+                except HTTPException:
+                    # Cache unreadable tables too; a restricted column need not hide its siblings.
+                    tables.setdefault(key, set())
+                    continue
+                except TimeoutError:
+                    deadline = 0
+                    continue
+            batch.append(row)
+        async for row in _hydrate(session, query, scope, batch):
+            result.append(row)
     return result
 
 

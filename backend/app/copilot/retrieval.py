@@ -34,6 +34,8 @@ def normalized(text):
 
 
 def matches(topic, goal):
+    if topic not in goal:
+        return None
     left = r'(?<![a-z0-9_])' if topic[0].isascii() else ''
     right = r'(?![a-z0-9_])' if topic[-1].isascii() else ''
     return re.search(left + re.escape(topic) + right, goal)

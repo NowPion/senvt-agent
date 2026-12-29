@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 from pydantic import BaseModel, StrictBool, field_validator
-from sqlalchemy import case, cast, delete, func, select
+from sqlalchemy import case, cast, delete, func, literal, select
 from sqlalchemy.dialects.postgresql import JSONB, JSONPATH
 from sqlalchemy.exc import IntegrityError
 
@@ -140,13 +140,23 @@ async def withdraw(session, review_id, entry_id):
     await session.commit()
 
 
-async def available(session, *, scope=None, versions=None):
-    if scope and scope.startswith('ops:'):
-        query = _sources().where(AdoptedReview.scope == scope)
-    elif versions:
-        query = _sources().where(AdoptedReview.id.in_(versions))
-    else:
+def candidates(scope):
+    # Check inexpensive snapshot constraints first; evidence and binding checks
+    # stay in _reason and run only for specific matching adoptions.
+    return (select(AdoptedReview.id, literal('review').label('kind'), AdoptedReview.topic,
+                   AdoptedReview.created_at.label('updated_at'))
+            .join(Review, Review.id == AdoptedReview.review_id)
+            .join(Incident, Incident.id == AdoptedReview.incident_id)
+            .where(AdoptedReview.scope == scope, Review.kind == 'incident', Review.source_id == Incident.id,
+                   Review.state == IncidentState.RESOLVED.value, Incident.state == IncidentState.RESOLVED))
+
+
+async def available(session, *, versions, scope=None):
+    if not versions:
         return []
+    query = _sources().where(AdoptedReview.id.in_(versions)).execution_options(populate_existing=True)
+    if scope is not None:
+        query = query.where(AdoptedReview.scope == scope)
     hits = []
     for row in await session.execute(query):
         if _reason(row):
