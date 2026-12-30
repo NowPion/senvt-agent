@@ -71,13 +71,23 @@
 .el-select-dropdown__item { margin-inline:5px; border-radius:8px; padding-inline:14px }
 .el-select-dropdown__item.is-selected { background:var(--selection) }
 .el-popper.is-light { border-radius:14px }
-.el-checkbox__inner { width:17px; height:17px; border-radius:5px }
-.el-checkbox__inner::after { left:5px; top:2px; border-width:2px; border-left:0; border-top:0 }
-.el-checkbox__input.is-checked .el-checkbox__inner { background:var(--blue); border-color:var(--blue) }
+.el-checkbox {
+  --el-checkbox-input-width:17px;
+  --el-checkbox-input-height:17px;
+  --el-checkbox-border-radius:5px;
+  --el-checkbox-input-border:1px solid var(--muted);
+  --el-checkbox-checked-bg-color:var(--blue);
+  --el-checkbox-checked-input-border-color:var(--blue);
+}
+.el-checkbox__inner::after { border-width:0 2px 2px 0 }
 .el-radio-group { padding:4px; border-radius:15px; background:var(--fill); gap:3px; max-width:100% }
-.el-radio-group .el-radio-button .el-radio-button__inner { border:none; background:transparent; border-radius:11px; padding:10px 16px; font-weight:520; color:var(--ink); box-shadow:none }
-.el-radio-group .el-radio-button__original-radio:checked:enabled + .el-radio-button__inner { background:var(--segment-active); color:var(--ink); box-shadow:var(--pressed-shadow); font-weight:640 }
-.el-radio-button__original-radio:focus-visible + .el-radio-button__inner { outline:2px solid var(--accent); outline-offset:1px }
+.el-radio-group .el-radio-button .el-radio-button__inner {
+  border:none; outline:none; background:transparent; border-radius:11px; padding:10px 16px;
+  font-weight:520; color:var(--ink); box-shadow:none; transition:background-color .16s, color .16s;
+}
+.el-radio-group .el-radio-button.is-active:not(.is-disabled) { border-radius:11px; box-shadow:var(--pressed-shadow) }
+.el-radio-group .el-radio-button__original-radio:checked:enabled + .el-radio-button__inner { background:var(--segment-active); color:var(--ink); box-shadow:none; font-weight:640 }
+.el-radio-group .el-radio-button__original-radio:focus-visible + .el-radio-button__inner { outline:2px solid var(--accent); outline-offset:1px }
 .el-table { --el-table-header-bg-color:var(--soft); --el-table-header-text-color:var(--muted); --el-table-border-color:var(--line); --el-table-row-hover-bg-color:var(--selection) }
 .el-table th.el-table__cell { font-size:.8125rem; font-weight:600 }
 .el-table .cell { word-break:normal; overflow-wrap:anywhere }

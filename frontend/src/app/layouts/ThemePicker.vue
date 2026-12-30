@@ -14,7 +14,7 @@ const options = [
   <div class="appearance" role="radiogroup" aria-label="切换主题">
     <label v-for="option in options" :key="option.value" :title="option.title">
       <input v-model="choice" type="radio" name="appearance" :value="option.value" :aria-label="option.title" />
-      <span class="choice"><AppIcon :name="option.icon" /><span>{{ option.label }}</span></span>
+      <span class="choice"><AppIcon :name="option.icon" /><span class="choice-label">{{ option.label }}</span></span>
     </label>
   </div>
 </template>
@@ -32,7 +32,7 @@ input:active + .choice { opacity:.7 }
 @media (pointer:coarse), (max-width:1023px) { .choice { min-height:44px } }
 @media (max-width:1023px) {
   .appearance { width:142px; flex:none }
-  .choice span { display:none }
+  .choice-label { display:none }
   .choice .app-icon { font-size:1.2rem }
 }
 @media (min-width:768px) and (max-width:1023px) {
