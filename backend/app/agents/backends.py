@@ -3,14 +3,12 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from langchain_openai import ChatOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.heuristic import HeuristicBackend
 from app.agents.model import ModelBackend
 from app.agents.state import RemediationProposal, SpecialistEvidence, TriageDecision
 from app.assets.service import AssetService
-from app.config import Settings
 from app.deployments.models import Application
 from app.gateway.host_tools import HostReadonlyToolset
 from app.gateway.mcp_clients import OpenSourceMCPRegistry
@@ -57,7 +55,7 @@ def recovery_verifier(health_prober: HealthProberService | None, asset_service: 
 
 
 def build_default_backends(
-    settings: Settings | None = None,
+    llm: Any = None,
     *,
     session_factory: Any = None,
     asset_service: AssetService | None = None,
@@ -66,17 +64,7 @@ def build_default_backends(
     max_tool_calls: int = 8,
     health_prober: HealthProberService | None = None,
 ) -> AgentBackends:
-    api_key = settings.llm_api_key.get_secret_value() if settings else ''
-
-    if api_key and settings is not None:
-        llm = ChatOpenAI(
-            base_url=settings.llm_base_url,
-            api_key=api_key,
-            model=settings.llm_model,
-            max_retries=1,
-            timeout=30,
-            temperature=0,
-        )
+    if llm is not None:
         backend = ModelBackend(llm, session_factory, mcp_registry, host_toolset, max_tool_calls)
     else:
         backend = HeuristicBackend(session_factory, asset_service, host_toolset)

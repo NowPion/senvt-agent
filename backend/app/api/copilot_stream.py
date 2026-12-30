@@ -5,9 +5,11 @@ import logging
 
 import anyio
 from fastapi import HTTPException
+from openai import OpenAIError
 
 from app.agents.live import TurnStream
 from app.api.logs import LogResponse
+from app.model_calls import failure_reason
 from app.runtime.container import AppContainer
 
 
@@ -40,6 +42,8 @@ def stream_reply(container: AppContainer, session_id, payload: dict) -> LogRespo
                     await emit({'type': 'message', 'message': reply.model_dump(mode='json')})
             except HTTPException as exc:
                 await emit({'type': 'error', 'detail': exc.detail if isinstance(exc.detail, str) else '请求未完成'})
+            except (OpenAIError, TimeoutError) as exc:
+                await emit({'type': 'error', 'detail': failure_reason(exc)})
             except LookupError:
                 await emit({'type': 'error', 'detail': '会话或所选目标不存在。'})
             except Exception as exc:

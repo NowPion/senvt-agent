@@ -17,6 +17,7 @@ from app.copilot.clarification import Clarification, ask_user
 from app.copilot.investigation_context import investigation_context
 from app.copilot.kubernetes import diagnostic_error, nodes_unverified, partial_cluster_reply
 from app.db import utcnow
+from app.model_calls import model_stage, model_timeout
 from app.security.model_context import ModelContext, NO_HOST
 from app.security.vault import scrub_sensitive_text
 
@@ -159,9 +160,10 @@ async def _ask(llm, schema, instruction, facts, privacy: ModelContext):
     if context is None:
         return None
     try:
-        async with asyncio.timeout(25):
-            return await invoke_structured(llm, schema, [SystemMessage(content=instruction + '\n' + UNTRUSTED_DATA_RULE),
-                                                        HumanMessage(content=context)], fallback_factory=lambda _: None)
+        async with model_timeout(25):
+            messages = [SystemMessage(content=instruction + '\n' + UNTRUSTED_DATA_RULE), HumanMessage(content=context)]
+            with model_stage('制定计划' if schema is Plan else '复核证据'):
+                return await invoke_structured(llm, schema, messages, fallback_factory=lambda _: None)
     except (OpenAIError, TimeoutError, AttributeError, NotImplementedError):
         return None
 
@@ -176,7 +178,7 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
                                  output=scrub_sensitive_text(output), duration_ms=duration))
 
     try:
-        async with asyncio.timeout(35), catalog.tools(step.role) as tools:
+        async with model_timeout(35), catalog.tools(step.role) as tools:
             last = {o.role: o.attempt for o in evidence}
             context = [o.model_dump() for o in evidence if o.attempt == last[o.role]
                        and (o.role in step.depends_on or (retry and o.role == step.role))]
@@ -211,12 +213,13 @@ async def _specialist(llm, catalog: Catalog, step: Step, evidence: list[Observat
                         return await tool.ainvoke(validated)
                     return await tool.ainvoke(args)
 
-                await run_tools(llm=llm, tools=tools, budget=2 if retry else 4, record=record, reuse_reads=True,
-                    messages=[SystemMessage(content=prompt), HumanMessage(content=context_json)], privacy=privacy,
-                    rejected=lambda name: observe(name, False, '工具请求未执行', 0),
-                    replay_args=lambda tool, args: catalog.cluster.audit_args(tool, args) if getattr(catalog, 'cluster', None) else {},
-                    error_text=diagnostic_error, invoke=invoke, live=live, role=LABELS[step.role],
-                    prometheus_tools=tools if step.role == 'prometheus' and not getattr(catalog, 'cluster', None) else ())
+                with model_stage(LABELS[step.role] + ('补查' if retry else '取证')):
+                    await run_tools(llm=llm, tools=tools, budget=2 if retry else 4, record=record, reuse_reads=True,
+                        messages=[SystemMessage(content=prompt), HumanMessage(content=context_json)], privacy=privacy,
+                        rejected=lambda name: observe(name, False, '工具请求未执行', 0),
+                        replay_args=lambda tool, args: catalog.cluster.audit_args(tool, args) if getattr(catalog, 'cluster', None) else {},
+                        error_text=diagnostic_error, invoke=invoke, live=live, role=LABELS[step.role],
+                        prometheus_tools=tools if step.role == 'prometheus' and not getattr(catalog, 'cluster', None) else ())
     except Exception:
         observe(step.role, False, '专家检查未完成，请核对目标、工具和连接。', 0)
     if not calls:
@@ -312,7 +315,7 @@ async def investigate(session, llm, catalog: Catalog, checkpoint, previous: Task
     await checkpoint(task)
     review = None
     try:
-        async with asyncio.timeout(120):
+        async with model_timeout(120):
             completed_rounds = min(len(task.revisions), _MAX_REVISIONS)
             await _collect(llm, catalog, task, [s for s in task.steps if s.role not in task.successful()],
                            bool(completed_rounds), checkpoint, privacy, live)

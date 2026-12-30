@@ -1,19 +1,16 @@
 """Per-turn observations for the local console, separate from labelled offline evaluation."""
 from datetime import datetime, timedelta
-import re
 from typing import Literal
 from uuid import UUID
 
 from fastapi import HTTPException
-from langchain_core.callbacks.base import BaseCallbackManager
-from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.usage import TokenMeter
+from app.agents.usage import TokenMeter, with_callback
 from app.copilot.clarification import Clarification
-from app.copilot.knowledge_input import clean
+from app.model_profiles import valid_model
 from app.copilot.models import CopilotEvaluation, CopilotMessage
 from app.copilot.supervisor import PlanningFailure, Task
 from app.db import utcnow
@@ -73,6 +70,11 @@ class EvaluationReport(BaseModel):
     issues: list[Issue]
 
 
+def model_label(llm) -> str:
+    name = getattr(llm, 'model_name', None)
+    return name if isinstance(name, str) and len(name) <= 120 and valid_model(name) else '未识别模型'
+
+
 class TurnMeter:
     """Keep the callback local to this turn, including parallel specialists and retries."""
     def __init__(self, previous: Task | None):
@@ -85,17 +87,8 @@ class TurnMeter:
     def attach(self, llm):
         if llm is None:
             return None
-        name = getattr(llm, 'model_name', None)
-        self.model = (name if isinstance(name, str) and re.fullmatch(r'[\w./:+-]{1,80}', name) and clean(name)
-                      else '未识别模型')
-        if not isinstance(llm, BaseChatModel):
-            return llm
-        if isinstance(llm.callbacks, BaseCallbackManager):
-            callbacks = llm.callbacks.copy()
-            callbacks.add_handler(self.usage)
-        else:
-            callbacks = [*(llm.callbacks or []), self.usage]
-        return llm.model_copy(update={'callbacks': callbacks})
+        self.model = model_label(llm)
+        return with_callback(llm, self.usage)
 
     def observation(self, message: CopilotMessage, *, multi: bool, task: Task | None, question: Clarification | None,
                     runs: list, remember: bool, hit: bool) -> CopilotEvaluation:

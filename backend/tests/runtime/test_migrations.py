@@ -177,6 +177,29 @@ async def test_worker_takeover_after_upgrade_replaces_old_heartbeat_without_reus
             assert await conn.scalar(text('SELECT generation FROM worker_progress')) != generation
 
 
+async def test_upgrade_allows_one_model_default_and_keeps_usage_when_configuration_is_removed(session_factory):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+    from app.model_profiles import ModelProfileWrite, ModelProfiles
+    from app.model_calls import ModelCall
+    from app.security.vault import VaultService
+
+    async with empty_database(session_factory) as engine:
+        await migrate(engine, '0007_agent_usage')
+        await migrate(engine)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        service = ModelProfiles(None, VaultService(bytes(32)))
+        async with sessions() as session:
+            profile = await service.save(session, ModelProfileWrite(name='本机', model='sample', api_key='offline',
+                                         base_url='http://localhost:11434/v1', make_default=True))
+            session.add(ModelCall(profile_name='本机', model='sample', source='故障诊断', stage='分诊',
+                                  task_id=uuid4(), status='success', duration_ms=50, input_tokens=2**31,
+                                  output_tokens=4, total_tokens=2**31 + 4))
+            await session.commit()
+            await service.set_default(session, None)
+            await service.delete(session, profile.id)
+            assert await session.scalar(text('SELECT total_tokens FROM model_calls')) == 2**31 + 4
+
+
 async def test_usage_upgrade_preserves_prior_totals_without_inventing_a_breakdown(session_factory):
     async with empty_database(session_factory) as engine:
         await migrate(engine, '0006_worker_generation')

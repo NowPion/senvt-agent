@@ -12,6 +12,7 @@ from app.gateway.executor import ControlledExecutor
 from app.incidents.ingest import IncidentIngestService
 from app.incidents.notifier import AlertNotifierService
 from app.incidents.prober import HealthProberService
+from app.model_profiles import ModelProfiles
 from app.runtime.diagnosis import DiagnosisDispatcher
 from app.runtime.events import TraceEventBroker
 
@@ -31,6 +32,7 @@ class AppContainer:
     trace_broker: TraceEventBroker
     host_ops_service: HostOpsService
     copilot_service: CopilotService
+    model_profiles: ModelProfiles
     notifier_service: AlertNotifierService
     prober_service: HealthProberService
     running_releases: set[asyncio.Task[None]] = field(default_factory=set, repr=False)

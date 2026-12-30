@@ -1,4 +1,3 @@
-import asyncio
 from collections import defaultdict
 from datetime import datetime
 import re
@@ -19,6 +18,7 @@ from app.deployments.models import Application
 from app.incidents.evidence import releases, snapshot
 from app.gateway.policy import sanitize_and_wrap_tool_output
 from app.incidents.models import AgentRunTrace, Incident, IncidentDutyEvent
+from app.model_calls import model_timeout
 from app.operations.automation.models import (
     Analysis, Evidence, Plan, PlanRequest, Review, ReviewRequest, Selection, Target,
 )
@@ -45,16 +45,15 @@ def clean(value: str, limit: int = 320) -> str:
                   scrub_sensitive_text(value)).replace('\x00', '')[:limit]
 
 
-async def _ask(services: AppContainer, schema, prompt: str, instruction: str, facts: dict, privacy: ModelContext):
-    model = services.copilot_service.build_llm()
+async def _ask(model, schema, prompt: str, instruction: str, facts: dict, privacy: ModelContext):
     if model is None:
-        raise HTTPException(503, '尚未配置模型，请检查 LLM_API_KEY、LLM_BASE_URL 和 LLM_MODEL')
+        raise HTTPException(503, '尚未配置模型，请在「模型管理」中设置默认模型')
     system = f'{prompt}\n{CHINESE_OUTPUT_RULE}\n{UNTRUSTED_DATA_RULE}\n只返回指定的结构化对象。'
     # Preserve the first evidence IDs even for 100 multi-byte inspection summaries.
     evidence = sanitize_and_wrap_tool_output(privacy.json(facts), max_bytes=256_000)
     messages = [SystemMessage(content=system), HumanMessage(content=f'要求：{clean(privacy.text(instruction), 1200)}\n{evidence}')]
     try:
-        async with asyncio.timeout(90):
+        async with model_timeout(90):
             answer = await invoke_structured(model, schema, messages, fallback_factory=lambda _: None)
     except TimeoutError as exc:
         raise HTTPException(504, '模型响应超时，未执行任何操作') from exc
@@ -71,6 +70,7 @@ async def propose(services: AppContainer, body: PlanRequest) -> Plan:
     host_rows = []
     details = []
     async with services.session_factory() as session:
+        llm = await services.copilot_service.build_llm(session, 'AI 自动化', '巡检计划')
         hosts = select(AssetHost.id, AssetHost.name, AssetHost.env, AssetHost.username, AssetHost.ip, AssetHost.port,
                        AssetHost.host_key_fingerprint, AssetHost.secret_id).where(AssetHost.host_key_fingerprint.is_not(None))
         apps = select(Application.id, Application.name, Application.env, Application.slug).outerjoin(
@@ -101,7 +101,7 @@ async def propose(services: AppContainer, body: PlanRequest) -> Plan:
                 details.append(detail)
     if not inventory:
         raise HTTPException(422, '当前范围内没有可巡检的目标，请先验证主机或配置应用探针')
-    selected = await _ask(services, Selection, _PLAN, body.instruction, {'inventory': details}, ModelContext(host_rows))
+    selected = await _ask(llm, Selection, _PLAN, body.instruction, {'inventory': details}, ModelContext(host_rows))
     keys = selected.targets
     chosen = set(keys)
     if not keys or len(keys) != len(chosen) or not chosen <= inventory.keys():
@@ -219,6 +219,8 @@ def validated_analysis(answer: Analysis, evidence_count: int, privacy: ModelCont
 
 async def generate_review(services: AppContainer, body: ReviewRequest) -> Review:
     async with services.session_factory() as session:
+        stage = '故障复盘' if body.kind == 'incident' else '巡检复盘'
+        llm = await services.copilot_service.build_llm(session, 'AI 自动化', stage)
         snapshots = None
         if body.kind == 'incident':
             title, state, evidence = await _incident(session, body.source_id)
@@ -234,7 +236,7 @@ async def generate_review(services: AppContainer, body: ReviewRequest) -> Review
             row['text'] = entry.model_text(privacy)
         rows.append(row)
     facts = {'title': title, 'state': state, 'kind': body.kind, 'evidence': rows}
-    answer = await _ask(services, Analysis, _REVIEW, body.focus, facts, privacy)
+    answer = await _ask(llm, Analysis, _REVIEW, body.focus, facts, privacy)
     review = Review(kind=body.kind, source_id=body.source_id, title=title, state=state,
                     evidence=[item.model_dump(mode='json') for item in evidence],
                     **validated_analysis(answer, len(evidence), privacy))

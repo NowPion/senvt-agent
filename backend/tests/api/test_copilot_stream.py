@@ -153,6 +153,9 @@ async def test_openai_stream_emits_text_and_uses_reported_totals_without_a_secon
     assert frames[-1]['message']['content'] == '实时结果'
     metrics = (await chat.client.get('/api/v1/copilot/evaluation')).json()['current']
     assert (metrics['metered_answers'], metrics['total_tokens']) == (1, 14)
+    calls = (await chat.client.get('/api/v1/models/calls')).json()
+    assert calls['total'] == 1 and calls['input_tokens'] == 10 and calls['output_tokens'] == 4
+    assert calls['items'][0]['task_id'] == frames[-1]['message']['id']
 
 
 async def test_offline_collection_streams_call_names_but_no_untrusted_output(chat):

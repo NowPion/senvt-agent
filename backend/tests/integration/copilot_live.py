@@ -111,13 +111,10 @@ async def test_live_copilot(monkeypatch, session_factory, db_session, master_key
                                       port=5432, database='eval', username='eval', tls=True))
     await db_session.commit()
     monkeypatch.setattr(DatabaseReader, 'query', simulated_database)
-    app = create_app(session_factory=session_factory, master_key=master_key, signing_key='test', webhook_token='test')
+    app = create_app(settings=cfg, session_factory=session_factory, master_key=master_key, signing_key='test', webhook_token='test')
     service = app.state.container.copilot_service
     service.mcp_registry = None
     service.host_toolset.runner_factory = simulated_host
-    service.settings = cfg
-    model = service.build_llm()
-    service.llm_factory = lambda: model
     base = '/api/v1/copilot/sessions'
     async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
         async def execute(case):

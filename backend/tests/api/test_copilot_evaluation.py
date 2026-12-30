@@ -190,6 +190,10 @@ async def test_measured_tokens_are_summed_per_turn_without_guessing_missing_usag
     by_model = {r['model']: r['current'] for r in data['models']}
     assert by_model['test/model-a']['total_tokens'] == 18
     assert by_model['未识别模型']['total_tokens'] is None
+    calls = (await client.get('/api/v1/models/calls')).json()
+    assert 'do-not-echo' not in str(calls) and 'provider-name' not in str(calls)
+    assert [entry['total_tokens'] for entry in calls['items']] == [None, 11, 7]
+    assert calls['metered'] == 2 and calls['total_tokens'] == 18
     assert data['issues'][0]['reasons'] == ['tool_failed']
 
 

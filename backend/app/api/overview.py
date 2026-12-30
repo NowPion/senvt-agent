@@ -132,10 +132,9 @@ async def overview(
         select(func.count()).select_from(AssetHost).scalar_subquery(),
         select(func.count()).select_from(AssetK8sCluster).scalar_subquery(),
     ))).one()
-    settings = container.copilot_service.settings
     return Overview(
         updated_at=utcnow(), hosts=hosts, clusters=clusters, failed_deliveries=failed_deliveries,
-        model_enabled=bool(settings and settings.llm_api_key.get_secret_value()),
+        model_enabled=await container.model_profiles.configured(session),
         apps=[AppSummary(id=app.id, name=app.name, slug=app.slug, env=app.env, target_type=app.target_type,
                          active_version=app.active_version, monitored=bool(app.healthcheck_url),
                          health=HealthRead.model_validate(check) if check else None) for app, check in apps],

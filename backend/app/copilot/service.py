@@ -8,13 +8,13 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool, StructuredTool
-from langchain_openai import ChatOpenAI
 from openai import OpenAIError
 from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.backends import recovery_verifier
 from app.agents.live import TurnStream
+from app.agents.usage import with_callback
 from app.agents.tools import _unwrap_tool_output, history_summary, model_knowledge, resolve_incident_datasource, run_tools
 from app.agents.prompts import MEMORY_RULE, UNTRUSTED_DATA_RULE
 from app.approvals.models import ApprovalTicket, AuditLog, ClusterApprovalTicket
@@ -51,6 +51,8 @@ from app.copilot.database import DATABASE_GUIDE, DatabaseTurn, ambiguous_user_fo
 from app.copilot.kubernetes import ClusterScope, diagnostic_error, nodes_unverified, partial_cluster_reply, validate_namespace
 from app.copilot.models import CopilotClusterTarget, CopilotEvaluation, CopilotMessage, CopilotSession
 from app.db import required, utcnow
+from app.model_calls import CallRecorder, chat_model
+from app.model_profiles import ModelProfiles
 from app.deployments.models import Application
 from app.deployments.service import DeploymentService
 from app.gateway.executor import ControlledExecutor
@@ -86,8 +88,9 @@ class CopilotService:
         llm_factory: Any = None,
         max_tool_calls: int = 6,
         session_factory=None,
+        call_sessions=None,
     ):
-        self.settings = settings
+        self.model_profiles = ModelProfiles(settings, asset_service.vault)
         self.assets = asset_service
         self.deployments = deployment_service
         self.approvals = approval_service
@@ -97,22 +100,17 @@ class CopilotService:
         self.llm_factory = llm_factory
         self.max_tool_calls = max_tool_calls
         self.session_factory = session_factory
+        self.call_sessions = call_sessions or session_factory
 
-    def build_llm(self) -> Any | None:
+    async def build_llm(self, session: AsyncSession, source: str, stage: str, task_id: UUID | None = None):
         if self.llm_factory is not None:
-            return self.llm_factory()
-        if self.settings is None:
-            return None
-        api_key = self.settings.llm_api_key.get_secret_value()
-        if not api_key:
-            return None
-        return ChatOpenAI(
-            base_url=self.settings.llm_base_url,
-            api_key=api_key,
-            model=self.settings.llm_model,
-            temperature=0,
-            stream_usage=True,
-        )
+            llm = self.llm_factory()
+            if self.call_sessions is None or llm is None:
+                return llm
+            recorder = CallRecorder(self.call_sessions, '外部配置', evaluation.model_label(llm), source, stage, task_id)
+            return with_callback(llm, recorder)
+        profile = await self.model_profiles.resolve(session)
+        return chat_model(profile, self.call_sessions, source, stage, task_id) if profile else None
 
     async def list_sessions(self, session: AsyncSession) -> list[CopilotSessionRead]:
         rows = await session.scalars(select(CopilotSession).order_by(desc(CopilotSession.updated_at)).limit(50))
@@ -397,9 +395,7 @@ class CopilotService:
             scope = {'target': 'project:senvt-agent'}
         elif multi:
             scope['target'] = f"investigate:{chat_session.host_id}:{chat_session.app_id}:{chat_session.cluster_id}:{scope['target']}"
-        goal = clean_text
-        if original:
-            goal = resume_question(original, scope, clean_text)
+        goal = resume_question(original, scope, clean_text) if original else clean_text
         cancelled = bool(clarification_id and clean_text in ('取消', '取消本次', '不用了', '算了'))
         tracking = multi and not (cancelled or local_scan)
         if tracking:
@@ -408,6 +404,11 @@ class CopilotService:
         previous = None
         if resume_id:
             goal, previous = await resume(session, session_id, resume_id, scope)
+        # Bind once before accepting this turn, including any subsequent tool calls.
+        llm = None
+        if not (local_scan or cancelled):
+            source, stage = ('综合排查', '制定计划') if multi else ('运维对话', '生成回复')
+            llm = await self.build_llm(session, source, stage, reply_id)
         preferences = await recall(session, scope, session_id, remember=remember, style=style, goal=goal)
         context = [{**scope, 'reply_id': str(reply_id)}]
         if not local_scan:
@@ -445,7 +446,7 @@ class CopilotService:
                 await session.commit()
 
             catalog = Catalog(self, chat_session, database, goal, cluster=cluster)
-            llm = meter.attach(self.build_llm())
+            llm = meter.attach(llm)
             if remember and llm is not None:
                 recalled = await knowledge.retrieve(session, context[0], goal, database)
                 catalog.knowledge = knowledge.context(recalled)
@@ -472,7 +473,7 @@ class CopilotService:
             async with AsyncExitStack() as peers, HostReadTurn(chat_session.host_id) as turn:
                 reply_text, question, tool_runs, recalled = await self._chat(
                     session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter, turn,
-                    peers=peers, cluster=cluster, live=live)
+                    peers=peers, cluster=cluster, live=live, llm=llm)
 
         if recalled:
             user_msg.tool_runs = [{**context[0], 'memory_versions': knowledge.versions(recalled)}]
@@ -511,7 +512,7 @@ class CopilotService:
         return reply
 
     async def _chat(self, session, chat_session, user_msg, goal, database, created_ticket_ids, preferences, remember, meter,
-                    turn: HostReadTurn, peers: AsyncExitStack, cluster: ClusterScope | None = None,
+                    turn: HostReadTurn, peers: AsyncExitStack, llm, cluster: ClusterScope | None = None,
                     live: TurnStream | None = None):
         recalled = []
         host_env = EnvironmentType.DEV
@@ -566,7 +567,6 @@ class CopilotService:
 
         tool_runs: list[ToolRunItem] = []
         reply_text = ''
-        llm = None if guide or question else self.build_llm()
 
         if question:
             reply_text = question.question

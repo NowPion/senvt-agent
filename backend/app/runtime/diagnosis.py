@@ -137,7 +137,7 @@ class DiagnosisDispatcher:
             if (resumed and ticket.status == TicketStatus.APPROVED and ticket.token_consumed_at
                     and (snapshot.next == ('verifier_node',) or written == {'executor_node'})
                     and state.get('execution_succeeded')):
-                return await runner.continue_diagnosis(incident_id)
+                return await runner.continue_diagnosis(incident_id, needs_model=False)
             return await _handoff(session, incident_id, _UNCERTAIN)
         if not ticket or not same_thread or ticket.status == TicketStatus.EXPIRED:
             return await _handoff(session, incident_id, _MISMATCH)
@@ -172,7 +172,7 @@ class DiagnosisDispatcher:
         if snapshot.next != ('hitl_gate_node',) and written != {'remediation_planner_node'}:
             return await _handoff(session, incident_id, _MISMATCH)
         if not snapshot.interrupts:
-            await runner.continue_diagnosis(incident_id)
+            await runner.continue_diagnosis(incident_id, needs_model=False)
         return await runner.resume_after_approval(incident_id, ApprovalResumeInput(
             decision=ticket.status.value.lower(), ticket_id=ticket.id, token=token,
             rejection_guidance=ticket.rejection_guidance,

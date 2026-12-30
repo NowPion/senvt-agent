@@ -2,6 +2,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from openai import OpenAIError
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +14,7 @@ from app.approvals.service import DriftDetectedError, TicketConflictError
 from app.assets.schemas import Namespace
 from app.copilot import evaluation
 from app.copilot.control import Control, Progress, progress, request_stop
+from app.model_calls import failure_reason
 from app.copilot.service import (
     CopilotMessageRead,
     CopilotSessionDetailRead,
@@ -159,6 +161,8 @@ async def send_copilot_message(
     response.headers['Vary'] = 'Accept'
     try:
         return await container.copilot_service.send_message(session, session_id, **payload)
+    except (OpenAIError, TimeoutError) as exc:
+        raise HTTPException(502, failure_reason(exc)) from None
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

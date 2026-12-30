@@ -8,7 +8,7 @@ from redis.asyncio import from_url as redis_from_url
 from app.agents.backends import AgentBackends, build_default_backends
 from app.agents.graph import DiagnosisRunner
 from app.api import approvals as approvals_api
-from app.api import alerts, automation, databases, logs, monitor, projects, schedules, system, terminal
+from app.api import alerts, automation, databases, logs, model_profiles, monitor, projects, schedules, system, terminal
 from app.api import apps as apps_api
 from app.api import assets as assets_api
 from app.api import copilot as copilot_api
@@ -44,6 +44,7 @@ from app.incidents import notifier as _notifier_models  # noqa: F401
 from app.incidents.ingest import IncidentIngestService
 from app.incidents.notifier import AlertNotifierService
 from app.incidents.prober import HealthProberService, ProbeFn, default_probe
+from app.model_calls import chat_model
 from app.security.vault import VaultService
 
 
@@ -51,6 +52,7 @@ def create_app(
     *,
     settings: Settings | None = None,
     session_factory=None,
+    call_sessions=None,
     master_key: bytes | None = None,
     signing_key: str | bytes | None = None,
     webhook_token: str | None = None,
@@ -69,11 +71,15 @@ def create_app(
     is_real_runtime = session_factory is None
     cfg = settings or (Settings() if is_real_runtime else None)
     engine = None
+    call_engine = None
     redis_client = None
 
     if is_real_runtime:
         assert cfg is not None
         engine, session_factory = database(cfg.database_url.get_secret_value())
+        # Chat history and specialist tools can hold every business connection while
+        # awaiting a model. Reserve two short-lived writers for its callbacks.
+        call_engine, call_sessions = database(cfg.database_url.get_secret_value(), pool_size=2, max_overflow=0)
         redis_client = redis_from_url(cfg.redis_url.get_secret_value(), decode_responses=True)
         lock_mgr = lock_mgr or RedisMutationLocks(redis_client)
 
@@ -110,6 +116,7 @@ def create_app(
     host_ops_service = HostOpsService(asset_service=asset_service, deployment_service=deployment_service)
     copilot_service = CopilotService(
         session_factory=session_factory,
+        call_sessions=call_sessions,
         settings=cfg,
         asset_service=asset_service,
         deployment_service=deployment_service,
@@ -120,22 +127,28 @@ def create_app(
     )
     trace_broker = TraceEventBroker(redis_client=redis_client)
 
-    resolved_backends = agent_backends or build_default_backends(
-        cfg,
-        session_factory=session_factory,
-        asset_service=asset_service,
-        mcp_registry=mcp_registry,
-        host_toolset=host_toolset,
-        health_prober=prober_service,
-    )
+    def diagnosis_backends(llm=None):
+        return build_default_backends(
+            llm, session_factory=session_factory, asset_service=asset_service, mcp_registry=mcp_registry,
+            host_toolset=host_toolset, health_prober=prober_service,
+        )
+
+    async def select_backend(incident_id):
+        async with session_factory() as session:
+            profile = await copilot_service.model_profiles.resolve(session)
+        if profile is not None:
+            llm = chat_model(profile, copilot_service.call_sessions, '故障诊断', '分诊', incident_id, max_retries=1, timeout=30)
+            return diagnosis_backends(llm)
+        return None
+
     runner = DiagnosisRunner(
         checkpointer=checkpointer or InMemorySaver(),
         session_factory=session_factory,
         deployment_service=deployment_service,
         approval_service=approval_service,
         executor=executor,
-        backends=resolved_backends,
-        settings=cfg,
+        backends=agent_backends or diagnosis_backends(),
+        select_backend=None if agent_backends is not None else select_backend,
         trace_publisher=trace_broker.publish,
         verification_cooldown_seconds=verification_cooldown_seconds,
     )
@@ -143,6 +156,7 @@ def create_app(
     run_workers = not (cfg and cfg.external_worker)
     lifespan = application_lifespan(
         engine=engine,
+        call_engine=call_engine,
         redis_client=redis_client,
         checkpoint_url=cfg.database_url.get_secret_value() if cfg is not None and checkpointer is None else None,
         run_workers=run_workers,
@@ -167,6 +181,7 @@ def create_app(
         trace_broker=trace_broker,
         host_ops_service=host_ops_service,
         copilot_service=copilot_service,
+        model_profiles=copilot_service.model_profiles,
         notifier_service=notifier_service,
         prober_service=prober_service,
     )
@@ -186,7 +201,7 @@ def create_app(
     fastapi_app.include_router(approvals_api.router)
     fastapi_app.include_router(overview_api.router)
     fastapi_app.include_router(metrics_api.router)
-    for module in (terminal, logs, monitor, databases, schedules, automation, alerts, system, projects):
+    for module in (terminal, logs, monitor, databases, schedules, automation, alerts, system, projects, model_profiles):
         fastapi_app.include_router(module.router)
     register_frontend(fastapi_app)
     return fastapi_app

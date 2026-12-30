@@ -141,6 +141,7 @@ async def system_status(request: Request, session: AsyncSession = Depends(get_se
         async with asyncio.timeout(3):
             counts = (await session.execute(application_counts(now))).one()
             queues = await queue_counts(session, now)
+            configured = await request.app.state.container.model_profiles.configured(session)
     except DB_ERRORS:
         checks['database'] = {'status': 'failed', 'detail': '系统状态读取失败或超时'}
         return JSONResponse(unavailable, status_code=503)
@@ -152,9 +153,6 @@ async def system_status(request: Request, session: AsyncSession = Depends(get_se
         'unknown': counts.unknown_applications,
         'stale': counts.unverified_applications - counts.unknown_applications,
     }
-    settings = request.app.state.container.copilot_service.settings
-    configured = bool(settings and settings.llm_api_key.get_secret_value().strip()
-                      and settings.llm_model.strip() and settings.llm_base_url.strip())
     checks['model'] = {'status': 'configured' if configured else 'not_configured',
                        'detail': '仅检查本地配置，未向模型服务发起探测'}
     degraded = (health['status'] != 'ready' or counts.unhealthy_applications or counts.unverified_applications

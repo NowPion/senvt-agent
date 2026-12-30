@@ -20,6 +20,7 @@ from app.assets.models import AssetDatasource
 from app.deployments.models import Application
 from app.gateway.host_turn import TurnRejected
 from app.gateway.policy import sanitize_and_wrap_tool_output
+from app.model_calls import model_stage
 from app.security.model_context import ModelContext, NO_HOST
 
 ROLE_LABELS = {
@@ -183,15 +184,12 @@ async def invoke_structured(
     # Retry once asking for strict JSON or capture plain-text summary cleanly
     if hasattr(llm, 'ainvoke'):
         try:
-            retry_msg = await llm.ainvoke([
-                *messages,
-                HumanMessage(
-                    content=(
-                        f'请直接以合法 JSON 格式返回符合 {schema.__name__} 结构的对象，不要输出多余说明文字，'
-                        '所有自然语言字段请使用简体中文。'
-                    )
-                ),
-            ])
+            correction = HumanMessage(content=(
+                f'请直接以合法 JSON 格式返回符合 {schema.__name__} 结构的对象，不要输出多余说明文字，'
+                '所有自然语言字段请使用简体中文。'
+            ))
+            with model_stage('格式纠正'):
+                retry_msg = await llm.ainvoke([*messages, correction])
             content = getattr(retry_msg, 'content', '')
             if isinstance(content, list):
                 content = ''.join(str(part.get('text', part) if isinstance(part, dict) else part) for part in content)

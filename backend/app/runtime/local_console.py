@@ -13,12 +13,12 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 FRONTEND_DIST = Path(__file__).resolve().parents[3] / 'frontend' / 'dist'
 # Keep history routes explicit: /assets is a Vue page, /assets/<file> is a Vite resource.
 _PAGES = (
-    '/', '/index.html', '/apps', '/workbench', '/evaluation', '/inspections', '/monitor', '/alerts', '/system',
+    '/', '/index.html', '/apps', '/workbench', '/evaluation', '/models', '/inspections', '/monitor', '/alerts', '/system',
     '/projects', '/terminal', '/logs', '/schedules', '/databases', '/automation', '/hosts', '/assets', '/approvals', '/k8s',
 )
 _ASSET_TYPES = {'.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png'}
 _LOCAL = {'localhost', '127.0.0.1', '::1'}
-_PERSONAL = {'terminal', 'logs', 'databases', 'copilot', 'schedules', 'monitor', 'automation', 'alerts', 'system', 'projects'}
+_PERSONAL = {'terminal', 'logs', 'databases', 'copilot', 'schedules', 'monitor', 'automation', 'alerts', 'system', 'projects', 'models'}
 
 
 def _allowed(scope: Scope, personal: bool) -> bool:

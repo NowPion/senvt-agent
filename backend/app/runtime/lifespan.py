@@ -83,7 +83,8 @@ async def _stop_personal_tasks(tasks: list[asyncio.Task]) -> None:
 
 
 
-def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, interval_seconds, run_workers=True):
+def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, interval_seconds, run_workers=True,
+                         call_engine=None):
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         services: AppContainer = app.state.container
@@ -92,6 +93,8 @@ def application_lifespan(*, engine, redis_client, checkpoint_url, run_prober, in
         async with AsyncExitStack() as stack:
             if engine is not None:
                 stack.push_async_callback(engine.dispose)
+            if call_engine is not None:
+                stack.push_async_callback(call_engine.dispose)
             if redis_client is not None:
                 stack.push_async_callback(redis_client.aclose)
             if engine is not None:

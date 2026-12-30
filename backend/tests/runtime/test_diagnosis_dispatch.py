@@ -335,6 +335,11 @@ async def test_restart_continues_confirmed_execution_at_verification_only(restar
     first.diagnosis_runner.backends.verifier = interrupted
     await cancel_worker(first.diagnosis_dispatch.recover_pending(), entered)
     successor = restart().state.container
+
+    async def unreadable_model(key):
+        raise ValueError('不可用的模型配置不应阻止独立健康复检')
+
+    successor.diagnosis_runner.select_backend = unreadable_model
     successor.diagnosis_runner.backends.verifier = healthy
     await successor.diagnosis_dispatch.recover_pending()
     await db_session.refresh(incident)

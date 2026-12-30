@@ -11,6 +11,7 @@ import httpx
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
 from langgraph.types import Command, Send, interrupt
 from mcp.shared.exceptions import McpError
 from openai import OpenAIError
@@ -24,7 +25,7 @@ from app.agents.tools import ROLE_LABELS
 from app.agents.usage import TokenMeter, measure_tokens
 from app.approvals.service import ApprovalService, DriftDetectedError, OneTimeExecutionToken, TokenVerificationError
 from app.assets.models import EnvironmentType
-from app.config import Settings
+from app.model_calls import failure_reason, model_stage, model_timeout
 from app.db import required, utcnow
 from app.deployments.deployers import MUTATION_TIMEOUT
 from app.deployments.models import Application
@@ -68,7 +69,7 @@ async def _inspect(backends: AgentBackends, role: str, state: DiagnosisGraphStat
     # Retry only the failed read branch. SDK requests have their own bounded retry policy.
     for attempt in range(2):
         try:
-            async with asyncio.timeout(timeout):
+            async with model_timeout(timeout):
                 return await backends.specialist(role, dict(state))
         except ExceptionGroup as group:
             # stdio MCP closes its AnyIO task group around the session.
@@ -113,7 +114,7 @@ class DiagnosisRunner:
         approval_service: ApprovalService,
         executor: ControlledExecutor,
         backends: AgentBackends | None = None,
-        settings: Settings | None = None,
+        select_backend: Callable[[UUID], Awaitable[AgentBackends | None]] | None = None,
         trace_publisher: TracePublisher | None = None,
         max_rounds: int = 6,
         max_tool_calls: int = 8,
@@ -125,8 +126,9 @@ class DiagnosisRunner:
         self.deployments = deployment_service
         self.approvals = approval_service
         self.executor = executor
+        self.select_backend = select_backend
         self.backends = backends or build_default_backends(
-            settings, session_factory=session_factory, asset_service=deployment_service.assets,
+            session_factory=session_factory, asset_service=deployment_service.assets,
             health_prober=deployment_service.health_prober, max_tool_calls=max_tool_calls,
         )
         self.trace_publisher = trace_publisher
@@ -210,9 +212,9 @@ class DiagnosisRunner:
         await self._emit(incident_id, 'state', payload)
 
     def _compile_graph(self):
-        builder = StateGraph(DiagnosisGraphState)
+        builder = StateGraph(DiagnosisGraphState, context_schema=AgentBackends)
 
-        async def triage_node(state: DiagnosisGraphState) -> dict[str, Any]:
+        async def triage_node(state: DiagnosisGraphState, runtime: Runtime[AgentBackends]) -> dict[str, Any]:
             incident_id = UUID(state['incident_id'])
             round_count = int(state.get('round_count', 0))
             diffs = state.get('recent_deploy_diffs') or []
@@ -269,7 +271,7 @@ class DiagnosisRunner:
 
                 triage_start = time.perf_counter()
                 with measure_tokens() as usage:
-                    decision = await self.backends.triage({**state, **releases})
+                    decision = await (runtime.context or self.backends).triage({**state, **releases})
                 triage_ms = max(1, int((time.perf_counter() - triage_start) * 1000))
                 next_round = round_count + 1 if (decision.need_more_evidence and decision.dispatch_specialists) else round_count
                 self.last_round_count = next_round
@@ -302,12 +304,14 @@ class DiagnosisRunner:
                 ]
             return 'remediation_planner_node'
 
-        async def specialist_node(state: DiagnosisGraphState) -> dict[str, Any]:
+        async def specialist_node(state: DiagnosisGraphState, runtime: Runtime[AgentBackends]) -> dict[str, Any]:
             incident_id = UUID(state['incident_id'])
             role = state.get('active_specialist', 'host')
             started = time.perf_counter()
-            with measure_tokens() as usage:
-                evidence = await _inspect(self.backends, role, state, min(45, self.diagnosis_timeout_seconds / 4))
+            stage = {'host': '主机取证', 'k8s': '集群取证', 'prometheus': '指标取证'}[role]
+            with measure_tokens() as usage, model_stage(stage):
+                evidence = await _inspect(runtime.context or self.backends, role, state,
+                                          min(45, self.diagnosis_timeout_seconds / 4))
             elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
             if evidence is None:
                 evidence = SpecialistEvidence(
@@ -330,13 +334,13 @@ class DiagnosisRunner:
                 )
             return {'evidences': [evidence.model_dump(mode='json')]}
 
-        async def remediation_planner_node(state: DiagnosisGraphState) -> dict[str, Any]:
+        async def remediation_planner_node(state: DiagnosisGraphState, runtime: Runtime[AgentBackends]) -> dict[str, Any]:
             incident_id = UUID(state['incident_id'])
             async with self.session_factory() as session:
                 await self._set_incident_state(session, incident_id, IncidentState.PLANNING)
                 started = time.perf_counter()
-                with measure_tokens() as usage:
-                    proposal = await self.backends.planner(dict(state))
+                with measure_tokens() as usage, model_stage('修复规划'):
+                    proposal = await (runtime.context or self.backends).planner(dict(state))
                 plan_ms = max(1, int((time.perf_counter() - started) * 1000))
                 if proposal is None:
                     proposal = RemediationProposal(
@@ -559,28 +563,37 @@ class DiagnosisRunner:
         decision = resume.model_dump(mode='json', exclude={'token'})
         return await self._invoke(incident_id, Command(resume=decision), resume.token)
 
-    async def continue_diagnosis(self, incident_id: UUID, token: OneTimeExecutionToken | None = None) -> IncidentState:
-        return await self._invoke(incident_id, None, token)
+    async def continue_diagnosis(self, incident_id: UUID, token: OneTimeExecutionToken | None = None,
+                                 *, needs_model: bool = True) -> IncidentState:
+        return await self._invoke(incident_id, None, token, needs_model=needs_model)
 
     async def _invoke(self, incident_id: UUID, request: DiagnosisGraphState | Command | None,
-                      token: OneTimeExecutionToken | None = None) -> IncidentState:
+                      token: OneTimeExecutionToken | None = None, *, needs_model: bool = True) -> IncidentState:
         binding = _execution_token.set(token)
         try:
-            return await self._run(incident_id, request)
+            return await self._run(incident_id, request, needs_model=needs_model)
         except _Stopped as stopped:
             return stopped.state
         finally:
             _execution_token.reset(binding)
 
-    async def _run(self, incident_id: UUID, request: DiagnosisGraphState | Command | None) -> IncidentState:
+    async def _run(self, incident_id: UUID, request: DiagnosisGraphState | Command | None,
+                   *, needs_model: bool = True) -> IncidentState:
         config = {'configurable': {'thread_id': str(incident_id)}}
         resuming = isinstance(request, Command)
         timeout = self.diagnosis_timeout_seconds
         if _execution_token.get() is not None or (resuming and request.resume['decision'] == 'approved'):
             timeout = max(timeout, MUTATION_TIMEOUT + self.verification_cooldown_seconds + 60)
         try:
-            async with asyncio.timeout(timeout):
-                result = await self.graph.ainvoke(request, config=config)
+            async with model_timeout(timeout):
+                # The model snapshot belongs to this invocation, not the checkpoint, shared
+                # runner or process. Approved execution must not depend on a working LLM.
+                context = None
+                if needs_model and self.select_backend and _execution_token.get() is None and (
+                    not resuming or request.resume['decision'] == 'rejected'
+                ):
+                    context = await self.select_backend(incident_id)
+                result = await self.graph.ainvoke(request, config=config, context=context)
                 if resuming and not (result and result.get('final_state')):
                     next_ticket = result.get('pending_ticket_id') if result else None
                     if not next_ticket or next_ticket == request.resume['ticket_id']:
@@ -589,7 +602,10 @@ class DiagnosisRunner:
             raise
         except Exception as exc:
             stage = '审批后处理' if resuming else '诊断流程'
-            detail = '超出处理时限' if isinstance(exc, TimeoutError) else scrub_sensitive_text(str(exc))
+            if isinstance(exc, OpenAIError):
+                detail = failure_reason(exc)
+            else:
+                detail = '超出处理时限' if isinstance(exc, TimeoutError) else scrub_sensitive_text(str(exc))
             reason = f'{stage}异常中断：{detail or type(exc).__name__}'
             async with self.session_factory() as session:
                 incident = await _active(session, incident_id)

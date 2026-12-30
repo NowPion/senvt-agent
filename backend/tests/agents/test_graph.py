@@ -36,7 +36,7 @@ async def test_approval_resume_has_room_for_rollout_and_recheck(monkeypatch, ses
     now = loop.time()
     monkeypatch.setattr(loop, 'time', lambda: now)
 
-    async def slow_resume(request, config):
+    async def slow_resume(request, config, *, context):
         nonlocal now
         now += deployers._ROLLOUT_TIMEOUT + 60 + 25
         await asyncio.sleep(0)
@@ -733,15 +733,8 @@ async def test_run_diagnosis_escalates_on_unhandled_backend_error(
 
 
 @pytest.mark.asyncio
-async def test_llm_triage_scopes_dispatch_to_available_specialists(monkeypatch, session_factory, sample_prod_host):
-    from pydantic import SecretStr
-    from app.agents import backends
-    from app.config import Settings
-
+async def test_llm_triage_scopes_dispatch_to_available_specialists(session_factory, sample_prod_host):
     class HallucinatingTriageLLM:
-        def __init__(self, **_kwargs):
-            pass
-
         def with_structured_output(self, _schema, **_kwargs):
             class FakeTriage:
                 async def ainvoke(self, _msgs):
@@ -754,9 +747,7 @@ async def test_llm_triage_scopes_dispatch_to_available_specialists(monkeypatch, 
                     )
             return FakeTriage()
 
-    monkeypatch.setattr(backends, 'ChatOpenAI', HallucinatingTriageLLM)
-    settings = Settings(llm_api_key=SecretStr('test-key'), llm_base_url='http://127.0.0.1:9999/v1', llm_model='test')
-    model = build_default_backends(settings, session_factory=session_factory)
+    model = build_default_backends(HallucinatingTriageLLM(), session_factory=session_factory)
     decision = await model.triage({
         'title': '查看docker',
         'round_count': 0,

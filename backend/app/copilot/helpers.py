@@ -7,6 +7,7 @@ from openai import OpenAIError
 
 from app.agents.live import TurnStream
 from app.agents.prompts import UNTRUSTED_DATA_RULE
+from app.model_calls import model_stage
 from app.copilot.models import CopilotMessage
 from app.copilot.schemas import ToolRunItem
 
@@ -35,7 +36,8 @@ FINAL_ANSWER = '本轮采集已结束。只根据现有结果，直接给出用�
 async def summarize(llm: Any, messages: list[Any], prompt: str, live: TurnStream | None = None) -> str:
     try:
         request = [*messages, HumanMessage(content=prompt)]
-        reply = await live.answer(llm, request) if live else await llm.ainvoke(request)
+        with model_stage('结果总结'):
+            reply = await live.answer(llm, request) if live else await llm.ainvoke(request)
     except (OpenAIError, TimeoutError):
         # Preserve collected results and any pending approval even if summarization fails.
         return ''
