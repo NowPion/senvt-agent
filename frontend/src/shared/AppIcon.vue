@@ -60,6 +60,7 @@ const icons = {
   databases,
   schedules,
   automation,
+  models: automation,
   chart,
   sun,
   moon,

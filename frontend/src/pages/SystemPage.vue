@@ -83,7 +83,7 @@ onBeforeUnmount(() => {
         </div>
         <dl class="dependencies">
           <div v-for="(label, key) in dependencyNames" :key="key">
-            <dt>{{ label }}</dt>
+            <dt>{{ label }}<RouterLink v-if="key === 'model'" class="models" to="/models">模型管理</RouterLink></dt>
             <dd :class="{ risk: data.checks[key].status === 'failed' }">{{ dependencyStates[data.checks[key].status] }}</dd>
             <dd class="muted">{{ data.checks[key].detail }}</dd>
           </div>
@@ -171,7 +171,8 @@ dd { font-size:.875rem }
 dd.muted { grid-column:1 / -1 }
 .row, .note { padding:14px 20px }
 .row + .row, dl + .note { border-top:1px solid var(--line) }
-.row a { color:var(--accent); text-decoration:underline; text-underline-offset:3px }
+.row a, .models { color:var(--accent); text-decoration:underline; text-underline-offset:3px }
+.models { margin-inline-start:10px; font-size:.875rem; font-weight:520 }
 .note p + p { margin-top:6px }
 @media (min-width:901px) {
   .is-stacked dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
@@ -182,6 +183,6 @@ dd.muted { grid-column:1 / -1 }
 @media (max-width:900px) {
   .dependencies, .columns { grid-template-columns:minmax(0,1fr) }
   .summary, .row, .note { padding:14px 16px }
-  .row a { display:inline-flex; min-height:44px; align-items:center }
+  .row a, .models { display:inline-flex; min-height:44px; align-items:center }
 }
 </style>

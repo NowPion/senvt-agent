@@ -5,6 +5,7 @@ export const routes: RouteRecordRaw[] = [
   { path: '/apps', name: 'apps', component: () => import('../../pages/AppsDeployPage.vue'), meta: { title: '应用与发布' } },
   { path: '/workbench', name: 'workbench', component: () => import('../../pages/IncidentWorkbenchPage.vue'), meta: { title: '故障排查' } },
   { path: '/evaluation', name: 'evaluation', component: () => import('../../pages/EvaluationPage.vue'), meta: { title: 'Agent 评估' } },
+  { path: '/models', name: 'models', component: () => import('../../pages/ModelsPage.vue'), meta: { title: '模型管理' } },
   { path: '/inspections', name: 'inspections', component: () => import('../../pages/InspectionsPage.vue'), meta: { title: '巡检中心' } },
   { path: '/monitor', name: 'monitor', component: () => import('../../pages/MonitorPage.vue'), meta: { title: '监控大盘' } },
   { path: '/alerts', name: 'alerts', component: () => import('../../pages/AlertsPage.vue'), meta: { title: '告警中心' } },

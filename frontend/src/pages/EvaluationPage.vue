@@ -41,7 +41,10 @@ onBeforeUnmount(() => controller?.abort());
   <div class="evaluation">
     <header class="page-head">
       <div>
-        <h1>Agent 评估</h1>
+        <div class="flex flex-wrap items-center gap-3">
+          <h1>Agent 评估</h1>
+          <RouterLink class="review" to="/models?tab=calls"><AppIcon name="history" />调用记录</RouterLink>
+        </div>
         <p>运维助手最近 {{ days }} 天与此前 {{ days }} 天对比<span v-if="report">，截至 <time :datetime="report.as_of">{{ localTime(report.as_of) }}</time></span></p>
       </div>
       <div class="flex flex-wrap items-center">
@@ -132,6 +135,7 @@ summary { display:list-item; width:fit-content; align-content:center }
 .reasons { color:var(--warning) }
 @media (max-width:767px) {
   .page-head > .flex { width:100%; flex-wrap:nowrap }
+  .page-head .review { min-height:44px }
   .page-head .segmented { width:auto; flex:1 }
   .segmented-btn { padding-inline:7px }
   .refresh { padding-inline:10px }

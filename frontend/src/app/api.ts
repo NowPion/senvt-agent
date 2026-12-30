@@ -13,6 +13,7 @@ import { overviewApi } from '../features/overview/api';
 import { automationApi } from '../features/automation/api';
 import { databasesApi } from '../features/databases/api';
 import { logsApi } from '../features/logs/api';
+import { modelsApi } from '../features/models/api';
 import { monitorApi } from '../features/monitor/api';
 import { schedulesApi } from '../features/schedules/api';
 
@@ -32,6 +33,7 @@ export const api = {
   ...automationApi,
   ...databasesApi,
   ...logsApi,
+  ...modelsApi,
   ...monitorApi,
   ...schedulesApi,
 };

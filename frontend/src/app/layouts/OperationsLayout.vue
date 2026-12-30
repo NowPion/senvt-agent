@@ -25,6 +25,7 @@ const sections = [
     { name: 'schedules', label: '定时任务', short: '定时', to: '/schedules' },
     { name: 'automation', label: 'AI 自动化', short: '自动化', to: '/automation' },
     { name: 'evaluation', label: 'Agent 评估', short: '评估', to: '/evaluation' },
+    { name: 'models', label: '模型管理', short: '模型', to: '/models' },
     { name: 'inspections', label: '巡检中心', short: '巡检', to: '/inspections' },
     { name: 'hosts', label: '主机与容器', short: '主机', to: '/hosts' },
     { name: 'k8s', label: 'Kubernetes 总览', short: 'K8s', to: '/k8s' },

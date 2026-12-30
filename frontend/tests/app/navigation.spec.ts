@@ -65,6 +65,14 @@ it('opens Agent evaluation from More and selects the independent page', async ()
     expect(link.attributes('aria-current')).toBe('page');
     expect(document.title).toContain('Agent 评估');
     await more.trigger('click');
+    const models = wrapper.get('#more-pages a[href="/models"]');
+    await models.trigger('click');
+    await flushPromises();
+    expect(more.attributes('aria-expanded')).toBe('false');
+    expect(document.title).toContain('模型管理');
+    await router.push('/models?tab=calls');
+    expect(models.attributes('aria-current')).toBe('page');
+    await more.trigger('click');
     const cluster = wrapper.get('#more-pages a[href="/k8s"]');
     await cluster.trigger('click');
     await flushPromises();

@@ -38,6 +38,7 @@ it('shows failed dependencies, unknown application health and worker backlog dis
     expect(view.text()).toContain('90 秒未更新');
     expect(view.text()).toContain('待发送 3');
     expect(view.text()).toContain('未向模型服务发起探测');
+    expect(view.get('.dependencies router-link-stub').attributes('to')).toBe('/models');
   } finally {
     view.unmount();
   }

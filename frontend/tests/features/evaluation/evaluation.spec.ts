@@ -95,6 +95,7 @@ describe('Agent 评估', () => {
     request.mockResolvedValueOnce(Response.json({ ...report, current: empty, previous: empty, models: [], issues: [] }));
     const { wrapper } = await render();
     expect(wrapper.text()).toContain('暂无可评估的回答');
+    expect(wrapper.get('a[href="/models?tab=calls"]').text()).toContain('调用记录');
     expect(wrapper.text()).toContain('升级后');
     expect(wrapper.find('table').exists()).toBe(false);
     expect(wrapper.text()).not.toContain('0%');
